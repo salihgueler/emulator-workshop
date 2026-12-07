@@ -23,8 +23,10 @@
 //! an entry the catalog publishes an icon for — and, where the provider publishes access
 //! scopes, its
 //! `ResourceServerConfig` — and, beside those flat members, the whole entry once more as
-//! an `ApplicationProvider` structure, which is RECORDED BEHAVIOUR the on-disk model does
-//! not declare (see [`DescribeApplicationProviderOutput`]).
+//! an `ApplicationProvider` structure, which is RECORDED BEHAVIOUR the upstream model does
+//! not declare, so [`DescribeApplicationProviderOutput`] is declared from this crate's
+//! overlay model (`smithy-model/local-additions.json`, see
+//! `smithy-model/LOCAL-ADDITIONS.md`).
 //!
 //! ## Shape of an operation
 //!
@@ -173,7 +175,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        let _ = (ctx, &self.engine);
+        let _ = &self.engine;
         // A pure READ of a fixed catalogue: there is no per-account state to reach, and
         // nothing here writes.
         let Some(provider) =
@@ -193,7 +195,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .into(),
             );
         };
-        let provider_shape = provider.to_shape_under_arn(input.application_provider_arn);
+        // The icon of the reported entry is served on the endpoint THIS request arrived at
+        // (`crate::state::provider_icon_url`), so the address a client is handed leads back
+        // to the endpoint it is already talking to.
+        let endpoint_base = ctx.endpoint();
+        let provider_shape =
+            provider.to_shape_under_arn(input.application_provider_arn, endpoint_base.as_str());
         Ok(DescribeApplicationProviderOutput {
             // The entry as the modelled `ApplicationProvider`, under the ARN as ASKED
             // FOR: the catalog is keyed by provider id, so the partition the caller
@@ -207,8 +214,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             display_data: provider_shape.display_data.clone(),
             resource_server_config: provider_shape.resource_server_config.clone(),
             // The same entry once more as a whole structure, which is what the service
-            // answers this read with beside the flat members — see
-            // `DescribeApplicationProviderOutput` for why the member is hand-written.
+            // answers this read with beside the flat members — a member the upstream
+            // model declares nowhere, so the shape is declared from this crate's overlay
+            // model (see `smithy-model/LOCAL-ADDITIONS.md`).
             // Built from ONE value, so the envelope and the flat members cannot drift.
             application_provider: Some(provider_shape),
         })

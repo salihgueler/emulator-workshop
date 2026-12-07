@@ -4,17 +4,47 @@
 //! answer there.
 //!
 //! Two members are such an address. `Distribution$DomainName` is "the domain name that
-//! CloudFront assigns when you create a distribution", and
-//! `ConnectionGroup$RoutingEndpoint` is "the routing endpoint (also known as the DNS name)
-//! that is assigned to the connection group" — the name a distribution TENANT's own domain
-//! is pointed at. Each is the address a VIEWER is handed: a client takes it and fetches
-//! `https://<it>/<object>`. A name under a zone this emulator does not serve resolves to
-//! nothing on the machine it runs on, so a resource that reported one would publish an
-//! address no client could reach — the one thing a published endpoint must never be. So each
-//! of them gets a listener of the EMULATOR's own, opened through the core
-//! (`engine.listeners().tcp_plaintext(..)`, which owns the socket and the bind interface),
-//! and publishes the `host:port` that listener answers on. A viewer dials exactly what it
-//! was told.
+//! CloudFront assigns when you create a distribution" — "for example:
+//! d111111abcdef8.cloudfront.net" — and `ConnectionGroup$RoutingEndpoint` is "the routing
+//! endpoint (also known as the DNS name) that is assigned to the connection group" — the name
+//! a distribution TENANT's own domain is pointed at. Each is the address a VIEWER is handed: a
+//! client takes it and fetches `https://<it>/<object>`.
+//!
+//! Each is an address a client DIALS, so each has to be an address this emulator ANSWERS on.
+//! A name in a zone this emulator does not serve resolves to nothing on the machine it runs on
+//! — the host AWS itself would answer for is reached nowhere near this process — and an
+//! emulator endpoint with the resource carried in a URI path beneath it is no domain name at
+//! all: every consumer of one takes it as a HOST (a Route 53 alias target, a `CNAME` value, a
+//! TLS server name, a `Host` header, the authority of a composed URL). So both members publish
+//! the same thing: the authority of the listener that resource's own traffic is served on — a
+//! loopback `host:port`, which is the one value a client on this machine dials AS GIVEN,
+//! without resolving a name ([`EdgeEndpoint`], and
+//! [`super::ComAmazonawsCloudfrontCloudfront20200531State::minted_routing_endpoint`] for a
+//! connection group).
+//!
+//! The listener is opened through the core (`engine.listeners().tcp_plaintext(..)`, which owns
+//! the socket and the bind interface); an engine that vends none leaves the create with no
+//! address of its own, and the distribution then carries the name CloudFront's own zone would
+//! give it ([`super::ComAmazonawsCloudfrontCloudfront20200531State::allocate_domain_name`]) —
+//! the honest answer where this emulator has nothing to dial.
+//!
+//! WHICH viewers an address admits over TLS is the address's own
+//! ([`EdgeTarget::presents_a_certificate_for`]): a handshake completes only for a server name
+//! the address presents a certificate for, and every other name is refused in the handshake
+//! itself. A connection group's certificates are its TENANTS' own — the routing endpoint is
+//! only the address their domains are pointed at — so a viewer that addresses the routing
+//! endpoint itself gets no TLS session there at all.
+//!
+//! What makes the published name REACH its distribution is that the emulator answers on it
+//! wherever a request states it: the edge resolves a viewer request by the name the
+//! distribution publishes in the `Host` a client states, and in the first path segment where a
+//! client carries what it cannot carry in the host ([`crate::service::edge`]'s host-style and
+//! path-style addressing), and the listeners here answer that name as well
+//! ([`EdgeTarget::routes_host`]).
+//!
+//! A connection group publishes an address of its own for a second reason too: its viewers
+//! address a TENANT's own domain — which is what decides which tenant is served, and a path
+//! under the reserved prefix carries no domain.
 //!
 //! A viewer reaches either address over HTTP or over HTTPS — "viewers can use HTTP or
 //! HTTPS" is what `ViewerProtocolPolicy` is about — so both are served at that one address:
@@ -30,7 +60,9 @@
 //! that one data plane, through the in-process transport this emulator reaches itself over,
 //! addressed as the RESERVED data-plane path of the distribution it resolved
 //! (`/_aws/cloudfront/{id}/{viewer-path}`): one serving path, reached from several
-//! addressings.
+//! addressings — that reserved path is how a request is CARRIED to the data plane and how a
+//! client already talking to this emulator's own endpoint may address the edge, never a value
+//! this service publishes as a name.
 //!
 //! WHICH distribution that is, is the only thing the two addresses differ in
 //! ([`EdgeTarget`]): a distribution's own address serves the one distribution it was opened
@@ -171,6 +203,17 @@ trait EdgeTarget: Send + Sync + 'static {
     /// this machine.
     fn routes_host(&self, host: &str) -> bool;
 
+    /// Whether this address presents a certificate for `server_name` — the name a viewer's
+    /// TLS hello asked for, `None` when it asked for none.
+    ///
+    /// The edge terminates a viewer's TLS under a certificate for the name that viewer asked
+    /// for, so this decides which handshakes complete at all: a name no certificate of this
+    /// address covers is refused during the handshake
+    /// ([`::service_common::in_band_tls::negotiated_scheme_for_covered_names`]) and the
+    /// connection carries no HTTP. It says nothing about the `http://` half of the address,
+    /// where no certificate is presented and no name is asked for.
+    fn presents_a_certificate_for(&self, server_name: Option<&str>) -> bool;
+
     /// This service's own records, which is where everything this address decides is read
     /// from.
     fn records(&self) -> &::engine::ServiceState<super::ComAmazonawsCloudfrontCloudfront20200531State>;
@@ -276,10 +319,42 @@ impl EdgeTarget for ServedDistribution {
         self.distribution.get().cloned()
     }
 
-    /// A viewer reaches this address by DIALLING it, so the only hosts it serves are the
-    /// addresses of the interface it is bound on.
-    fn routes_host(&self, _host: &str) -> bool {
-        false
+    /// A viewer reaches this address by DIALLING it, and the name it states while doing so is
+    /// the name the distribution PUBLISHED: `Distribution$DomainName` is a domain name, so a
+    /// client handed one dials an address of this emulator and carries that name as the host it
+    /// addressed. The hosts this address serves are therefore the addresses of the interface it
+    /// is bound on ([`host_allowed`]) and the names the distribution it was opened for is
+    /// served on — its published domain name and the alternate domain names its `Aliases`
+    /// carry, read through the ONE rule the data plane resolves a host by
+    /// ([`crate::service::edge::serves_host`]).
+    fn routes_host(&self, host: &str) -> bool {
+        let Some(id) = self.distribution.get() else {
+            return false;
+        };
+        let store = self.state.lock();
+        store
+            .distributions
+            .get(id)
+            .is_some_and(|distribution| crate::service::edge::serves_host(distribution, host))
+    }
+
+    /// A distribution's own address is reached under the names that distribution is SERVED
+    /// on — the name CloudFront assigned it, in CloudFront's own zone, and the alternate
+    /// domain names its `ViewerCertificate` names, read through the one rule the data plane
+    /// resolves a host by ([`Self::routes_host`]) — plus the addresses of the interface the
+    /// listener is bound on ([`host_allowed`]), which this emulator's own certificate covers.
+    ///
+    /// A client that asks for NO name is served: it is answered under the certificate of the
+    /// address it dialled, as a client that dials an address rather than a name is.
+    ///
+    /// Every other name is refused in the handshake, which is what a viewer that points its
+    /// own domain at a distribution without naming it among the distribution's alternate
+    /// domain names gets: no certificate covers that name, so there is no session.
+    fn presents_a_certificate_for(&self, server_name: Option<&str>) -> bool {
+        server_name.is_none_or(|name| {
+            host_allowed(::service_common::data_plane_addressing::host_only(name))
+                || self.routes_host(name)
+        })
     }
 
     fn records(
@@ -315,37 +390,55 @@ struct ServedConnectionGroup {
     announced: Mutex<BTreeSet<String>>,
 }
 
-impl EdgeTarget for ServedConnectionGroup {
-    /// The distribution of the tenant `host` names: the tenant this service routes that
-    /// domain to (`distribution_tenant_by_domain`, which answers only for a domain whose
-    /// certificate is validated), provided it is routed through THIS group and its own
-    /// `Enabled` says it serves traffic — "whether the distribution tenant is enabled".
+impl ServedConnectionGroup {
+    /// `read` applied to the tenant this group routes `name` to, or `None` for a name it
+    /// routes nowhere: the ONE lookup both the handshake and the request served afterwards go
+    /// through ([`super::edge_server_name::routed_tenant`], where the rule is stated).
     ///
-    /// The host is read AS ADDRESSED first and then without its port, the same order
-    /// [`crate::service::edge`] reads a distribution's published name in: a domain this
-    /// emulator published for a resource carries a PORT, which is part of the name a viewer
-    /// was handed, while a customer's own domain does not and is addressed with whatever
-    /// port the viewer dialled.
+    /// The record is read under the lock and only what the caller asks for leaves it, so a
+    /// viewer request copies no more of a tenant than it needs.
+    fn with_routed_tenant<Read, Answer>(&self, name: &str, read: Read) -> Option<Answer>
+    where
+        Read: FnOnce(&super::StoredDistributionTenant) -> Answer,
+    {
+        let group = self.group.get()?;
+        let store = self.state.lock();
+        super::edge_server_name::routed_tenant(&store, group, name).map(read)
+    }
+}
+
+impl EdgeTarget for ServedConnectionGroup {
+    /// The distribution of the tenant `host` names: the tenant this group routes that domain
+    /// to ([`Self::with_routed_tenant`], which answers only for a domain CloudFront can
+    /// already serve and only for a tenant of THIS group), provided its own `Enabled` says it
+    /// serves traffic — "whether the distribution tenant is enabled".
     ///
     /// `None` for every other host, so one group's address never serves another group's
     /// tenant and a disabled tenant serves nothing.
     fn distribution_of(&self, host: Option<&str>) -> Option<String> {
-        let group = self.group.get()?;
-        let addressed = host?;
-        let store = self.state.lock();
-        let tenant = store
-            .distribution_tenant_by_domain(addressed)
-            .or_else(|| {
-                store.distribution_tenant_by_domain(
-                    ::service_common::data_plane_addressing::host_only(addressed),
-                )
-            })?;
-        (&tenant.connection_group_id == group && tenant.enabled)
-            .then(|| tenant.distribution_id.clone())
+        self.with_routed_tenant(host?, |tenant| {
+            tenant.enabled.then(|| tenant.distribution_id.clone())
+        })
+        .flatten()
     }
 
     fn routes_host(&self, host: &str) -> bool {
         self.distribution_of(Some(host)).is_some()
+    }
+
+    /// The certificates a connection group's routing endpoint serves are the TENANTS' own:
+    /// each tenant brings the domain its viewers reach it at and the certificate that domain
+    /// is served under, and the routing endpoint is only the address those domains are
+    /// pointed at. So the names covered here are the domains of the tenants this group
+    /// routes, and nothing else — a viewer that asks for the routing endpoint itself, for a
+    /// domain this group routes nowhere, or for no name at all, asks for a name no
+    /// certificate here covers.
+    ///
+    /// Whether the tenant currently SERVES traffic is not part of it: `Enabled` is "whether
+    /// the distribution tenant is enabled", which decides what the request is answered,
+    /// while the certificate covers the domain either way.
+    fn presents_a_certificate_for(&self, server_name: Option<&str>) -> bool {
+        server_name.is_some_and(|name| self.with_routed_tenant(name, |_tenant| ()).is_some())
     }
 
     fn records(
@@ -417,6 +510,30 @@ impl EdgeEndpoint {
     }
 }
 
+/// The ADDRESS of its own the distribution one create mints is DIALLED at, and PUBLISHES as
+/// its `DomainName` — `None` on an engine that vends no listeners, where this emulator has no
+/// address to give it and the caller falls back to the name CloudFront's own zone would carry.
+///
+/// `Distribution$DomainName` is "the distribution's CloudFront domain name. For example:
+/// d111111abcdef8.cloudfront.net" — the value a client DIALS: it composes
+/// `https://<DomainName>/<object>` from it, points a DNS record at it, hands it to a TLS client
+/// as the name to present. A name in CloudFront's own zone resolves to nothing on the machine
+/// this emulator runs on, and the emulator's own endpoint with the distribution carried in a
+/// path beneath it is no domain name at all, so what is published is the authority of the
+/// listener this distribution's edge is served on: a host carrying the port it answers on, which
+/// is an address a client dials AS GIVEN, without resolving a name. The edge then serves that
+/// name wherever a request states it as well ([`EdgeTarget::routes_host`]).
+///
+/// The ONE reading every create of a distribution follows, so `CreateDistribution`,
+/// `CreateDistributionWithTags` and `CopyDistribution` open one address apiece under one
+/// rule.
+pub async fn opened_edge_endpoint<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    ctx: &::smithy_server_runtime::OperationContext<'_>,
+) -> Option<EdgeEndpoint> {
+    open_edge_endpoint(engine, ctx.callback().clone()).await
+}
+
 /// Open the listener one distribution's edge is served on, and report the address it
 /// answers at — or `None` when this engine vends no listeners, in which case the caller
 /// falls back to the name CloudFront's own zone would carry.
@@ -424,7 +541,7 @@ impl EdgeEndpoint {
 /// `callback` is the handle into the emulator this request is running within
 /// (`ctx.callback()`), which is how a request the listener accepts reaches the data plane:
 /// the listener is not a second emulator, it is a second ADDRESS of this one.
-pub async fn open_edge_endpoint<Eng: Send + Sync + 'static>(
+async fn open_edge_endpoint<Eng: Send + Sync + 'static>(
     engine: &Eng,
     callback: EmbeddedEmulator,
 ) -> Option<EdgeEndpoint> {
@@ -533,7 +650,10 @@ impl ::emulator_server::NativeHandler for EdgeFrontDoor {
 /// request from this service's own data plane.
 ///
 /// The encryption is negotiated in band first ([`::service_common::in_band_tls`]), so one
-/// address serves the `http://` and the `https://` a viewer may dial. HTTP/1.1 only, as
+/// address serves the `http://` and the `https://` a viewer may dial — and the `https://`
+/// only for a server name this address presents a certificate for
+/// ([`EdgeTarget::presents_a_certificate_for`]), every other name being refused in the
+/// handshake. HTTP/1.1 only, as
 /// the emulator's own front door offers: every request is fully buffered, so nothing
 /// relies on HTTP/2 streaming. The header-read deadline and the body ceiling are the
 /// core's, so a viewer that dribbles a request line or sends more than one connection may
@@ -549,7 +669,14 @@ async fn serve_connection(
     // request it is handed ([`forwarded`]), which is where the edge reads the viewer's
     // scheme from.
     let Some((conn, encrypted)) =
-        ::service_common::in_band_tls::negotiated_scheme(conn, upgrader).await
+        ::service_common::in_band_tls::negotiated_scheme_for_covered_names(conn, upgrader, {
+            // WHICH server names this address presents a certificate for is the address's own
+            // ([`EdgeTarget::presents_a_certificate_for`]); the handshake refusal for every
+            // other name is the shared reading's.
+            let named = Arc::clone(&target);
+            move |server_name| named.presents_a_certificate_for(server_name)
+        })
+        .await
     else {
         return;
     };

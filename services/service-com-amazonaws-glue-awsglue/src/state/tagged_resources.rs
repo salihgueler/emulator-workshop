@@ -233,11 +233,13 @@ pub fn parse_tagged_resource(resource_arn: &str) -> Option<TaggedResource> {
 ///
 /// The member targets `GlueResourceArn`, whose modelled constraint is a length bound and
 /// the prefix every Glue ARN shares and NOTHING else — it names no resource type. So a
-/// value is either not a Glue resource ARN at all ([`is_glue_resource_arn`]), in which case
-/// the member itself is what is refused, or it is an ARN this surface looks an entity up
-/// BY: the ARN's GRAMMAR is what the operation's `InvalidInputException` answers, and
-/// whether an entity is THERE is what its `EntityNotFoundException` answers. A legal ARN
-/// that resolves to nothing is an absence, never a bad parameter.
+/// value either ADDRESSES a Glue resource — a Glue resource ARN whose resource portion
+/// names a Glue resource TYPE ([`is_glue_resource_address`]) — or it addresses nothing at
+/// all, in which case the member itself is what is refused: the ARN's GRAMMAR, down to the
+/// resource type it has to name, is what the operation's `InvalidInputException` answers,
+/// and whether an entity is THERE is what its `EntityNotFoundException` answers. An ARN
+/// that addresses a resource type and resolves to nothing is an absence, never a bad
+/// parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaggedResourceAddress {
     /// The ARN names one resource of one taggable kind ([`parse_tagged_resource`]).
@@ -246,18 +248,28 @@ pub enum TaggedResourceAddress {
     /// through the surface that owns the kind ([`tag_read_not_found_message`]) and the
     /// WRITES through their own fixed sentence ([`messages::TAGGED_RESOURCE_NOT_FOUND`]).
     Resource(TaggedResource),
-    /// A Glue resource ARN under which this service places no entity at all: a resource
-    /// type it dispatches no lookup for — a catalog table, a table version, a user defined
-    /// function, a partition, each of which carries no tag set of its own — or a resource
-    /// portion that names no single resource of the kind it spells. There is nothing there,
+    /// The ARN names one resource of a kind this service DOES hold a record of but whose
+    /// record carries no tag set of its own ([`parse_untagged_resource`]) — a catalog table.
+    /// Whether this store holds that resource is
+    /// [`ComAmazonawsGlueAwsglueState::holds_untagged_resource`]'s answer, and a resource it
+    /// holds has no tags rather than no tag READING: the read reports the empty map for it.
+    UntaggedResource(UntaggedResource),
+    /// A Glue resource ARN that names a resource TYPE under which this service places no
+    /// entity at all: a type it dispatches no lookup for — a user defined function, a
+    /// development endpoint, an integration, none of which this store holds a record of, and
+    /// the ARN forms of the records that hang off a table, whose tag read no recording states
+    /// ([`UntaggedResource`]) — the account's own Data Catalog, which is the namespace those
+    /// records live in rather than a record of its own, and a resource portion that names the
+    /// type of a kind it does place but no single resource of it. There is nothing there,
     /// which is an absence and not a bad parameter
     /// ([`messages::UNPLACEABLE_RESOURCE_ARN_NOT_FOUND`]).
     NoEntity,
-    /// A value that is no Glue resource ARN ([`is_glue_resource_arn`]) — a bare resource
-    /// name, an ARN of another service, an ARN missing a field, a value that is no ARN at
-    /// all. There is no address to look anything up by, so the member is refused
-    /// ([`INVALID_RESOURCE_ARN_MESSAGE`]).
-    NotGlueResourceArn,
+    /// A value that addresses no Glue resource at all ([`is_glue_resource_address`]) — a
+    /// bare resource name, an ARN of another service, an ARN missing a field, a value that
+    /// is no ARN at all, or a Glue resource ARN whose resource portion names no Glue
+    /// resource TYPE ([`names_glue_resource_type`]). There is no address to look anything
+    /// up by, so the member is refused ([`INVALID_RESOURCE_ARN_MESSAGE`]).
+    NotGlueResourceAddress,
 }
 
 /// How many characters a `ResourceArn` may carry: the modelled `@length` bound of
@@ -305,17 +317,169 @@ pub fn is_glue_resource_arn(value: &str) -> bool {
             .any(|partition| fields[1] == *partition)
 }
 
-/// What the tagging surface's `ResourceArn` addresses: the Glue resource it names, the
-/// absence of any entity under a Glue ARN that names none, or a value that is no Glue
-/// resource ARN at all. See [`TaggedResourceAddress`].
-pub fn resolve_tagged_resource(resource_arn: &str) -> TaggedResourceAddress {
-    if !is_glue_resource_arn(resource_arn) {
-        return TaggedResourceAddress::NotGlueResourceArn;
+/// The ARN resource-type segments of the Glue resource types this service recognises but
+/// holds NO tag set of: the kinds addressed by a Glue ARN of their own whose create models
+/// no `Tags` map, so a tagging call's ARN can name one and still place no entity.
+///
+/// Source: the resource types this crate already reads or mints a Glue ARN of beside the
+/// taggable kinds — the catalog table, addressed under its database
+/// (`table/<database>/<name>`, the form an integration's table properties and a catalog
+/// resource policy name a table by), a table's versions and partitions, the user defined
+/// functions of a database, the development endpoint whose create is a scaffold here, the
+/// zero-ETL integration, and the record of one resource's integration properties, whose
+/// segment the model spells and this crate mints
+/// ([`INTEGRATION_RESOURCE_PROPERTY_ARN_SEGMENT`], named here rather than respelled so the
+/// two cannot drift) — each camel-cased exactly as the resource portion of a Glue ARN spells
+/// the type, as [`TAGGED_RESOURCE_TYPES`] is. They are listed beside that table so one
+/// reading answers whether a resource portion names a Glue resource type at all
+/// ([`names_glue_resource_type`]).
+///
+/// It grows with every further Glue ARN form this crate learns to mint or resolve: a type
+/// segment named by NEITHER table is read as naming no Glue resource type, so leaving a new
+/// one out moves its ARNs from the tagging surface's absence to its refusal of the member.
+pub const UNTAGGED_RESOURCE_TYPES: [&str; 7] = [
+    "devEndpoint",
+    "integration",
+    INTEGRATION_RESOURCE_PROPERTY_ARN_SEGMENT,
+    "partition",
+    "table",
+    "tableVersion",
+    "userDefinedFunction",
+];
+
+/// The whole resource portion of the ARN of the account's own Data Catalog: the type segment
+/// alone, with no name after it, which is the one Glue resource ARN form that carries none
+/// (a catalog registered INSIDE it carries its name — [`TaggedResourceKind::Catalog`]).
+pub const DATA_CATALOG_RESOURCE: &str = "catalog";
+
+/// Whether `resource` — the resource portion of a Glue resource ARN, its sixth field and
+/// everything after it ([`GlueArn::resource`]) — names a Glue resource TYPE, which is what
+/// makes the ARN an ADDRESS a lookup can be dispatched from.
+///
+/// A Glue resource ARN's resource portion is a resource-type segment followed by the name of
+/// one resource of that type (`database/<name>`, `table/<database>/<name>`), the account's
+/// own Data Catalog ([`DATA_CATALOG_RESOURCE`]) being the one form that is a type segment
+/// alone. So a portion that spells no type segment at all — a bare token, a colon-joined
+/// value, the empty portion — and one whose segment is no Glue resource type name the type
+/// of nothing: there is no resource of any kind for them to address, whatever follows.
+/// Whether the type is one that carries a tag set, and whether the resource is THERE, are
+/// separate answers ([`parse_tagged_resource`]).
+pub fn names_glue_resource_type(resource: &str) -> bool {
+    if resource == DATA_CATALOG_RESOURCE {
+        return true;
     }
-    match parse_tagged_resource(resource_arn) {
-        Some(resource) => TaggedResourceAddress::Resource(resource),
+    let Some((segment, _)) = resource.split_once('/') else {
+        return false;
+    };
+    TAGGED_RESOURCE_TYPES
+        .iter()
+        .any(|(candidate, _)| *candidate == segment)
+        || UNTAGGED_RESOURCE_TYPES.contains(&segment)
+}
+
+/// Whether `value` ADDRESSES a Glue resource: it is spelled as a Glue resource ARN
+/// ([`is_glue_resource_arn`]) AND its resource portion names a Glue resource type
+/// ([`names_glue_resource_type`]).
+///
+/// This is the whole of what a tagging call's `ResourceArn` has to be for the surface to look
+/// anything up by it; a value that is not one addresses no resource of any type, so it is the
+/// member that is refused rather than an entity reported absent.
+pub fn is_glue_resource_address(value: &str) -> bool {
+    is_glue_resource_arn(value)
+        && parse_glue_arn(value).is_some_and(|arn| names_glue_resource_type(&arn.resource))
+}
+
+/// What the tagging surface's `ResourceArn` addresses: the Glue resource it names, the
+/// absence of any entity under a Glue ARN whose resource type this service places none of,
+/// or a value that addresses no Glue resource at all. See [`TaggedResourceAddress`].
+pub fn resolve_tagged_resource(resource_arn: &str) -> TaggedResourceAddress {
+    if !is_glue_resource_address(resource_arn) {
+        return TaggedResourceAddress::NotGlueResourceAddress;
+    }
+    if let Some(resource) = parse_tagged_resource(resource_arn) {
+        return TaggedResourceAddress::Resource(resource);
+    }
+    // A kind that carries no tag set is still a resource this store PLACES, and a resource
+    // that is there has no tags rather than no tag reading at all.
+    match parse_untagged_resource(resource_arn) {
+        Some(resource) => TaggedResourceAddress::UntaggedResource(resource),
         None => TaggedResourceAddress::NoEntity,
     }
+}
+
+/// A Glue resource addressed by an ARN whose KIND carries no tag set of its own — its create
+/// models no `Tags` map — and whose RECORD this store holds all the same, so the only question
+/// a tag read asks of it is whether it is THERE.
+///
+/// A resource of such a kind holds no tags, which is what the empty map a tag read reports
+/// says; that is not the same answer as an ARN this service can place no entity under at all
+/// ([`TaggedResourceAddress::NoEntity`]).
+///
+/// The catalog TABLE is the one such kind here, because it is the one whose ARN a tag read is
+/// RECORDED answering with the empty map. The other Glue resource types that carry no tag set
+/// ([`UNTAGGED_RESOURCE_TYPES`]) stay absences: a user defined function, a development endpoint
+/// and an integration have no record in this store at all, and for the ARN forms of the records
+/// that hang off a table — a partition ([`TableEntry::partitions`]), an archived version
+/// ([`TableEntry::archived_versions`]) — no recording and no doc states what a tag read answers,
+/// so nothing here guesses one. The account's own Data Catalog
+/// ([`DATA_CATALOG_RESOURCE`]) is the namespace those records live IN rather than a record of
+/// its own. A kind joins this enum when a recording states the read's answer for its ARN form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UntaggedResource {
+    /// `table/<database>/<name>`: a catalog table, whose create models no `Tags` map, held in
+    /// a database of the catalog the ARN's account field names ([`table_arn`] spells the
+    /// same form).
+    Table {
+        /// Field 4 of the ARN: the Region whose estate the table belongs to.
+        region: String,
+        /// Field 5 of the ARN, which for a Data Catalog resource is also the `CatalogId` it
+        /// lives under, exactly as [`TaggedResource::account_id`] is.
+        catalog_id: String,
+        /// The database that holds the table, folded as the catalog keys it.
+        database: String,
+        /// The table itself, folded the same way.
+        table: String,
+    },
+}
+
+impl UntaggedResource {
+    /// Field 4 of the ARN: the Region whose estate the resource belongs to, which every form
+    /// carries, so the Region check a tagging call makes is one check.
+    pub fn region(&self) -> &str {
+        match self {
+            Self::Table { region, .. } => region,
+        }
+    }
+}
+
+/// The Glue resource of a kind carrying no tag set that `resource_arn` names, or `None` when
+/// the ARN names no resource of one of those kinds — it is no Glue ARN, its resource portion
+/// names another type, or it names the type but no single resource of it.
+///
+/// Only the KIND and the identity fields are read here; whether this store holds the resource
+/// is [`ComAmazonawsGlueAwsglueState::holds_untagged_resource`]'s answer, exactly as
+/// [`parse_tagged_resource`] leaves that question to the tag-set accessor.
+pub fn parse_untagged_resource(resource_arn: &str) -> Option<UntaggedResource> {
+    let parsed = parse_glue_arn(resource_arn)?;
+    // The resource portion names exactly one resource of the kind: the type segment, then
+    // every part of the name that kind carries, each non-empty and nothing after them — the
+    // reading [`parse_tagged_resource`] makes of a taggable kind's portion.
+    let (segment, name) = parsed.resource.split_once('/')?;
+    if segment != TABLE_ARN_RESOURCE_TYPE {
+        return None;
+    }
+    let (database, table) = name.split_once('/')?;
+    if database.is_empty() || table.is_empty() || table.contains('/') {
+        return None;
+    }
+    // A database and a table are keyed by the Hive-compatible fold of their names
+    // ([`fold_name`]), so an ARN resolves the record whatever case it spells them in.
+    Some(UntaggedResource::Table {
+        region: parsed.region.clone(),
+        catalog_id: parsed.account_id.clone(),
+        database: fold_name(database),
+        table: fold_name(table),
+    })
 }
 
 /// The message a refusal carries for a `ResourceArn` of a known kind that names no
@@ -349,10 +513,12 @@ pub fn tagged_resource_not_found_message(resource: &TaggedResource, resource_arn
 /// the refusal carries that surface's own miss sentence rather than one generic sentence for
 /// every kind — "Job not found." for a job ARN ([`messages::JOB_NOT_FOUND`], the sentence
 /// every job-definition lookup answers), the database surface's sentence naming the database
-/// ([`messages::database_not_found`]) for a database ARN, and the crawler-definition
-/// surface's naming the crawler ([`messages::crawler_not_found`]) for a crawler ARN. The
-/// name in a sentence that carries one comes from the ARN the request sent, resolved exactly
-/// as the store keys it; the ARN itself is never echoed.
+/// ([`messages::database_not_found`]) for a database ARN, the crawler-definition surface's
+/// naming the crawler ([`messages::crawler_not_found`]) for a crawler ARN, and the registry
+/// surface's rendering of the reference it resolved by
+/// ([`messages::registry_not_found_for_arn`]) for a registry ARN. Each sentence's variable
+/// parts come from the ARN the request sent: a NAME resolved exactly as the store keys that
+/// kind, and the ARN itself only where the sentence reports the reference it was addressed by.
 ///
 /// Every other kind keeps the generic entity sentence
 /// ([`messages::TAGGED_RESOURCE_NOT_FOUND`]), which is RECORDED as the tag read's answer for
@@ -364,24 +530,26 @@ pub fn tagged_resource_not_found_message(resource: &TaggedResource, resource_arn
 /// The tag WRITES do not resolve their miss this way: theirs is the fixed sentence their own
 /// recordings state ([`messages::TAGGED_RESOURCE_NOT_FOUND`]), so this is the READ's wording
 /// and not the tagging surface's.
-pub fn tag_read_not_found_message(resource: &TaggedResource) -> String {
+pub fn tag_read_not_found_message(resource: &TaggedResource, resource_arn: &str) -> String {
     match resource.kind {
         TaggedResourceKind::Job => messages::JOB_NOT_FOUND.to_string(),
         TaggedResourceKind::Database => messages::database_not_found(&resource.name),
         TaggedResourceKind::Crawler => messages::crawler_not_found(&resource.name),
+        TaggedResourceKind::Registry => messages::registry_not_found_for_arn(resource_arn),
         _ => messages::TAGGED_RESOURCE_NOT_FOUND.to_string(),
     }
 }
 
-/// Whether the refusal of a `ResourceArn` that is not the ARN of a taggable Glue resource
-/// ([`parse_tagged_resource`] answers `None`) states any prose at all: it does NOT.
+/// Whether the refusal of a `ResourceArn` that addresses no Glue resource at all
+/// ([`is_glue_resource_address`] answers `false`) states any prose at all: it does NOT.
 ///
 /// RECORDED behaviour of the tagging surface: such a request is answered with the
 /// operation's modelled `InvalidInputException` carrying its CODE and no message member at
-/// all — the refusal says that the ARN is not one of this service's, and states neither the
-/// value it was handed nor the resource types the member admits. One copy, shared by the
-/// three tagging operations that resolve a `ResourceArn` through [`parse_tagged_resource`],
-/// so none of them invents prose for a refusal the service words silently.
+/// all — the refusal says that the ARN addresses none of this service's resources, and
+/// states neither the value it was handed nor the resource types the member admits. One
+/// copy, shared by the three tagging operations that resolve a `ResourceArn` through
+/// [`resolve_tagged_resource`], so none of them invents prose for a refusal the service
+/// words silently.
 pub const INVALID_RESOURCE_ARN_MESSAGE: Option<String> = None;
 
 /// The message a refusal carries for a tag write that would leave the resource holding
@@ -503,6 +671,27 @@ impl ComAmazonawsGlueAwsglueState {
     /// API that projects this store — resolved it.
     pub fn resource_tags(&self, resource: &TaggedResource) -> Option<&HashMap<String, String>> {
         tag_set_of!(self, resource, get, as_ref, &)
+    }
+
+    /// Whether this store holds the resource `resource` names — one of a kind that carries
+    /// no tag set of its own, so being THERE is the whole of what a tag read asks about it.
+    ///
+    /// Each kind is looked up exactly where the surface that owns it looks it up, and under
+    /// the same identity its create stored it by: a catalog table lives in a database of the
+    /// catalog the ARN's account field names ([`ComAmazonawsGlueAwsglueState::database`]),
+    /// keyed by the fold the catalog stores both names under, which is the lookup
+    /// `GetTable` itself makes.
+    pub fn holds_untagged_resource(&self, resource: &UntaggedResource) -> bool {
+        match resource {
+            UntaggedResource::Table {
+                catalog_id,
+                database,
+                table,
+                ..
+            } => self
+                .database(catalog_id, database)
+                .is_some_and(|database| database.tables.contains_key(&fold_name(table))),
+        }
     }
 
     /// [`Self::resource_tags`] mutably: the ONE record every tag WRITE lands in, so a tag

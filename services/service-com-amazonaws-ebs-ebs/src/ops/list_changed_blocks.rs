@@ -3,8 +3,8 @@
 //! @op ListChangedBlocks
 //!
 //! Implemented: compares the blocks of two snapshots of one lineage out of
-//! [`crate::state`] and reports the indexes whose content differs, with each side's own
-//! block token. This is the ONLY file to touch for this operation.
+//! [`crate::state`] and reports the blocks of the second snapshot whose content differs
+//! from the first's, with each side's own block token. This is the ONLY file to touch for this operation.
 //!
 //! ## Shape of an operation
 //!
@@ -100,21 +100,13 @@
 #[allow(unused_imports)]
 use super::types::*;
 
-use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 use crate::state::{
-    decode_page_token, empty_snapshot_message, encode_page_token, is_well_formed_snapshot_id,
-    malformed_snapshot_id_message, snapshot_not_found_message, unrelated_snapshots_message,
-    Snapshot, MISSING_FIRST_SNAPSHOT_MESSAGE,
+    empty_snapshot_message, encode_page_token, is_well_formed_snapshot_id,
+    malformed_snapshot_id_message, page_resume_index, page_size, snapshot_not_found_message,
+    unrelated_snapshots_message, Snapshot, MISSING_FIRST_SNAPSHOT_MESSAGE,
 };
-
-/// The page size used when the request names no `MaxResults`.
-///
-/// The model bounds `MaxResults` at `range 100..10000` and documents no default, so the
-/// smallest page a caller may ask for is what an unasked-for page carries: it keeps the
-/// response bounded without inventing a larger limit than the model names anywhere.
-const DEFAULT_MAX_RESULTS: i32 = 100;
 
 // `#[operation_error]` below expands to an invocation of the LOCAL declarative
 // `smithy!` macro, which this line is what emits into the module. Without it the
@@ -209,8 +201,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // already made due, which was owed whether or not anybody listed.
         store.apply_due_transitions(now);
 
-        let page_size = usize::try_from(input.max_results.unwrap_or(DEFAULT_MAX_RESULTS))
-            .unwrap_or(0);
+        let page_size = page_size(input.max_results);
 
         // The snapshot the URI names, resolved first because every other member is read
         // relative to it. The READ path sees only a snapshot whose content is final
@@ -258,56 +249,28 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ));
         }
 
-        // The comparison itself: a block index is CHANGED when the two snapshots do not
-        // hold the same content at it — one holds a block the other does not, or both
-        // hold one and the stored checksums of their bytes differ. Each side's token is
-        // the one that side hands out for that index, so a caller can read either
-        // version back through `GetSnapshotBlock`; the side that holds no block at the
-        // index reports no token for it — "this value is absent if the first snapshot does
-        // not have the changed block that is on the second snapshot" (`ChangedBlock`).
-        let changed: Vec<ChangedBlock> = changed_indexes(first, second)
-            .into_iter()
-            .map(|block_index| ChangedBlock {
-                block_index: Some(block_index),
-                first_block_token: first
-                    .blocks
-                    .get(&block_index)
-                    .map(|entry| entry.block_token.clone()),
-                second_block_token: second
-                    .blocks
-                    .get(&block_index)
-                    .map(|entry| entry.block_token.clone()),
-            })
-            .collect();
+        // The comparison itself ([`changed_blocks`]): every reported block is a block OF
+        // the snapshot the URI names, so each one carries that side's own token and the
+        // first side's token only where that side holds the same index — "this value is
+        // absent if the first snapshot does not have the changed block that is on the
+        // second snapshot" (`ChangedBlock`).
+        let changed: Vec<ChangedBlock> = changed_blocks(first, second);
 
-        // `NextToken` wins over `StartingBlockIndex`: "If you specify NextToken, then
-        // StartingBlockIndex is ignored."
-        //
-        // A `NextToken` this service issued always names a changed index of the snapshot
-        // the URI names (it is minted from the first changed index the previous page did
-        // not report), so the token is checked against the comparison just computed, not
-        // merely decoded: a value that names another snapshot, or an index this
-        // comparison does not report, is refused.
-        let starting_block_index = match input.next_token.as_deref() {
-            Some(token) => decode_page_token(token)
-                .filter(|(token_snapshot_id, next_index)| {
-                    *token_snapshot_id == input.second_snapshot_id
-                        && changed
-                            .iter()
-                            .any(|block| block.block_index == Some(*next_index))
-                })
-                .map(|(_, next_index)| next_index)
-                .ok_or_else(|| {
-                    validation(
-                        "INVALID_PAGE_TOKEN",
-                        format!(
-                            "NextToken is not a page token this service issued for snapshot {}",
-                            input.second_snapshot_id
-                        ),
-                    )
-                })?,
-            None => input.starting_block_index.unwrap_or(0),
-        };
+        // Where the page starts, by the rule both listings of this service share
+        // ([`crate::state::page_resume_index`]): a `NextToken` wins over
+        // `StartingBlockIndex` and is checked against what THIS listing reports, which
+        // here is the comparison just computed.
+        let starting_block_index = page_resume_index(
+            input.next_token.as_deref(),
+            input.starting_block_index,
+            &input.second_snapshot_id,
+            |next_index| {
+                changed
+                    .iter()
+                    .any(|block| block.block_index == Some(next_index))
+            },
+        )
+        .map_err(|refusal| validation(refusal.reason, refusal.message))?;
 
         // "The list in the response will start from this block index or the next valid
         // block index in the snapshots" (`StartingBlockIndex`), and the comparison is
@@ -327,9 +290,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
         });
 
-        // Whether this answer reports any changed block at all. A changed index is one at
-        // least one side holds a block at, so a page carrying changed blocks always
-        // carries tokens, and a page carrying none carries none.
+        // Whether this answer reports any changed block at all. Every changed block is one
+        // the second snapshot holds, so a page carrying changed blocks always carries
+        // tokens, and a page carrying none carries none.
         let reports_changed_blocks = !page.is_empty();
 
         Ok(ListChangedBlocksOutput {
@@ -383,25 +346,37 @@ fn resolve<'store>(
     Err(not_found(snapshot_not_found_message(snapshot_id)))
 }
 
-/// Every block index at which `first` and `second` do not hold the same content,
-/// ascending.
+/// Every changed block of `second` relative to `first`, ascending by block index.
 ///
-/// The union of the two block maps, minus the indexes both hold the same bytes at —
-/// compared through the checksum each entry stores for its own bytes, which is a digest of
-/// exactly those bytes.
-fn changed_indexes(first: &Snapshot, second: &Snapshot) -> Vec<i32> {
-    let mut indexes: BTreeSet<i32> = second.blocks.keys().copied().collect();
-    indexes.extend(first.blocks.keys().copied());
-    indexes
-        .into_iter()
-        .filter(|block_index| {
-            match (first.blocks.get(block_index), second.blocks.get(block_index)) {
-                (Some(first_block), Some(second_block)) => {
-                    first_block.checksum != second_block.checksum
-                }
-                // An index only one of them holds is a block the other does not have.
-                _ => true,
-            }
+/// A `ChangedBlock` is "a block of data in an Amazon Elastic Block Store snapshot that is
+/// different from another snapshot of the same volume/snapshot lineage" and its
+/// `SecondBlockToken` is "the block token for the block index of the `SecondSnapshotId`"
+/// with no absence clause, while `FirstBlockToken` "is absent if the first snapshot does not
+/// have the changed block THAT IS ON THE SECOND SNAPSHOT" (`ChangedBlock`): the reported set
+/// is therefore walked over the blocks the SECOND snapshot holds, each kept when the first
+/// snapshot holds no block at that index or holds other bytes there — compared through the
+/// checksum each entry stores for its own bytes, which is a digest of exactly those bytes.
+/// An index the second snapshot holds no block at is not a changed block of it and is never
+/// reported.
+fn changed_blocks(first: &Snapshot, second: &Snapshot) -> Vec<ChangedBlock> {
+    second
+        .blocks
+        .iter()
+        .filter(|(block_index, second_block)| {
+            first
+                .blocks
+                .get(block_index)
+                .is_none_or(|first_block| first_block.checksum != second_block.checksum)
+        })
+        .map(|(block_index, second_block)| ChangedBlock {
+            block_index: Some(*block_index),
+            // Each side's token is the one that side hands out for that index, so a caller
+            // can read either version back through `GetSnapshotBlock`.
+            first_block_token: first
+                .blocks
+                .get(block_index)
+                .map(|entry| entry.block_token.clone()),
+            second_block_token: Some(second_block.block_token.clone()),
         })
         .collect()
 }

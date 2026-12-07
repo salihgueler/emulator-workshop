@@ -12,6 +12,12 @@
 //! call still sees the run starting, and a second start of a job already at its
 //! `MaxConcurrentRuns` is refused.
 //!
+//! What the run may ask for is bounded by the USAGE PROFILE the calling identity is bound to:
+//! a profile states each job parameter's `MinValue`/`MaxValue`, and a start whose value for a
+//! bounded parameter falls outside that range is refused with `InvalidInputException` naming
+//! the range and the profile, before any run is recorded
+//! ([`crate::state::job_run_profile_refusal`]).
+//!
 //! The job's SCRIPT is then handed off ([`crate::state::perform_owed_job_runs`]): a run of a
 //! job is one execution of the script its `JobCommand$ScriptLocation` names, with this
 //! request's `Arguments` on its command line, so the state the run comes to rest in is
@@ -250,6 +256,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
+        // The worker types this service runs are a LARGER set than this checkout's model
+        // declares, so `WorkerType` is judged here rather than at the boundary
+        // (`skip_validation` on `StartJobRunRequest`), exactly as the create judges its own
+        // ([`crate::service::worker_types`]).
+        if let Some(message) = crate::service::worker_types::worker_type_refusal(
+            "workerType",
+            input.worker_type.as_deref(),
+        ) {
+            return Err(crate::scaffolded::Scaffolded::validation(message));
+        }
+
         let Some(state) = crate::state::service_state(&*self.engine) else {
             // An unreachable store is an internal mounting fault, reported through this
             // operation's own server error, the same way `CreateJob` reports it.
@@ -262,8 +279,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
 
         // `JobName` is `@required` with `length 1..255`, and `Timeout`'s `range 1..` and
-        // the `WorkerType`/`ExecutionClass` enums are refused at the boundary — so the
-        // checks here are the ones the MODEL cannot express.
+        // the `ExecutionClass` enum are refused at the boundary — so the checks here are the
+        // ones the MODEL cannot express, beside the worker type above.
 
         // "Jobs must have timeout values less than 7 days or 10080 minutes. Otherwise,
         // the jobs will throw an exception." (`StartJobRun$Timeout`.)
@@ -287,6 +304,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(invalid_input(
                 crate::state::messages::MAX_CAPACITY_EXCLUDES_WORKERS.to_string(),
             ));
+        }
+
+        // A usage profile is an admin's statement of what the identities bound to it may ask a
+        // job for — "the values that an admin sets for each job or session parameter configured
+        // in a Glue usage profile" (`ConfigurationObject`) — so a start whose value for a
+        // parameter that profile BOUNDS falls outside its `MinValue`/`MaxValue` is refused
+        // before any run is recorded, and the sentence states the range the profile configures
+        // and the profile the caller is bound to
+        // ([`crate::state::job_run_profile_refusal`]). Which profile that is comes from the
+        // CALLER's own identity rather than from this request, so the same start is admitted
+        // for one caller and refused for another.
+        if let Some(message) =
+            crate::state::job_run_profile_refusal(&*self.engine, ctx, &input)
+        {
+            return Err(invalid_input(message));
         }
 
         let now = ::std::time::SystemTime::now();
@@ -405,9 +437,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // process is spawned, no shell is involved, no host path is resolved and the script
         // can reach no host socket, process, library, file or environment variable: the only
         // destination its AWS SDK calls have is this same emulator, over the in-process
-        // callback. What one run spends is bounded before anything runs: one script at a time
-        // out of [`crate::state::MAX_CONCURRENT_JOB_SCRIPT_RUNS`], whose permit is taken
-        // before anything is handed off, at
+        // callback. What one run spends is bounded before anything runs: at most
+        // [`crate::state::MAX_CONCURRENT_JOB_SCRIPT_RUNS`] scripts run at a time, an execution
+        // that finds every interpreter held waiting for one rather than leaving its run
+        // unperformed, at
         // most [`crate::state::MAX_JOB_SCRIPT_RUNS_PER_CALL`] handed off per call, each
         // script stopped at [`crate::state::JOB_SCRIPT_RUN_CEILING`] (which clamps the job's
         // own `Timeout` down) and inside the step, memory, recursion and output ceilings the

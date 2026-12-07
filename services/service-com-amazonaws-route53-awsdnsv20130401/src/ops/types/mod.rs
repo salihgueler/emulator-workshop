@@ -20,10 +20,12 @@ pub mod change_cidr_collection_types;
 pub mod change_resource_record_sets_types;
 pub mod change_tags_for_resource_types;
 pub mod create_cidr_collection_types;
+pub mod create_health_check_source_types;
 pub mod create_health_check_types;
 pub mod create_hosted_zone_types;
 pub mod create_key_signing_key_types;
 pub mod create_query_logging_config_types;
+pub mod create_resource_record_set_protections_types;
 pub mod create_reusable_delegation_set_types;
 pub mod create_traffic_policy_instance_types;
 pub mod create_traffic_policy_types;
@@ -31,10 +33,12 @@ pub mod create_traffic_policy_version_types;
 pub mod create_vpc_association_authorization_types;
 pub mod deactivate_key_signing_key_types;
 pub mod delete_cidr_collection_types;
+pub mod delete_health_check_source_types;
 pub mod delete_health_check_types;
 pub mod delete_hosted_zone_types;
 pub mod delete_key_signing_key_types;
 pub mod delete_query_logging_config_types;
+pub mod delete_resource_record_set_protections_types;
 pub mod delete_reusable_delegation_set_types;
 pub mod delete_traffic_policy_instance_types;
 pub mod delete_traffic_policy_types;
@@ -49,8 +53,10 @@ pub mod get_dnssec_types;
 pub mod get_geo_location_types;
 pub mod get_health_check_count_types;
 pub mod get_health_check_last_failure_reason_types;
+pub mod get_health_check_source_types;
 pub mod get_health_check_status_types;
 pub mod get_health_check_types;
+pub mod get_hosted_zone_change_batch_types;
 pub mod get_hosted_zone_count_types;
 pub mod get_hosted_zone_limit_types;
 pub mod get_hosted_zone_types;
@@ -64,11 +70,16 @@ pub mod list_cidr_blocks_types;
 pub mod list_cidr_collections_types;
 pub mod list_cidr_locations_types;
 pub mod list_geo_locations_types;
+pub mod list_health_check_sources_types;
+pub mod list_health_checks_by_source_types;
 pub mod list_health_checks_types;
+pub mod list_hosted_zone_change_batches_types;
 pub mod list_hosted_zones_by_name_types;
 pub mod list_hosted_zones_by_vpc_types;
 pub mod list_hosted_zones_types;
 pub mod list_query_logging_configs_types;
+pub mod list_resource_record_set_changes_types;
+pub mod list_resource_record_set_protections_types;
 pub mod list_resource_record_sets_types;
 pub mod list_reusable_delegation_sets_types;
 pub mod list_tags_for_resource_types;
@@ -84,6 +95,7 @@ pub mod test_dns_answer_types;
 pub mod update_health_check_types;
 pub mod update_hosted_zone_comment_types;
 pub mod update_hosted_zone_features_types;
+pub mod update_hosted_zone_tier_types;
 pub mod update_traffic_policy_comment_types;
 pub mod update_traffic_policy_instance_types;
 
@@ -100,6 +112,8 @@ pub use change_tags_for_resource_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use create_cidr_collection_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
+pub use create_health_check_source_types::*;
+#[allow(ambiguous_glob_reexports, unused_imports)]
 pub use create_health_check_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use create_hosted_zone_types::*;
@@ -107,6 +121,8 @@ pub use create_hosted_zone_types::*;
 pub use create_key_signing_key_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use create_query_logging_config_types::*;
+#[allow(ambiguous_glob_reexports, unused_imports)]
+pub use create_resource_record_set_protections_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use create_reusable_delegation_set_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
@@ -122,6 +138,8 @@ pub use deactivate_key_signing_key_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use delete_cidr_collection_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
+pub use delete_health_check_source_types::*;
+#[allow(ambiguous_glob_reexports, unused_imports)]
 pub use delete_health_check_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use delete_hosted_zone_types::*;
@@ -129,6 +147,8 @@ pub use delete_hosted_zone_types::*;
 pub use delete_key_signing_key_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use delete_query_logging_config_types::*;
+#[allow(ambiguous_glob_reexports, unused_imports)]
+pub use delete_resource_record_set_protections_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use delete_reusable_delegation_set_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
@@ -158,9 +178,13 @@ pub use get_health_check_count_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use get_health_check_last_failure_reason_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
+pub use get_health_check_source_types::*;
+#[allow(ambiguous_glob_reexports, unused_imports)]
 pub use get_health_check_status_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use get_health_check_types::*;
+#[allow(ambiguous_glob_reexports, unused_imports)]
+pub use get_hosted_zone_change_batch_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use get_hosted_zone_count_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
@@ -188,7 +212,13 @@ pub use list_cidr_locations_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use list_geo_locations_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
+pub use list_health_check_sources_types::*;
+#[allow(ambiguous_glob_reexports, unused_imports)]
+pub use list_health_checks_by_source_types::*;
+#[allow(ambiguous_glob_reexports, unused_imports)]
 pub use list_health_checks_types::*;
+#[allow(ambiguous_glob_reexports, unused_imports)]
+pub use list_hosted_zone_change_batches_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use list_hosted_zones_by_name_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
@@ -197,6 +227,10 @@ pub use list_hosted_zones_by_vpc_types::*;
 pub use list_hosted_zones_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use list_query_logging_configs_types::*;
+#[allow(ambiguous_glob_reexports, unused_imports)]
+pub use list_resource_record_set_changes_types::*;
+#[allow(ambiguous_glob_reexports, unused_imports)]
+pub use list_resource_record_set_protections_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use list_resource_record_sets_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
@@ -227,6 +261,8 @@ pub use update_health_check_types::*;
 pub use update_hosted_zone_comment_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use update_hosted_zone_features_types::*;
+#[allow(ambiguous_glob_reexports, unused_imports)]
+pub use update_hosted_zone_tier_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]
 pub use update_traffic_policy_comment_types::*;
 #[allow(ambiguous_glob_reexports, unused_imports)]

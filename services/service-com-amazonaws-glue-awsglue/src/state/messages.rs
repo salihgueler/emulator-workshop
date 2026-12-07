@@ -3,16 +3,25 @@
 //! The wording of every refusal this service answers with, so one miss reads the same
 //! wherever it is reported.
 
-/// A crawler lookup (`GetCrawler`, and the `UpdateCrawler` that addresses one the
-/// same way) for a name no crawler in this account has. Built from the request's
-/// `Name`, which is stored and matched exactly as sent.
+/// A crawler lookup (`GetCrawler`, `DeleteCrawler`, `StopCrawler`, and the listings and
+/// definitions that resolve one the same way) for a name no crawler in this account has.
+/// Built from the request's `Name`, which is stored and matched exactly as sent.
 ///
 /// RECORDED template for the crawler-DEFINITION reads. The run surface words the very same
-/// miss its own way ([`start_crawler_not_found`]), so neither of the two may be borrowed
-/// for the other.
+/// miss its own way ([`start_crawler_not_found`]), and so does the definition WRITE
+/// ([`CRAWLER_NOT_FOUND_FOR_UPDATE`]), so none of the three may be borrowed for another.
 pub fn crawler_not_found(name: &str) -> String {
     format!("Crawler entry with name {name} does not exist")
 }
+
+/// `UpdateCrawler` for a `Name` no crawler in this account has.
+///
+/// RECORDED constant, and the whole message: the definition WRITE states the miss over the
+/// member the request addressed the crawler by and withholds the value, where the definition
+/// READS name it ([`crawler_not_found`]) and the start of a crawl words it a third way
+/// ([`start_crawler_not_found`]) — the sentence belongs to the operation that refuses and
+/// not to the resource, so the requested name is NOT interpolated here.
+pub const CRAWLER_NOT_FOUND_FOR_UPDATE: &str = "Crawler with provided name does not exist";
 
 /// `StartCrawler` for a `Name` no crawler in this account has.
 ///
@@ -111,13 +120,13 @@ pub fn crawler_stopping(name: &str) -> String {
 /// is no scheduler for the call to stop. A crawler whose schedule is merely suspended is
 /// SERVED, because the state that call writes is the state it is in.
 ///
-/// NOT recorded: what is pinned is the behaviour — 400 with the operation's modelled
-/// `SchedulerNotRunningException`, the only class it declares for a crawler with no
-/// schedule — and, like the crawler-running refusal above, a sentence carrying only the
-/// requested `CrawlerName`.
-pub fn scheduler_not_running(name: &str) -> String {
-    format!("Scheduler for crawler with name {name} is not running")
-}
+/// RECORDED constant, and the whole message: the schedule-suspension surface states that
+/// the scheduler it was asked to stop is already stopped and echoes back NOTHING of the
+/// request — not the crawler the request addressed, not the state its schedule is in — so
+/// the sentence is fixed and carries no variable part, exactly as the resume of a crawler
+/// with no cron expression answers its own constant ([`NO_SCHEDULE_FOUND`]). The refusal is
+/// the operation's modelled `SchedulerNotRunningException`.
+pub const SCHEDULER_ALREADY_STOPPED: &str = "Scheduler is already stopped.";
 
 /// A request to put the schedule of a crawler that carries NO cron expression back in
 /// force ([`super::CrawlerEntry::has_schedule`]): there is no schedule to start.
@@ -284,20 +293,56 @@ pub fn parameter_value_not_valid(parameter: &str) -> String {
     )
 }
 
+/// Any schema-registry operation refusing a member whose value is outside the `@length`
+/// its modelled type declares — the `SchemaDefinition` of a schema create, a version
+/// registration or a validity check, which targets `SchemaDefinitionString` (length
+/// 1..170000).
+///
+/// RECORDED template: the fixed sentence plus ONE variable part, the PARAMETER the registry
+/// names the member by. It states both ends of the bound at once, so a value past the
+/// maximum and one short of the minimum read alike, and it echoes back nothing of the value
+/// the request sent — which for this member is a document of up to 170000 characters.
+pub fn parameter_length_outside_range(parameter: &str) -> String {
+    format!("The resource name contains too many or too few characters. Parameter Name: {parameter}")
+}
+
+/// A schema-registry LISTING whose `MaxResults` is outside the `@range` its modelled type
+/// declares (`MaxResultsNumber`, range 1..100).
+///
+/// RECORDED template: the fixed sentence plus three variable parts — the maximum the member
+/// admits, the value nothing at or below which is served (one below the minimum, which is
+/// how the registry states the lower end), and the `MaxResults` the request sent.
+pub fn max_results_outside_range(maximum: i64, minimum: i64, requested: &str) -> String {
+    format!(
+        "MaxResults cannot be greater than {maximum} (or) less than or equal to {}. \
+         MaxResults: {requested}",
+        minimum.saturating_sub(1)
+    )
+}
+
 /// `DeleteSchemaVersions` whose `Versions` names the schema set's check-pointed
 /// version. Stated by the operation: "When the range of version numbers contain check
 /// pointed version, the API will … not proceed with the deletion. You have to remove
 /// the checkpoint first using the DeleteSchemaCheckpoint API before using this API."
 ///
-/// NOT recorded: what is pinned is the behaviour — the operation's modelled
-/// `ConcurrentModificationException`, with nothing deleted — and a sentence stating that
-/// documented requirement, carrying the check-pointed version the request collided with.
-pub fn schema_version_is_checkpointed(version_number: i64) -> String {
-    format!(
-        "Schema version {version_number} is the checkpoint of this schema and cannot be \
-             deleted. Remove the checkpoint with DeleteSchemaCheckpoint first."
-    )
-}
+/// RECORDED constant, and the whole message: the refusal states the collision in fixed
+/// words and echoes back neither the check-pointed version nor the span the request named.
+pub const CHECKPOINT_VERSION_NOT_DELETABLE: &str = "Cannot delete checkpoint version.";
+
+/// `UpdateSchema` that asks for a new `Compatibility` without naming the
+/// `SchemaVersionNumber` the new mode is check-pointed at. Stated by the operation:
+/// "Version number required for check pointing".
+///
+/// RECORDED constant, and the whole message: it names neither the schema set nor the mode
+/// the request asked for.
+pub const SCHEMA_VERSION_CHECKPOINT_MISSING: &str = "Schema version checkpoint is missing.";
+
+/// `UpdateSchema` that asks for the `Compatibility` the schema set already has: a
+/// compatibility update records "the last time the compatibility mode was changed"
+/// (`SchemaCheckpoint`), so a mode that is not a change is nothing to check-point.
+///
+/// RECORDED constant, and the whole message: it names neither the schema set nor the mode.
+pub const COMPATIBILITY_ALREADY_SET: &str = "Cannot update to the same compatibility setting.";
 
 /// `DeleteSchemaVersions` whose `Versions` names the first version of the schema set.
 /// Stated by the operation: "You cannot use the DeleteSchemaVersions API to delete the
@@ -549,6 +594,54 @@ pub const JOB_NOT_FOUND: &str = "Job not found.";
 pub const MAX_CAPACITY_EXCLUDES_WORKERS: &str =
     "Please do not set Max Capacity if using Worker Type and Number of Workers.";
 
+/// A job DEFINITION that states its capacity as workers and states only HALF of it: the kind
+/// of worker without how many, or how many without which kind. "Instead, you should specify a
+/// `Worker type` and the `Number of workers`" (`CreateJobRequest$MaxCapacity`) — the two
+/// together are one capacity, so a definition carrying one of them alone sizes no job.
+///
+/// Recorded constant, and the whole message: entirely fixed text with no variable part,
+/// stating the two members in the same SPACED-OUT prose spelling
+/// [`MAX_CAPACITY_EXCLUDES_WORKERS`] states them in, and ending in a period. One constant,
+/// shared by the writes that carry a whole job definition, so a client matching the sentence
+/// recognises the refusal whichever of them reported it.
+pub const WORKER_TYPE_AND_COUNT_TOGETHER: &str =
+    "Please set both Worker Type and Number of Workers.";
+
+/// A job DEFINITION that allocates fewer workers of its `WorkerType` than the service admits
+/// for that type ([`super::min_workers_for_worker_type`]).
+///
+/// RECORDED template: fixed text around TWO variable parts — the worker type the definition
+/// named, echoed as it was sent, and the floor the service publishes for it, which is the
+/// value the check was made against rather than a number written into the sentence. Named in
+/// the same SPACED-OUT prose spelling the other capacity refusals use.
+pub fn worker_count_below_minimum(worker_type: &str, minimum: i32) -> String {
+    format!(
+        "To use Worker Type {worker_type}, minimum allowed value of Number of Workers is \
+         {minimum}."
+    )
+}
+
+/// A job DEFINITION whose `JobCommand` names the command the job runs and no script for it to
+/// run ([`super::script_location_defect`]).
+///
+/// RECORDED template: fixed text around ONE variable part, the command the definition named,
+/// taken from the request. It states both ways the member carries no value — absent and empty
+/// — in one sentence, because one check covers both, and it closes with no period, which is
+/// how the recorded response words it.
+pub fn script_location_null_or_empty(command_name: &str) -> String {
+    format!("Script location cannot be null or empty for {command_name} command")
+}
+
+/// A job DEFINITION that gives a worker configuration to a command the service does not size
+/// in workers ([`super::command_takes_a_worker_configuration`]).
+///
+/// RECORDED template: fixed text around ONE variable part, the command the definition named,
+/// taken from the request, and closing with no period. It names the `WorkerType` member in
+/// the same SPACED-OUT prose spelling the other capacity refusals use.
+pub fn worker_type_unsupported_for_command(command_name: &str) -> String {
+    format!("Worker Type is not supported for Job Command {command_name}")
+}
+
 /// `CreateCrawler` for an S3 target whose `EventQueueArn` (or `DlqEventQueueArn`) names a
 /// queue the crawler's `Role` is shown nothing about: its policies admit no call of that
 /// queue's own service on it ([`super::event_queue_refusal`]).
@@ -616,8 +709,7 @@ pub fn dynamodb_target_grant_missing(table: &str) -> String {
 }
 
 /// A job run addressed by the (job name, run id) PAIR that this endpoint holds no run
-/// under — the read (`GetJobRun`), the retry a start names (`StartJobRun$JobRunId`) and
-/// each entry of a stop the job holds no such run for (`BatchStopJobRun`).
+/// under — the read (`GetJobRun`) and the retry a start names (`StartJobRun$JobRunId`).
 ///
 /// Recorded CONSTANT, and the whole message: the service states the pair it could not
 /// resolve a run for — the job name and the run id — in fixed words and echoes back
@@ -627,7 +719,23 @@ pub fn dynamodb_target_grant_missing(table: &str) -> String {
 /// read, which resolves the run by the pair rather than the job first
 /// ([`crate::ops::get_job_run`]); only an operation that addresses the job DEFINITION
 /// reports the job itself as missing ([`JOB_NOT_FOUND`]).
+///
+/// The BATCH stop words the same absence as its own surface does
+/// ([`BATCH_STOP_JOB_RUN_NOT_FOUND`]), so this one is NOT the sentence a per-entry rejection
+/// carries.
 pub const JOB_RUN_NOT_FOUND: &str = "Job run not found for the given job name and runId.";
+
+/// The per-entry wording a BATCH stop (`BatchStopJobRun`) reports a run id the named job
+/// holds no run under with, in the `ErrorMessage` of that entry's `ErrorDetail` beside
+/// `ErrorCode` `EntityNotFoundException`.
+///
+/// Recorded CONSTANT, and the whole message: the sentence is fixed and echoes nothing back —
+/// the entry around the detail is what names the job and the run id
+/// ([`crate::ops::batch_stop_job_run`]). It is a DIFFERENT sentence from the one the
+/// single-run READ answers the same absence with ([`JOB_RUN_NOT_FOUND`]), recorded on its own
+/// surface, so a client can tell a per-entry rejection of a batch from a refusal of a read
+/// and neither may be reused for the other.
+pub const BATCH_STOP_JOB_RUN_NOT_FOUND: &str = "Job Run not found.";
 
 /// Each `BatchStopJobRun` entry for a run the named job DOES hold but whose current
 /// `JobRunState` leaves no stop to submit — a run that has already finished
@@ -692,12 +800,17 @@ pub const DASHBOARD_URL_RESOURCE_NOT_FOUND: &str = "Entity not found";
 /// ([`UNPLACEABLE_RESOURCE_ARN_NOT_FOUND`], recorded in a different case).
 pub const TAGGED_RESOURCE_NOT_FOUND: &str = "Entity not found";
 
-/// The miss a tagging call answers for a `ResourceArn` that IS a Glue resource ARN
-/// ([`crate::state::is_glue_resource_arn`]) under which this service places no entity at
-/// all: a resource type it dispatches no lookup for (a catalog table, a table version, a
-/// user defined function, a partition — none of which carries a tag set), a resource type
-/// Glue has none of, and a resource portion that names no one resource of the kind it
-/// spells.
+/// The miss a tagging call answers for a `ResourceArn` that ADDRESSES a Glue resource
+/// ([`crate::state::is_glue_resource_address`]) whose resource TYPE this service places no
+/// entity under at all: a resource type it dispatches no lookup for (a user defined function,
+/// a development endpoint, an integration), the ARN forms of the records that hang off a table,
+/// the account's own Data Catalog, and
+/// a resource portion that names a type but no one resource of it. It is also the READ's
+/// answer for a resource of a kind that carries no tag set
+/// ([`crate::state::UntaggedResource`]) that this endpoint does not hold — a catalog table no
+/// database holds — which is
+/// the same absence and reads the same as that surface's own table miss
+/// ([`TABLE_ENTITY_NOT_FOUND`]).
 ///
 /// RECORDED constant, and the whole message: the surface answers its modelled
 /// `EntityNotFoundException` with this fixed sentence — it names neither the ARN it was
@@ -707,7 +820,8 @@ pub const TAGGED_RESOURCE_NOT_FOUND: &str = "Entity not found";
 /// does place ([`TAGGED_RESOURCE_NOT_FOUND`]): the two are recorded independently and the
 /// recordings differ in case.
 ///
-/// A value that is no Glue resource ARN at all is no entity lookup to begin with: it earns
+/// A value that addresses no Glue resource at all — no Glue resource ARN, or one whose
+/// resource portion names no Glue resource type — is no entity lookup to begin with: it earns
 /// the operation's `InvalidInputException`, which carries no prose
 /// ([`crate::state::INVALID_RESOURCE_ARN_MESSAGE`]).
 ///
@@ -760,7 +874,7 @@ pub fn session_id_not_found(session_id: &str) -> String {
 pub const RUN_STATEMENT_SESSION_NOT_FOUND: &str = "Entity not found";
 
 /// A read of the Glue Identity Center configuration of an account that has none
-/// (`GetGlueIdentityCenterConfiguration`), and the delete of the same absent
+/// (`GetGlueIdentityCenterConfiguration`), and the delete or update of the same absent
 /// singleton.
 ///
 /// Recorded constant: the refusal names the Identity Center application Glue could not
@@ -1001,16 +1115,30 @@ pub const TABLE_UPDATE_CONCURRENT_MODIFICATION: &str =
 pub const JOB_METADATA_MISSING: &str = "Failed to start job run due to missing metadata.";
 
 /// A write that takes a JOB DEFINITION (`CreateJob`, `UpdateJob`) whose definition carries
-/// no value for a member the job cannot run without — the command it runs, or the role it
-/// runs under.
+/// no value for a STRUCTURE member the job cannot run without — the command it runs.
 ///
 /// RECORDED template: fixed text plus ONE variable part, the member the definition left out,
-/// spelled as the model spells that member of the definition (`JobUpdate$Command`,
-/// `JobUpdate$Role`) rather than as the wire path it travelled under. The members are judged
-/// in the order the definition declares them to be needed — the command before the role — so
-/// a definition missing both is refused about the command.
+/// spelled as the model spells that member of the definition (`JobUpdate$Command`) rather
+/// than as the wire path it travelled under. The members are judged in the order the
+/// definition declares them to be needed — the command before the role — so a definition
+/// missing both is refused about the command.
+///
+/// A member whose value is a STRING states the same requirement over both ways a string
+/// carries no value ([`job_definition_member_null_or_empty`]): such a member can be sent
+/// blank as well as left out, and the one check that covers both says so.
 pub fn job_definition_member_null(member: &str) -> String {
     format!("{member} should not be null.")
+}
+
+/// The same, for a STRING member of a job definition the job cannot run without — the role
+/// it runs under (`JobUpdate$Role`, documented "(required)").
+///
+/// RECORDED template, with the same one variable part: the sentence states BOTH ways such a
+/// member carries no value, because one check covers both — the member absent, and the
+/// member sent as a string with nothing in it — so a client reading it is told the rule and
+/// not just the case its own request hit.
+pub fn job_definition_member_null_or_empty(member: &str) -> String {
+    format!("{member} should not be null or empty.")
 }
 
 /// A write that takes a JOB DEFINITION (`CreateJob`, `UpdateJob`) whose `GlueVersion` is of
@@ -1146,10 +1274,20 @@ pub fn database_not_found(name: &str) -> String {
     format!("Database {} not found.", super::fold_name(name))
 }
 
-/// `CreateDatabase` (and `UpdateDatabase`, whose rename collides the same way) for
-/// a `DatabaseInput$Name` already taken. Recorded constant: the requested name is
-/// deliberately withheld.
+/// `CreateDatabase` for a `DatabaseInput$Name` already taken. Recorded constant: the
+/// requested name is deliberately withheld. `UpdateDatabase` never reaches it, because a
+/// submitted name that differs from the database being updated is refused as a rename
+/// ([`DATABASE_CANNOT_BE_RENAMED`]) before any destination is looked at.
 pub const DATABASE_ALREADY_EXISTS: &str = "Database already exists.";
+
+/// `UpdateDatabase` whose `DatabaseInput$Name` is not the `Name` the request addresses: the
+/// catalog does not move a database to another name, so the update is refused with the
+/// operation's modelled `InvalidInputException` and nothing is written.
+///
+/// RECORDED constant, and the whole message: the refusal states the rule and echoes back
+/// neither the name the database has nor the one the request submitted, and the sentence
+/// carries no trailing period.
+pub const DATABASE_CANNOT_BE_RENAMED: &str = "Database cannot be renamed";
 
 /// A Data Catalog metadata read of a DATABASE the caller holds no Lake Formation
 /// permission on ([`super::lake_formation`]), refused as unauthorized rather than
@@ -1187,6 +1325,21 @@ pub fn insufficient_lake_formation_describe_table(table_name: &str) -> String {
 /// deliberately withheld — like [`DATABASE_ALREADY_EXISTS`] and unlike
 /// [`database_not_found`], whose recorded wording does name its resource.
 pub const CATALOG_NOT_FOUND: &str = "Catalog not found.";
+
+/// A request whose `CatalogId` selects the DATA CATALOG an entity lives in but is not
+/// spelled the way such an id is ([`super::is_data_catalog_id`]): it carries no account-id
+/// prefix, or characters no catalog id is written with.
+///
+/// Recorded constant: the whole sentence pair is fixed text. It states the rule — the
+/// account-id prefix, and the characters an id may carry — and interpolates nothing: not
+/// the rejected id, not an account, not a Region and not a name. Being a verdict on the
+/// request rather than on the store, it is answered as the operation's modelled
+/// `InvalidInputException` before the catalog is resolved, so it never depends on which
+/// catalogs happen to exist ([`CATALOG_NOT_FOUND`] is the miss a WELL-FORMED id that names
+/// no catalog earns).
+pub const CATALOG_ID_INVALID: &str = "Catalog id is invalid. The catalog id must be \
+     prepended with the account id prefix and can only contain lowercase letters, numbers, \
+     underscores, and slashes.";
 
 /// A `DeleteCatalog` whose `CatalogId` addresses the account's own Data Catalog — the
 /// catalog every account HAS, which holds the catalogs a create registers and is not
@@ -1240,13 +1393,26 @@ pub fn federation_source_not_registered(source: &str) -> String {
 
 /// `CreateCatalog` for a `Name` the account already holds a catalog under.
 ///
-/// RECORDED constant, and the whole message: the sentence is fixed text that names the
-/// resource kind and withholds the requested name, and it ends with the word `exists` —
-/// no terminal full stop. Each surface words its own already-exists condition, so this
-/// one is NOT derived from the database duplicate's sentence
-/// ([`DATABASE_ALREADY_EXISTS`], which does carry a stop) any more than it is from the
-/// blueprint's or the workflow's.
-pub const CATALOG_ALREADY_EXISTS: &str = "Catalog already exists";
+/// RECORDED constant, and the whole message: fixed text that names the resource kind,
+/// withholds the requested name, and closes on a full stop.
+///
+/// DECIDED here, because two recordings of this ONE condition disagree about that closing
+/// stop and no request or stored value tells them apart: the period-terminated sentence is
+/// the one this surface answers. Every already-exists condition the Data Catalog words is
+/// the resource kind followed by the same clause and a full stop
+/// ([`DATABASE_ALREADY_EXISTS`], [`TABLE_ALREADY_EXISTS`], [`PARTITION_ALREADY_EXISTS`],
+/// [`CONNECTION_ALREADY_EXISTS`], [`CRAWLER_ALREADY_EXISTS`], [`REGISTRY_ALREADY_EXISTS`]),
+/// and the catalog surface's own miss sentence ([`CATALOG_NOT_FOUND`]) closes the same way,
+/// so the catalog's duplicate sentence is read with the family it belongs to rather than as
+/// the single member of it that drops the stop.
+///
+/// The stop is NOT normalised across the OTHER conditions of this surface: a `Name` outside
+/// the character class a catalog name is built from
+/// ([`CATALOG_NAME_NOT_ALLOWED`]) still closes on the last letter of its last word.
+///
+/// Pinned, with that decision, by `tests/all/catalog_already_exists_terminal_stop.rs`, so
+/// re-editing the closing character fails a test rather than moving the divergence.
+pub const CATALOG_ALREADY_EXISTS: &str = "Catalog already exists.";
 
 /// `CreateCatalog` whose `Name` is the account's own id. Stated by the model: the
 /// catalog's name "Cannot be the same as the account ID" (`Catalog$Name`), because
@@ -1421,21 +1587,48 @@ pub const TEST_CONNECTION_NAMES_NO_CONNECTION: &str =
 pub const TEST_CONNECTION_STATES_TWO_CONNECTIONS: &str =
     "ConnectionName and TestConnectionInput cannot both be provided in the same request.";
 
-/// `TestConnection` for a connection definition this service accepted and then could not
-/// connect through.
+/// A call this service could serve only by reaching the data source a connection points at,
+/// and could not: `TestConnection` for a definition it accepted and then could not connect
+/// through, and an entity read of a source this emulator serves no connector for
+/// ([`crate::state::connector_entities`]).
 ///
 /// A unified connection names a data source OUTSIDE this emulator — a SaaS tenant, an
 /// authorization server, a database host — and this emulator opens no connection to anything
 /// outside itself, which is also why a stored connection carries no validation status at all
-/// (`ConnectionEntry::from_input`). So the test reaches no data source, and what it reports
+/// (`ConnectionEntry::from_input`). So the call reaches no data source, and what it reports
 /// is that failure rather than a success nothing verified.
 ///
-/// NOT recorded: what is pinned is the behaviour — 400 with the operation's modelled
-/// `InvalidInputException` — and the sentence names the one thing the attempt was decided
-/// by, the kind of data source the connection points at, taken from the definition under
-/// test.
-pub fn connection_test_did_not_reach_the_source(connection_type: &str) -> String {
+/// NOT recorded: what is pinned is the behaviour — 400 with the modelled failure the
+/// operation carries for it — and the sentence names the one thing the attempt was decided
+/// by, the kind of data source the connection points at, taken from the definition the call
+/// was made against. ONE sentence for the one condition, so the two surfaces cannot drift
+/// apart.
+pub fn connection_did_not_reach_the_source(connection_type: &str) -> String {
     format!("Unable to connect to the {connection_type} data source.")
+}
+
+/// An entity read (`ListEntities`) that names no connection to read the entities of. The
+/// member is optional on its own (`ListEntitiesRequest$ConnectionName`) and nothing else in
+/// the request names a data source, so a request carrying none asks for the entities of
+/// nothing.
+///
+/// NOT recorded: what is pinned is the behaviour — 400 with the operation's modelled
+/// `InvalidInputException` — and the sentence names the member the request has to carry, as
+/// this service states the same requirement over the connection test
+/// ([`TEST_CONNECTION_NAMES_NO_CONNECTION`]).
+pub const ENTITY_READ_NAMES_NO_CONNECTION: &str = "ConnectionName must be provided in the request.";
+
+/// An entity read whose `ParentEntityName` names no entity the source behind the connection
+/// holds ("Name of the parent entity for which you want to list the children").
+///
+/// NOT recorded: what is pinned is the behaviour — 400 with the operation's modelled
+/// `EntityNotFoundException`, the class of "a specified entity does not exist" — and the
+/// sentence names the entity the request addressed, read off the request, following the
+/// nearest recorded analogue this service has for a named miss of one resource
+/// ([`database_not_found`], "Database <name> not found."). A later fixer with a recording of
+/// this refusal should tighten the wording to it.
+pub fn source_entity_not_found(entity_name: &str) -> String {
+    format!("Entity {entity_name} not found.")
 }
 
 /// A read of the options of a connection TYPE (`DescribeConnectionType`) for a name that
@@ -1470,6 +1663,20 @@ pub fn connection_type_prefix_required(prefix: &str) -> String {
 /// The sentence states the resource kind and withholds the name asked for, as the recorded
 /// duplicate of a connection ([`CONNECTION_ALREADY_EXISTS`]) does for its own resource.
 pub const CONNECTION_TYPE_ALREADY_EXISTS: &str = "Connection type already exists.";
+
+/// The DELETE of a connection TYPE (`DeleteConnectionType`) for a name this account
+/// registered no custom connection type under — the name of a connector the service itself
+/// ships included, since such a connector is no registration of this account and so is not
+/// deletable.
+///
+/// RECORDED template: the one variable part is the connection type the request addressed,
+/// read off the request exactly as sent, and the sentence carries no trailing period. It is a
+/// DIFFERENT sentence from the READ's ([`CONNECTION_TYPE_NOT_AVAILABLE`]), which is the
+/// recorded wording of a different error class on that other operation, which is why the two
+/// are not one string.
+pub fn connection_type_not_found(connection_type: &str) -> String {
+    format!("Connection type {connection_type} does not exist")
+}
 
 /// `GetTable` for an address it cannot resolve — a table the database does not hold, or
 /// a `DatabaseName` the catalog holds no database under. Recorded constant: this read
@@ -1582,6 +1789,30 @@ pub fn registry_not_found_for_schema(name: &str) -> String {
     format!("Registry is not found. RegistryName: {name}")
 }
 
+/// The registry surface's miss of a registry addressed by its ARN alone — the tag READ's
+/// answer for a `ResourceArn` naming a registry this endpoint holds none of
+/// ([`crate::state::tag_read_not_found_message`]).
+///
+/// RECORDED template: the fixed text is "Registry is not found. RegistryName: ",
+/// ", RegistryArn: " and nothing after, and the one variable part is the registry ARN the
+/// request sent, echoed exactly as sent. The name component is the absent-member rendering
+/// ([`crate::state::ABSENT_MEMBER`]) rather than a value, because an address that is an ARN
+/// carries no registry NAME for the refusal to report — the surface renders back the
+/// reference it resolved by, member for member, as it does for a schema reference
+/// ([`crate::state::schema_id_description`]).
+///
+/// It is a THIRD wording of a registry miss beside [`registry_not_found`], which is what an
+/// operation addressing a registry by its `RegistryName` answers, and
+/// [`registry_not_found_for_schema`], which is what the schema read answers for the registry
+/// its `SchemaId` resolved to: each surface's sentence is recorded on its own, which is why
+/// none of them is borrowed for another.
+pub fn registry_not_found_for_arn(registry_arn: &str) -> String {
+    format!(
+        "Registry is not found. RegistryName: {}, RegistryArn: {registry_arn}",
+        crate::state::ABSENT_MEMBER
+    )
+}
+
 /// An operation of the integration API family that addresses ONE record by the ARN of
 /// the resource it belongs to, for a `ResourceArn` this account holds no such record
 /// for — the integration resource property read
@@ -1644,6 +1875,31 @@ pub const UNSUPPORTED_SOURCE_TABLE_PROPERTIES: &str =
 /// was addressed in — the same shape as the recorded `GetTable` miss. Shared by every
 /// schema lookup, so one operation's miss cannot drift from another's.
 pub const SCHEMA_NOT_FOUND: &str = "Schema is not found.";
+
+/// A schema-registry operation whose `SchemaId` resolves to a schema set this endpoint
+/// holds none of, stated with the ADDRESS the request looked it up by
+/// (`ListSchemaVersions`).
+///
+/// RECORDED template: the fixed sentence [`SCHEMA_NOT_FOUND`], then the three `SchemaId`
+/// members as the request sent them, label by label and in this order — so a caller holding
+/// several schema sets can tell which lookup missed. A member the request did not carry is
+/// spelled `null`; the labels, their order and their spelling are fixed text. The same
+/// address clause the version miss below carries, minus the two members a lookup that names
+/// no version has nothing to say about.
+pub fn schema_not_found_at(
+    registry_name: Option<&str>,
+    schema_name: Option<&str>,
+    schema_arn: Option<&str>,
+) -> String {
+    /// How a member the request did not carry is spelled in the labels below.
+    const ABSENT: &str = "null";
+    format!(
+        "{SCHEMA_NOT_FOUND} RegistryName: {}, SchemaName: {}, SchemaArn: {}",
+        registry_name.unwrap_or(ABSENT),
+        schema_name.unwrap_or(ABSENT),
+        schema_arn.unwrap_or(ABSENT)
+    )
+}
 
 /// A version read addressed by a `SchemaVersionId` no stored version carries
 /// (`GetSchemaVersion`).
@@ -1726,6 +1982,56 @@ pub fn schema_definition_invalid(data_format: &str, detail: &str) -> String {
 pub fn schema_already_exists(schema_name: &str) -> String {
     format!("Schema already exists. SchemaName: {schema_name}")
 }
+
+/// A `PutSchemaVersionMetadata` or `RemoveSchemaVersionMetadata` whose `MetadataKeyValue`
+/// does not carry both of its members.
+///
+/// NOT recorded: the model names both members of the wrapper optional, but a pair is
+/// addressed by BOTH of them — "a metadata key" and "a metadata key's corresponding value"
+/// (`MetadataKeyValuePair`) — so a wrapper naming one of them addresses no pair to put or
+/// remove. Stated in the fixed words every schema-registry wrapper refusal uses
+/// ([`super::SCHEMA_VERSION_REQUIRES_ID_OR_NUMBER`]), interpolating nothing.
+pub const METADATA_PAIR_REQUIRES_BOTH: &str =
+    "MetadataKey and MetadataValue have to be provided.";
+
+/// `PutSchemaVersionMetadata` for a key value pair the addressed schema version already
+/// holds.
+///
+/// NOT recorded: the sentence follows the template of the recorded create collision above
+/// ([`schema_already_exists`]) — the fixed collision sentence, then the MEMBERS the request
+/// addressed the pair by, spelled as the model spells them. Both are variable, because a
+/// pair is addressed by both of them: putting another value under a key the version already
+/// has is not a collision.
+pub fn schema_version_metadata_already_exists(
+    metadata_key: &str,
+    metadata_value: &str,
+) -> String {
+    format!(
+        "Metadata key value pair already exists. MetadataKey: {metadata_key}, MetadataValue: \
+         {metadata_value}"
+    )
+}
+
+/// `RemoveSchemaVersionMetadata` for a key value pair the addressed schema version does not
+/// hold.
+///
+/// RECORDED template: the fixed sentence, then the ADDRESS the refusal reports it for — the
+/// label `SchemaVersionId` and the id of the version the request resolved to, followed by the
+/// separator the service renders after it whether or not anything follows. What is missing is
+/// the metadata of that version, so the pair the request named is not echoed back.
+pub fn schema_version_metadata_not_found(schema_version_id: &str) -> String {
+    format!("Metadata is not found for the schema version. SchemaVersionId: {schema_version_id} ")
+}
+
+/// `PutSchemaVersionMetadata` against a schema version already holding as many metadata key
+/// value pairs as one version may hold — the documented maximum of ten
+/// ([`super::MAX_METADATA_PAIRS_PER_SCHEMA_VERSION`]).
+///
+/// RECORDED constant, and the whole message: the service states the limit as a resource limit
+/// of the metadata surface in FIXED words, naming neither the number, the version nor the
+/// pair that was refused.
+pub const SCHEMA_VERSION_METADATA_LIMIT_EXCEEDED: &str =
+    "Your resource limits for Schema Version Metadata have been exceeded.";
 
 /// A column statistics task run lookup (`GetColumnStatisticsTaskRun`) for an id no
 /// run in this account has. NOT recorded: the sentence follows the per-resource
@@ -1865,11 +2171,14 @@ pub const COLUMN_STATISTICS_TASK_SETTINGS_RUN_ALREADY_STARTED: &str =
 
 /// `StopColumnStatisticsTaskRun` for a table with no statistics run in flight — the
 /// operation's modelled `ColumnStatisticsTaskNotRunningException`, "thrown when you
-/// try to stop a task run when there is no task running". NOT recorded: what is
-/// pinned is the behaviour, and the sentence is fixed like the in-flight refusals
-/// above, naming neither the database nor the table.
+/// try to stop a task run when there is no task running".
+///
+/// RECORDED constant, and the whole message: the sentence states that no run of the
+/// requested database and table stands in the state a stop acts on, naming the MEMBERS the
+/// request addressed the run by rather than the values it sent — so neither the database nor
+/// the table is disclosed, as in the in-flight refusals above.
 pub const COLUMN_STATISTICS_TASK_NOT_RUNNING: &str =
-    "Column Statistics task for input table is not running";
+    "No task found in Running state for input database and table name combination";
 
 /// `CreateRegistry` for a `RegistryName` this account already holds. NOT recorded
 /// either: inferred from the recorded `CreateDatabase` duplicate, like
@@ -1947,13 +2256,31 @@ pub const BLUEPRINT_RUN_DEPLOYED_NOTHING: &str =
     "The blueprint's layout created no job, crawler or trigger, so the blueprint run deployed \
      no workflow.";
 
-/// A blueprint run lookup (`GetBlueprintRun`) for a `RunId` the named blueprint holds no
-/// run under. NOT recorded: the sentence follows the per-resource template of
-/// [`column_statistics_task_run_not_found`], built from the ADDRESS the request sent — the
-/// blueprint and the run id, which together name a blueprint run.
+/// A blueprint run lookup (`GetBlueprintRun`) that resolves no run at the address it was
+/// given — a `RunId` the named blueprint holds no run under, and a `BlueprintName` this
+/// account holds no blueprint under at all.
+///
+/// RECORDED template: the fixed text is "Blueprint run with id:", " and blueprint name:"
+/// and " not found", and the two variable parts are the `RunId` and the `BlueprintName` the
+/// request itself sent, which together are the whole address of a blueprint run. The read
+/// addresses the RUN, so BOTH halves of a miss are reported in these words rather than the
+/// blueprint surface's own sentence ([`BLUEPRINT_NOT_FOUND`]) — the recorded miss answers
+/// this sentence for an address whose blueprint this account holds nothing under either, the
+/// same way the workflow surface answers a workflow miss and a run miss alike
+/// ([`WORKFLOW_NOT_FOUND`]).
 pub fn blueprint_run_not_found(blueprint_name: &str, run_id: &str) -> String {
-    format!("Blueprint run {run_id} not found for blueprint {blueprint_name}.")
+    format!("Blueprint run with id:{run_id} and blueprint name:{blueprint_name} not found")
 }
+
+/// A blueprint run HISTORY read (`GetBlueprintRuns`) for a `BlueprintName` this account
+/// holds no blueprint under.
+///
+/// RECORDED constant, and the whole message: the history read answers with the service's
+/// generic absent-entity sentence — the same text [`WORKFLOW_NOT_FOUND`] carries — naming
+/// neither the blueprint nor the member it was addressed by, where the single-run read states
+/// the run's whole address ([`blueprint_run_not_found`]) and the blueprint surface names the
+/// member it was addressed by ([`BLUEPRINT_NOT_FOUND`]): each operation's wording is its own.
+pub const BLUEPRINT_RUNS_NOT_FOUND: &str = "Entity not found";
 
 /// The miss of the WORKFLOW surface: a `Name` that names no workflow this account holds
 /// (`GetWorkflow`, and every sibling that addresses a workflow the same way), and a `RunId`
@@ -1987,6 +2314,27 @@ pub fn no_starting_trigger(name: &str) -> String {
     format!("Workflow {name} doesn't have any starting trigger.")
 }
 
+/// `StopWorkflowRun` for a run whose execution is over without a stop having ended it: one that
+/// ran its course, and one that errored.
+///
+/// RECORDED constant, and the whole message: the sentence is FIXED and names neither the
+/// workflow nor the run, so one wording answers every such run. The stop is refused with the
+/// operation's modelled `IllegalWorkflowStateException`, which is the state-conflict class —
+/// the request named a run this account really holds.
+///
+/// A run a stop ALREADY ended, or is already ending, is refused in the words of that state
+/// instead ([`WORKFLOW_RUN_ALREADY_STOPPED`]): the two refusals are worded differently, down to
+/// their capitalisation, so neither is a second spelling of the other.
+pub const WORKFLOW_RUN_ALREADY_COMPLETED: &str = "Cannot stop an already completed Workflow run";
+
+/// `StopWorkflowRun` for a run a stop has already ended or is already ending.
+///
+/// RECORDED constant, and the whole message, worded as the service words this state and not as
+/// it words the run that finished on its own ([`WORKFLOW_RUN_ALREADY_COMPLETED`]). It names
+/// neither the workflow nor the run either, so one wording answers every run whose stop is
+/// already in hand.
+pub const WORKFLOW_RUN_ALREADY_STOPPED: &str = "Cannot stop an already stopped workflow";
+
 /// `StartJobRun` for a job that already has as many runs in flight as its
 /// `ExecutionProperty$MaxConcurrentRuns` admits.
 ///
@@ -1999,14 +2347,16 @@ pub fn no_starting_trigger(name: &str) -> String {
 pub const CONCURRENT_JOB_RUNS_EXCEEDED: &str = "Concurrent runs exceeded.";
 
 /// `StartWorkflowRun` for a workflow already running as many runs as it allows.
-/// DOCUMENTED template: `WorkflowRun$ErrorMessage` states this is the wording — "This
-/// error message describes any error that may have occurred in starting the workflow
-/// run. Currently the only error message is "Concurrent runs exceeded for workflow:
-/// `foo`."" — so the sentence is fixed and its one variable part is the workflow the
-/// request named. The start is refused with the operation's modelled
+///
+/// RECORDED template: the fixed text `Concurrent runs exceeded for workflow: ` around its one
+/// variable part, the workflow the request named, taken exactly as sent — and NO trailing
+/// full stop, which is where the recorded refusal differs from the way
+/// `WorkflowRun$ErrorMessage` quotes it in prose ("Currently the only error message is
+/// \"Concurrent runs exceeded for workflow: `foo`.\"", whose full stop closes the doc's own
+/// sentence). The start is refused with the operation's modelled
 /// `ConcurrentRunsExceededException`.
 pub fn concurrent_workflow_runs_exceeded(name: &str) -> String {
-    format!("Concurrent runs exceeded for workflow: {name}.")
+    format!("Concurrent runs exceeded for workflow: {name}")
 }
 
 /// A data quality rule recommendation run lookup
@@ -2045,8 +2395,11 @@ fn data_quality_not_found(resource: &str, id: &str) -> String {
     )
 }
 
-/// A `RunId` that is no data quality run id at all
-/// (`GetDataQualityRuleRecommendationRun`, `CancelDataQualityRuleRecommendationRun`).
+/// A `RunId` that is no data quality run id at all — on any operation that addresses one of
+/// the service's data quality runs by id, a rule recommendation run
+/// (`GetDataQualityRuleRecommendationRun`, `CancelDataQualityRuleRecommendationRun`) or a
+/// ruleset evaluation run (`GetDataQualityRulesetEvaluationRun`,
+/// `BatchGetDataQualityRulesetEvaluationRun`) alike.
 ///
 /// RECORDED constant apart from the grammar it quotes, which is the one prefix the store
 /// MINTS a run id with ([`crate::state::DATA_QUALITY_RUN_ID_PREFIX`]) rather than a second
@@ -2361,11 +2714,42 @@ pub const PARTITION_VALUES_CANNOT_BE_CHANGED: &str =
          property can't be changed.";
 
 /// A partition read (`GetPartition`) for a value list the addressed table holds no
-/// partition for, and a delete (one item of `BatchDeletePartition`) of one, which has
+/// partition for, and the single-partition delete (`DeletePartition`) of one, which has
 /// none to remove. RECORDED
 /// constant: the whole sentence is fixed — it names neither the values the request
 /// addressed nor the table they were looked for in.
+///
+/// The BATCH delete answers the same absence in its own words
+/// ([`BATCH_PARTITION_NOT_FOUND`]), because each surface's wording is recorded on its own.
 pub const PARTITION_NOT_FOUND: &str = "Cannot find partition.";
+
+/// The per-entry wording a BATCH partition delete (`BatchDeletePartition`) reports a value
+/// set the table holds no partition for with, in the `ErrorMessage` of that entry's
+/// `ErrorDetail` beside `ErrorCode` `EntityNotFoundException`.
+///
+/// RECORDED constant, and the whole message: the sentence is fixed — no trailing full stop —
+/// and names neither the values the entry addressed (the entry's own `PartitionValues` does
+/// that) nor the table. It is a DIFFERENT sentence from the one the single-partition surface
+/// answers the same absence with ([`PARTITION_NOT_FOUND`]): the two are recorded
+/// independently, so a client can tell a per-entry rejection of a batch from a refusal of a
+/// single-partition call, and neither may be reused for the other.
+pub const BATCH_PARTITION_NOT_FOUND: &str = "Partition not found";
+
+/// A partition value list that is over the aggregate byte ceiling the values of one
+/// partition are held to taken together
+/// ([`super::MAX_PARTITION_VALUES_AGGREGATE_BYTES`]) — the writes that would store such a
+/// partition and the reads and deletes that address one.
+///
+/// RECORDED template: the fixed sentence names the LIMIT and nothing of the request — not the
+/// values, not how many bytes they came to and not the table — and carries no trailing full
+/// stop. The number is read off the constant the check enforces, so the sentence cannot drift
+/// from the ceiling it states.
+pub fn partition_values_too_large() -> String {
+    format!(
+        "Aggregated size of partition values cannot exceed {} bytes",
+        super::MAX_PARTITION_VALUES_AGGREGATE_BYTES
+    )
+}
 
 /// A partition UPDATE (`UpdatePartition`, one entry of `BatchUpdatePartition`) of a value
 /// list the addressed table holds no partition for, so there is nothing to write to.
@@ -2380,14 +2764,6 @@ pub const PARTITION_NOT_FOUND: &str = "Cannot find partition.";
 pub fn partition_to_update_not_found(values: &[String]) -> String {
     format!("Partition [{}] not found", values.join(", "))
 }
-
-/// A partition-metadata read of the Lake Formation application-integration surface
-/// (`GetUnfilteredPartitionMetadata`, `GetUnfilteredPartitionsMetadata`) made with
-/// ordinary credentials rather than through a vended query session. RECORDED: the
-/// refusal carries NO wording at all — an empty message — so it discloses nothing
-/// about the catalog, and in particular nothing about whether the addressed partition
-/// exists.
-pub const UNFILTERED_PARTITION_METADATA_ACCESS_DENIED: &str = "";
 
 /// `CreateSecurityConfiguration` for a name already taken. NOT recorded: inferred
 /// from the recorded `CreateDatabase` duplicate, like [`CRAWLER_ALREADY_EXISTS`] —
@@ -2461,6 +2837,24 @@ pub fn usage_profile_already_exists(name: &str) -> String {
 /// rather than folded into one wording.
 pub fn usage_profile_not_found(name: &str) -> String {
     format!("UsageProfile {name} does not exists")
+}
+
+/// A request whose value for a job parameter falls outside the range the usage profile its
+/// caller is bound to configures for that parameter
+/// ([`super::job_run_profile_refusal`]).
+///
+/// RECORDED template: the fixed text `Provided ` … ` is not within the range [` … `] in ` …
+/// ` profile.`, with FOUR variable parts — the parameter as the profile keys it, the two bounds
+/// taken from that parameter's `MinValue`/`MaxValue` exactly as the profile states them, and the
+/// name of the profile the caller is bound to. A side the profile configures no bound on is
+/// stated empty, because the sentence states the range the profile configures and nothing else.
+pub fn value_outside_profile_range(
+    parameter: &str,
+    minimum: &str,
+    maximum: &str,
+    profile: &str,
+) -> String {
+    format!("Provided {parameter} is not within the range [{minimum},{maximum}] in {profile} profile.")
 }
 
 /// The same miss as [`usage_profile_not_found`], as `UpdateUsageProfile` words it: RECORDED
@@ -2588,6 +2982,26 @@ pub fn configuration_min_above_max(parameter: &str, section: &str, max_value: &s
              to max value {max_value}."
     )
 }
+
+/// A usage profile whose JOB configuration defaults exactly one of the two parameters that
+/// together state a job's capacity — the worker type and the number of workers
+/// ([`super::security_configurations`] holds the check).
+///
+/// RECORDED constant, and the whole message: it states the rule rather than the request, so
+/// it names neither the parameter the configuration did default nor the value it gave it, and
+/// one wording answers either half of the pair being the one supplied.
+pub const JOB_WORKER_DEFAULTS_INCOMPLETE: &str =
+    "Please set default value for both Worker type and Number of workers in jobs \
+     configuration, if you intend to set default for either parameter.";
+
+/// A mapping request — the field proposal (`GetMapping`) or the code that performs a mapping
+/// (`GetPlan`) — that states nowhere for the mapped data to go: neither a target table in
+/// `Sinks` nor a `Location` carrying the parameters of one
+/// ([`crate::ops::get_mapping::states_a_destination`] holds the check).
+///
+/// RECORDED constant, and the whole message: it states the rule rather than the request, so it
+/// names neither member, and one wording answers either of the two operations.
+pub const MAPPING_DESTINATION_MISSING: &str = "Either Sinks or Location must be non-empty.";
 
 /// A `PutDataCatalogExportConfiguration` whose `EncryptionConfiguration` is not the
 /// encryption the table bucket the export writes into is already protected by

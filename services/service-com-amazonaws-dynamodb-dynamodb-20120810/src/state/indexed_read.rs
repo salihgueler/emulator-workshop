@@ -67,6 +67,8 @@ pub fn unsupported_index_type(operation: &str) -> String {
 ///   ([`unsupported_index_type`]) rather than reported absent;
 /// * a strongly consistent read of a global secondary index is refused
 ///   ([`CONSISTENT_READ_ON_GLOBAL_INDEX_MESSAGE`]);
+/// * a global secondary index whose BUILD has not finished at `now` is no source a read can
+///   be served from ([`Table::global_index_is_building`]);
 /// * a read of every item attribute can only be served from a global index that projects
 ///   them all ([`all_attributes_unprojected`]).
 ///
@@ -78,6 +80,7 @@ pub fn resolve_index<'t>(
     index_name: Option<&str>,
     consistent_read: bool,
     selection: &Selection,
+    now: ::std::time::SystemTime,
 ) -> Result<Option<SecondaryIndex<'t>>, RequestError> {
     let Some(index_name) = index_name else {
         return Ok(None);
@@ -96,6 +99,15 @@ pub fn resolve_index<'t>(
             unknown_index_named(index_name)
         }
     })?;
+    // A GLOBAL index whose build has not finished holds no complete copy of the table's
+    // items yet, so it is no source a read can be served from: a read naming one is
+    // answered exactly as a read naming an index no table of this account declares is
+    // ([`unknown_index_named`]), rather than served a page out of a half-built index that
+    // the caller would read as the whole answer. The index is still THERE — its description
+    // reports the status it is in — which is what tells a client to wait.
+    if table.global_index_is_building(index_name, now) {
+        return Err(unknown_index_named(index_name));
+    }
     if consistent_read && index.global {
         return Err(RequestError::Validation(
             CONSISTENT_READ_ON_GLOBAL_INDEX_MESSAGE.to_string(),
@@ -604,17 +616,41 @@ pub enum EmptyStartKeyElement<'i> {
     NamesTheIndexKey(&'i str),
 }
 
+/// Which sentence a paged read states for an element of the `ExclusiveStartKey` it was
+/// handed that carries another type than the table's `AttributeDefinitions` declare for that
+/// key attribute, where the read pages a secondary INDEX.
+///
+/// Like the empty element above, this is one rule stated in two wordings, and which of them
+/// a token earns follows the READ it was handed to rather than the token: a table WALK
+/// DETAILS what it found — the index being walked beside the attribute and the two types —
+/// while a QUERY states the one fixed invalid-token sentence for every token it cannot place
+/// in the schema it pages, that element included. So each reader names its own
+/// ([`resume_from`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MistypedStartKeyElement {
+    /// The fixed invalid-token sentence ([`crate::state::START_KEY_INVALID_MESSAGE`]): what
+    /// `Query` states, whichever schema it pages.
+    InvalidToken,
+    /// The sentence that details the element: what `Scan` states.
+    NamesTheMismatch,
+}
+
 /// The place an `ExclusiveStartKey` resumes a read from, read back through the schema
 /// that read walks.
 ///
 /// "The data type for ExclusiveStartKey must be String, Number or Binary. No set data
 /// types are allowed" — and for an index read the token is the index's key together with
 /// the table's, because that pair is what addresses one entry of an index.
+///
+/// `empty_element` and `mistyped` are the two wordings the READERS differ in, each named by
+/// the reader that was handed the token ([`EmptyStartKeyElement`],
+/// [`MistypedStartKeyElement`]).
 pub fn resume_from(
     table: &Table,
     index: Option<&SecondaryIndex<'_>>,
     start: Option<&Item>,
     empty_element: EmptyStartKeyElement<'_>,
+    mistyped: MistypedStartKeyElement,
 ) -> Result<Option<ReadResume>, RequestError> {
     match (start, index) {
         (None, _) => Ok(None),
@@ -622,7 +658,7 @@ pub fn resume_from(
             table.key_of_start_key(start, empty_element)?,
         ))),
         (Some(start), Some(index)) => Ok(Some(ReadResume::Index(
-            table.index_key_of_start_key(index, start, empty_element)?,
+            table.index_key_of_start_key(index, start, empty_element, mistyped)?,
         ))),
     }
 }

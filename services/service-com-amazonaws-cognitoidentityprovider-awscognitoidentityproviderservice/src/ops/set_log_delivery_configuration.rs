@@ -10,6 +10,13 @@
 //! own member documents of the resource ([`log_destinations`]) — so a refused
 //! request leaves the pool's logging configuration exactly as it was.
 //!
+//! An ACCEPTED destination is also AUTHORIZED: the exported records are written by the
+//! log delivery service, and what lets it write into an Amazon S3 destination is that
+//! bucket's own policy, which Amazon S3 owns. So a set that accepts an `S3Configuration`
+//! writes the delivery's grants into that bucket's policy
+//! ([`s3_delivery_grants`]), rather than reporting a log export whose delivery nothing
+//! could ever authorise.
+//!
 //! ## Shape of an operation
 //!
 //! Each operation is a struct that owns the shared engine and implements
@@ -91,8 +98,18 @@ use super::types::*;
 // `#[path]` is needed because the generated `ops` module declares this file with a
 // `#[path]` of its own, which makes `src/ops/` the directory rustc looks in for a bare
 // child declaration.
+//
+// Crate-visible: the reading of WHICH Region a destination is addressed in is the same
+// whether the destination is being accepted here or written to later
+// ([`log_destinations::log_group_destination_region`]), so the export path calls this
+// module rather than restating it.
 #[path = "set_log_delivery_configuration/log_destinations.rs"]
-mod log_destinations;
+pub(crate) mod log_destinations;
+
+// What an ACCEPTED Amazon S3 destination grants the log delivery service on that bucket's
+// own policy, written where Amazon S3 holds it. Same `#[path]`, for the same reason.
+#[path = "set_log_delivery_configuration/s3_delivery_grants.rs"]
+mod s3_delivery_grants;
 
 // `#[operation_error]` below expands to an invocation of the LOCAL declarative
 // `smithy!` macro, which this line is what emits into the module. Without it the
@@ -210,19 +227,36 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ));
         }
 
-        let mut guard = state.lock();
-        let pool = guard
-            .pool_mut(&input.user_pool_id)
-            .ok_or_else(|| user_pool_not_found(&input.user_pool_id))?;
-
-        // A SET replaces the collection: what the pool reports from here on is
-        // exactly what this request carried, empty collection included.
-        pool.log_configurations = input.log_configurations;
-
         // The response renders the STORED configuration, which is also what
-        // `GetLogDeliveryConfiguration` reads back.
+        // `GetLogDeliveryConfiguration` reads back. The guard is released with it in
+        // hand: writing the delivery's grants onto a destination bucket is an await.
+        let stored = {
+            let mut guard = state.lock();
+            let pool = guard
+                .pool_mut(&input.user_pool_id)
+                .ok_or_else(|| user_pool_not_found(&input.user_pool_id))?;
+
+            // A SET replaces the collection: what the pool reports from here on is
+            // exactly what this request carried, empty collection included.
+            pool.log_configurations = input.log_configurations;
+            pool.to_log_delivery_configuration()
+        };
+
+        // The permissions the log delivery service needs to write the exported records
+        // live on the destination bucket, which Amazon S3 owns: an accepted Amazon S3
+        // destination is granted there.
+        s3_delivery_grants::grant_s3_log_export_delivery(
+            ctx,
+            &log_destinations::ConfiguredPool {
+                region: &pool_region,
+                account: &pool_account,
+            },
+            &stored.log_configurations,
+        )
+        .await;
+
         Ok(SetLogDeliveryConfigurationOutput {
-            log_delivery_configuration: Some(pool.to_log_delivery_configuration()),
+            log_delivery_configuration: Some(stored),
         })
     }
 }
@@ -429,7 +463,11 @@ const DELIVERABLE_SOURCES: [DeliverableSource; 2] = [
         required_plan: None,
     },
     DeliverableSource {
-        event_source: "userAuthEvents",
+        // The source the pool's user-activity export is configured for, named where the
+        // export itself reads it ([`crate::state::auth_events::log_export`]), so the
+        // configuration this call accepts and the records it turns on cannot name
+        // different sources.
+        event_source: crate::state::auth_events::log_export::USER_AUTH_EVENTS_SOURCE,
         destinations: &[
             "CloudWatchLogsConfiguration",
             "FirehoseConfiguration",

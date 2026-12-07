@@ -32,29 +32,52 @@
 //! ([`channel_delivery`]), the layout an expiry refusal spells the instant it names in
 //! ([`expiry_instant`]), and the `AWS/Kinesis` series a stream's data plane publishes about
 //! itself ([`stream_metrics`]), and the resolution every instant it reports and every
-//! instant a request hands it are taken at ([`reported_instants`]).
+//! instant a request hands it are taken at ([`reported_instants`]), and the data-freshness
+//! window every channel destination delivers on ([`data_freshness`]), and how many streams a
+//! listing's stream filter may name ([`stream_filter`]), and the ARN grammar an identifier
+//! that addresses a resource of one kind is resolved against ([`arn_format`]).
+//!
+//! It owns the queue records the same way ([`queues`]): the stream a queue delivers from, the
+//! position delivery begins at, the visibility timeout and dead-letter configuration every
+//! documented default is resolved into, the delivery state of each record the queue is
+//! tracking, and the `CREATING` -> `ACTIVE`, `UPDATING` -> `ACTIVE` and `DELETING` -> gone
+//! transitions the clock owes it ([`Queue::status`], [`Queue::is_held`]).
 
+mod arn_format;
 pub mod channel_delivery;
 mod channel_key_access;
+mod channel_key_kind;
 mod channels;
+mod data_freshness;
 mod expiry_instant;
+mod injected_stream_faults;
 mod kms_key;
+mod queues;
 mod reported_instants;
 mod reserved_tag_keys;
 mod service_execution_role;
 mod shard_reading;
+mod stream_filter;
 mod stream_metrics;
 mod streaming_table;
 mod write_quota;
+mod subscriptions;
+pub use subscriptions::*;
 
+pub use arn_format::*;
 pub use channel_key_access::*;
+pub use channel_key_kind::*;
 pub use channels::*;
+pub use data_freshness::*;
 pub use expiry_instant::*;
+pub use injected_stream_faults::*;
 pub use kms_key::*;
+pub use queues::*;
 pub use reported_instants::*;
 pub use reserved_tag_keys::*;
 pub use service_execution_role::*;
 pub use shard_reading::*;
+pub use stream_filter::*;
 pub use stream_metrics::*;
 pub use streaming_table::*;
 pub use write_quota::*;
@@ -65,11 +88,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::ops::types::{
     ChannelDescription, ChannelEncryptionConfiguration, ChannelLoggingConfiguration,
     ChannelStreamDescription, ChannelStreamIdentifier, ChannelSummary, ChildShard, CloudWatchLogs,
-    Consumer, ConsumerDescription, EnhancedMetrics, HashKeyRange,
-    MinimumThroughputBillingCommitmentOutput, Record, S3DestinationDescription,
-    S3TablesDestinationDescription, SequenceNumberRange, Shard, StreamDescription,
-    StreamDescriptionSummary, StreamModeDetails, StreamSummary, Tag, WarmThroughputObject,
-    METRICS_NAME_VALUES,
+    Consumer, ConsumerDescription, DeadLetterConfiguration, EnhancedMetrics, HashKeyRange,
+    MinimumThroughputBillingCommitmentOutput, QueueAttributes, QueueDescription, QueueRecord,
+    QueueStartingPosition, QueueStreamConfiguration, QueueStreamIdentifier, QueueSummary, Record,
+    S3DestinationDescription, S3TablesDestinationDescription, SequenceNumberRange, Shard,
+    StreamDescription, StreamDescriptionSummary, StreamModeDetails, StreamSummary, Tag,
+    WarmThroughputObject, METRICS_NAME_VALUES,
 };
 
 /// The region a stream is created in when the request carries no SigV4 credential scope
@@ -479,12 +503,6 @@ pub const S3_TABLES_RECORD_FORMAT_TYPES: &[&str] = &["GSR_JSON", "JSON"];
 /// channel" (`CreateChannelInput$StreamConfigurationList`), narrower than that member's
 /// modelled `@length` of 1..10000, which the boundary validator enforces.
 pub const MAX_STREAMS_PER_CHANNEL: usize = 1;
-
-/// The maximum age of undelivered data a destination gets when the request names none: "The
-/// maximum age, in seconds, of undelivered data before the channel delivers it to the
-/// destination. The default value is 300 seconds"
-/// (`S3DestinationConfiguration$DataFreshnessInSeconds`).
-pub const DEFAULT_DATA_FRESHNESS_SECONDS: i32 = 300;
 
 /// The storage class delivered objects get when the request names none: "STANDARD - The
 /// default storage class, for frequently accessed data"
@@ -939,12 +957,13 @@ pub struct ConsumerRecord {
     /// consumer it governs is where it is stored, and it is gone when the consumer is.
     pub policy: Option<String>,
     /// The subscriptions of this consumer whose event stream is STILL LIVE, keyed by the
-    /// shard each one holds and carrying the instant it was established — what a later
-    /// subscription to the same shard is judged against. An entry is written as a
-    /// subscription is established ([`Self::subscribed_at`]) and dropped as its event stream
-    /// ends ([`Self::subscription_ended`]), so a consumer whose last subscription is over
-    /// holds no shard here and the shards this map names are the ones being read right now.
-    pub subscriptions: HashMap<String, SystemTime>,
+    /// shard each one holds and carrying the instant it was established and whether a later
+    /// subscription has contested it ([`LiveSubscription`]) — what a later subscription to
+    /// the same shard is judged against. An entry is written as a subscription is established
+    /// ([`Self::subscribed_at`]) and dropped as its event stream ends
+    /// ([`Self::subscription_ended`]), so a consumer whose last subscription is over holds no
+    /// shard here and the shards this map names are the ones being read right now.
+    pub subscriptions: HashMap<String, LiveSubscription>,
 }
 
 impl ConsumerRecord {
@@ -971,47 +990,6 @@ impl ConsumerRecord {
             // subscription is `SubscribeToShard`'s to establish.
             subscriptions: HashMap::new(),
         }
-    }
-
-    /// Whether a subscription of this consumer to `shard_id` is still LIVE at `now`, so a
-    /// second one is refused rather than taking it over: "If you call SubscribeToShard again
-    /// with the same ConsumerARN and ShardId within 5 seconds of a successful call, you'll
-    /// get a ResourceInUseException. If you call SubscribeToShard 5 seconds or more after a
-    /// successful call, the second call takes over the subscription" (`SubscribeToShard`).
-    /// Only a subscription that has not ended is recorded at all, and the window above
-    /// bounds even that one, so a renewal of a subscription whose event stream is over
-    /// contends with nothing. Decided from the stored instant, so two reads at the same
-    /// instant agree.
-    pub fn holds_subscription(&self, shard_id: &str, now: SystemTime) -> bool {
-        self.subscriptions.get(shard_id).is_some_and(|established| {
-            // A subscription established at an instant later than `now` — a wall clock that
-            // moved backwards — still holds the shard.
-            !now.duration_since(*established)
-                .is_ok_and(|since| since >= SUBSCRIPTION_TAKEOVER_WINDOW)
-        })
-    }
-
-    /// Record that a subscription of this consumer to `shard_id` was established at `at` and
-    /// is now live, which is what the window above is then counted from. The entries the
-    /// window has rolled past are dropped with it, so the record holds at most the
-    /// subscriptions that are live.
-    pub fn subscribed_at(&mut self, shard_id: &str, at: SystemTime) {
-        self.subscriptions.retain(|_, established| {
-            !at.duration_since(*established)
-                .is_ok_and(|since| since >= SUBSCRIPTION_TAKEOVER_WINDOW)
-        });
-        self.subscriptions.insert(shard_id.to_string(), at);
-    }
-
-    /// Release the shard a subscription of this consumer to `shard_id` held: its event
-    /// stream has ENDED, so the subscription is no longer one a later call contends with.
-    /// "Your consumer starts receiving events of type SubscribeToShardEvent over the HTTP/2
-    /// connection for up to 5 minutes, after which time you need to call SubscribeToShard
-    /// again to renew the subscription if you want to continue to receive records"
-    /// (`SubscribeToShard`) — that renewal is what this makes possible, because a stream
-    /// that is over holds nothing.
-    pub fn subscription_ended(&mut self, shard_id: &str) {
-        self.subscriptions.remove(shard_id);
     }
 
     /// The consumer's status at `now`: `CREATING` until the transition its registration
@@ -1842,8 +1820,11 @@ impl Stream {
         }
     }
 
-    /// This record as the modelled `StreamDescriptionSummary`.
-    pub fn to_summary(&self, now: SystemTime) -> StreamDescriptionSummary {
+    /// This record as the modelled `StreamDescriptionSummary`. `queues` is how many queues
+    /// this account holds on the stream, which the QUEUE store answers
+    /// ([`ComAmazonawsKinesisKinesis20131202State::queues_on`]) because a queue is its own
+    /// record rather than part of the stream.
+    pub fn to_summary(&self, now: SystemTime, queues: usize) -> StreamDescriptionSummary {
         StreamDescriptionSummary {
             stream_name: self.name.clone(),
             stream_arn: self.arn.clone(),
@@ -1867,6 +1848,11 @@ impl Stream {
             // stream fell back to.
             max_record_size_in_ki_b: Some(self.max_record_size_in_ki_b),
             channel_count: Some(0),
+            // "The number of queues created on the data stream"
+            // (`StreamDescriptionSummary$QueueCount`), counted over the queues this account
+            // holds on it rather than stored on the stream, so a create and a delete of a
+            // queue are both reported here without touching the stream record.
+            queue_count: Some(i32::try_from(queues).unwrap_or(i32::MAX)),
             // "This field is only present for streams that use the on-demand capacity mode"
             // (`StreamDescriptionSummary$RecordDistributionStrategy`).
             record_distribution_strategy: self.reported_record_distribution(),
@@ -1976,6 +1962,11 @@ pub struct ComAmazonawsKinesisKinesis20131202State {
     /// within your Amazon Web Services account and Amazon Web Services Region"
     /// (`CreateChannelInput$ChannelName`).
     pub channels: HashMap<RegionalName, Channel>,
+    /// Every queue this emulator holds, keyed by region and name: "The name is scoped to the
+    /// Amazon Web Services account and Region used by the request, so two queues in different
+    /// accounts, or in the same account and different Regions, can have the same name"
+    /// (`CreateQueueInput$QueueName`).
+    pub queues: HashMap<RegionalName, Queue>,
     /// The minimum throughput billing commitment this account holds, `None` while it has
     /// never asked for one. ONE record, not one per region: what `UpdateAccountSettings`
     /// writes is "your account's updated settings" and what `DescribeAccountSettings` reports
@@ -2112,15 +2103,19 @@ impl ComAmazonawsKinesisKinesis20131202State {
     ) -> Result<(&Stream, &ConsumerRecord), ConsumerLookupFailure> {
         match (consumer_arn, stream_arn) {
             (Some(consumer_arn), _) => {
-                let (stream, consumer) = self
-                    .streams
-                    .values()
-                    .filter(|stream| stream.region == region && stream.is_held(now))
-                    .find_map(|stream| {
-                        stream
-                            .consumer_by_arn(consumer_arn)
-                            .map(|consumer| (stream, consumer))
-                    })
+                // A consumer's ARN is its stream's ARN extended ([`consumer_arn`] builds it),
+                // so the STREAM it names is resolved first and the consumer inside it: an ARN
+                // naming a stream this account and region do not hold names no consumer
+                // because the stream is not there, which is what the refusal states, and only
+                // a stream that IS held and carries no such consumer is a missing consumer.
+                // The push reader resolves a `ConsumerARN` the same way
+                // (`crate::ops::subscribe_to_shard`), so one ARN earns one answer whichever
+                // operation it reached.
+                let stream = self
+                    .stream_by_arn(now, region, stream_arn_of_consumer(consumer_arn))
+                    .ok_or(ConsumerLookupFailure::StreamNotFound)?;
+                let consumer = stream
+                    .consumer_by_arn(consumer_arn)
                     .ok_or(ConsumerLookupFailure::ConsumerNotFound)?;
                 // The members a request names beside the consumer's ARN must not conflict
                 // with the consumer that ARN resolves to.
@@ -2413,11 +2408,11 @@ impl ComAmazonawsKinesisKinesis20131202State {
     /// when this account and region hold no resource under that ARN.
     ///
     /// A `ResourceARN` addresses "the Kinesis resource" rather than one kind of it
-    /// (`^arn:aws.*:kinesis:.*:\d{12}:.*(stream|channel)/\S+$`, which the ARN of a consumer
-    /// registered with a stream satisfies too), and a stream, a channel and a stream consumer
-    /// each carry ONE stored tag set, so ONE lookup spans every kind this service holds:
-    /// whichever kind the ARN names, the tags answered are the stored set every tag write of
-    /// that resource wrote.
+    /// (`^arn:aws.*:kinesis:.*:\d{12}:.*(stream|channel|queue)/\S+$`, which the ARN of a
+    /// consumer registered with a stream satisfies too), and a stream, a channel, a queue and
+    /// a stream consumer each carry ONE stored tag set, so ONE lookup spans every kind this
+    /// service holds: whichever kind the ARN names, the tags answered are the stored set every
+    /// tag write of that resource wrote.
     pub fn resource_tags_by_arn(
         &self,
         now: SystemTime,
@@ -2426,6 +2421,12 @@ impl ComAmazonawsKinesisKinesis20131202State {
     ) -> Option<Vec<Tag>> {
         if let Some(channel) = self.channel_by_arn(region, arn) {
             return Some(channel.tags_ordered());
+        }
+        // A queue carries the tags its create assigned, which "you can also add, change, and
+        // remove... after the queue is created with TagResource and UntagResource"
+        // (`CreateQueueInput$Tags`).
+        if let Some(queue) = self.queue_by_arn(now, region, arn) {
+            return Some(queue.tags_ordered());
         }
         // A consumer's ARN is its stream's ARN extended, so the stream holding the resource
         // is resolved first and the kind decided from which record inside it the ARN names —
@@ -2557,9 +2558,9 @@ impl ComAmazonawsKinesisKinesis20131202State {
     /// [`Self::resource_tags_by_arn`] for a caller that WRITES the set it finds: one rule,
     /// one lookup, so the stored set a tag write changes is the very set a read reports.
     ///
-    /// It spans exactly the resource kinds that read spans, because a stream, a channel and a
-    /// stream consumer each carry ONE stored tag set: whichever kind the ARN names, an
-    /// assignment and an unassignment reach that very set.
+    /// It spans exactly the resource kinds that read spans, because a stream, a channel, a
+    /// queue and a stream consumer each carry ONE stored tag set: whichever kind the ARN
+    /// names, an assignment and an unassignment reach that very set.
     pub fn resource_tags_by_arn_mut(
         &mut self,
         now: SystemTime,
@@ -2573,6 +2574,11 @@ impl ComAmazonawsKinesisKinesis20131202State {
             return self
                 .channel_by_arn_mut(region, arn)
                 .map(|channel| &mut channel.tags);
+        }
+        if self.queue_by_arn(now, region, arn).is_some() {
+            return self
+                .queue_by_arn_mut(now, region, arn)
+                .map(|queue| &mut queue.tags);
         }
         self.streams
             .values_mut()
@@ -3243,20 +3249,6 @@ pub fn consumer_already_exists_message(consumer_name: &str, stream_name: &str) -
     )
 }
 
-/// How a subscription refuses a shard this consumer already holds one to: "If you call
-/// SubscribeToShard again with the same ConsumerARN and ShardId within 5 seconds of a
-/// successful call, you'll get a ResourceInUseException" (`SubscribeToShard`), which is the
-/// modelled "resource is not available for this operation" refusal. Built FROM the request,
-/// so the consumer and the shard at fault are what name it.
-pub fn consumer_already_subscribed_message(consumer_arn: &str, shard_id: &str) -> String {
-    format!(
-        "Consumer {consumer_arn} is already subscribed to shard {shard_id}; you can call \
-         SubscribeToShard again for the same consumer and shard {} seconds or more after a \
-         successful call",
-        SUBSCRIPTION_TAKEOVER_WINDOW.as_secs()
-    )
-}
-
 /// How a registration refuses a stream that already carries every consumer it may carry:
 /// "you can register up to 20 consumers per stream to use Enhanced Fan-out"
 /// (`RegisterStreamConsumer`). Built FROM the stored record, so the stream and the count at
@@ -3382,12 +3374,14 @@ pub fn channel_not_found_message(identifier: &str) -> String {
 
 /// How a read states that this account and region hold no Kinesis resource under the ARN
 /// the request named, for an operation whose `ResourceARN` addresses a resource of ANY kind
-/// it may name (`^arn:aws.*:kinesis:.*:\d{12}:.*(stream|channel)/\S+$`, which a `ConsumerARN`
-/// satisfies too): the sentence this service already states for the kind that ARN names, so
-/// one ARN is refused in one wording whatever operation it reached.
+/// it may name (`^arn:aws.*:kinesis:.*:\d{12}:.*(stream|channel|queue)/\S+$`, which a
+/// `ConsumerARN` satisfies too): the sentence this service already states for the kind that
+/// ARN names, so one ARN is refused in one wording whatever operation it reached.
 pub fn resource_not_found_message(arn: &str) -> String {
     if arn_names_channel(arn) {
         channel_not_found_message(arn)
+    } else if arn_names_queue(arn) {
+        queue_not_found_message(arn)
     } else if arn_names_consumer(arn) {
         // A consumer's ARN is its stream's ARN extended (`…stream/<name>/consumer/<name>:<ts>`),
         // so the thing not found is the CONSUMER that ARN names, under the stream it extends.
@@ -3461,13 +3455,25 @@ pub fn resource_policy_not_found_message(arn: &str) -> String {
     format!("No resource policy found for resource ARN {arn}.")
 }
 
-/// Whether `arn`'s resource segment names a CHANNEL, which is the other resource kind a
-/// `ResourceARN` may address. An ARN carries its resource kind in the segment after the last
+/// Whether `arn`'s resource segment names a CHANNEL, which is one of the other resource kinds
+/// a `ResourceARN` may address. An ARN carries its resource kind in the segment after the last
 /// `:` ([`channel_arn`] builds it as `channel/<name>`).
 fn arn_names_channel(arn: &str) -> bool {
     arn.rsplit(':')
         .next()
         .is_some_and(|resource| resource.starts_with("channel/"))
+}
+
+/// Whether `arn`'s resource segment names a QUEUE, the resource kind the `ResourceARN`
+/// expression admits beside a stream and a channel
+/// (`^arn:aws.*:kinesis:.*:\d{12}:.*(stream|channel|queue)/\S+$`): a queue carries tags, which
+/// "you can also add, change, and remove... after the queue is created with TagResource and
+/// UntagResource" (`CreateQueueInput$Tags`). Read the same way a channel's kind is
+/// ([`queue_arn`] builds it as `queue/<generated id>`).
+fn arn_names_queue(arn: &str) -> bool {
+    arn.rsplit(':')
+        .next()
+        .is_some_and(|resource| resource.starts_with("queue/"))
 }
 
 /// How a create states that this account and region already hold a channel under the name
@@ -4482,6 +4488,8 @@ pub enum RegionalListing {
     Streams,
     /// `ListChannels`, whose cursor names the channel its next page starts at.
     Channels,
+    /// `ListQueues`, whose cursor names the queue its next page starts at.
+    Queues,
 }
 
 impl RegionalListing {
@@ -4490,6 +4498,7 @@ impl RegionalListing {
         match self {
             Self::Streams => "listStreams",
             Self::Channels => "listChannels",
+            Self::Queues => "listQueues",
         }
     }
 }
@@ -4500,7 +4509,8 @@ impl RegionalListing {
 /// one region addresses, so ONE cursor serves them: the listing it was minted for, the
 /// region the page was served for, the resource the next page starts at, and the instant it
 /// was minted, since it expires. All of it travels INSIDE the token: a read mints one
-/// without writing anything a later caller could see.
+/// without writing anything a later caller could see. `ListQueues` pages the same way, and so
+/// reads the same cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegionalPageToken {
     /// The listing this cursor was minted for.

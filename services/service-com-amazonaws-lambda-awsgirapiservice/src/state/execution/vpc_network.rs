@@ -52,6 +52,13 @@
 //! name a matched `BLOCK` rule covers is answered that rule's `BlockResponse` way instead of
 //! out of the zone; an engine no such service is mounted on filters nothing.
 //!
+//! Past the firewall, the RESOLVER RULES in force in the VPC decide whether this resolver answers
+//! the query at all: a query whose name the most specific rule reaching the VPC sends away is
+//! forwarded to the resolvers that rule names, so what the client reads is what answered there
+//! and not what any zone holds — nothing at all, where nothing answers at the addresses the rule
+//! names. Those rules and their targets are the records of the service that owns Resolver rules,
+//! so the outcome is read out of the same register ([`::service_common::vpc_private_dns`]).
+//!
 //! A query the resolver answers is also RECORDED where the account asked for it: the Resolver
 //! query logging configurations associated with the VPC are the records of the service that owns
 //! them, so the record of the query is handed to that service through the same register
@@ -67,15 +74,18 @@ use ::std::net::{IpAddr, Ipv4Addr};
 
 use ::ipnet::Ipv4Net;
 use ::service_com_amazonaws_ec2_amazonec2::state as ec2;
+use ::service_common::dns_record_wire::{
+    RESPONSE_NAME_ERROR, RESPONSE_NO_ERROR, RESPONSE_SERVER_FAILURE,
+};
 use ::service_common::vpc_dns_firewall::{
     FirewallDecision, VpcQueryFilters, OVERRIDE_DNS_TYPE_CNAME,
 };
 use ::service_common::vpc_private_dns::{
-    established_not_to_exist, InVpcQuerySource, LoggedAnswer, LoggedQuery, PrivateZoneAnswer,
-    PrivateZoneCode, PrivateZoneRecord, QueryAdmission, VpcPrivateDnsPlane, CLASS_INTERNET,
-    PROTOCOL_UDP, SOURCE_ID_INSTANCE,
+    established_not_to_exist, ForwardedQuery, InVpcQuerySource, LoggedAnswer, LoggedQuery,
+    PrivateZoneAnswer, PrivateZoneCode, PrivateZoneRecord, QueryAdmission, VpcPrivateDnsPlane,
+    CLASS_INTERNET, PROTOCOL_UDP, SOURCE_ID_INSTANCE,
 };
-use ::simple_dns::rdata::{RData, A, AAAA, CNAME, MX, NS, PTR, TXT};
+use ::simple_dns::rdata::{RData, A, AAAA, CNAME, MX, NS, PTR};
 use ::simple_dns::{
     Name, Packet, PacketFlag, QCLASS, Question, ResourceRecord, CLASS, QTYPE, RCODE, TYPE,
 };
@@ -129,14 +139,69 @@ const REVERSE_ZONE: &str = "in-addr.arpa";
 /// as one that carries no readable DNS message is. Well above the one question a client asks.
 const MAX_QUESTIONS_PER_MESSAGE: usize = 16;
 
-/// The response codes this resolver answers with, as RFC 1035 §4.1.1 numbers them: no error,
-/// a server failure (what a resolver answers for a question it cannot have answered), and a
-/// name that does not exist.
-const RESPONSE_NO_ERROR: u8 = 0;
-/// See [`RESPONSE_NO_ERROR`].
-const RESPONSE_SERVER_FAILURE: u8 = 2;
-/// See [`RESPONSE_NO_ERROR`].
-const RESPONSE_NAME_ERROR: u8 = 3;
+// The response codes this resolver answers with are the tree's one reading of them
+// (`service_common::dns_record_wire`, imported above): no error, a server failure (what a
+// resolver answers for a question it cannot have answered), and a name that does not exist.
+
+/// What the DNS of a VPC answered one name with ([`VpcAttachment::answered_name`]): the names
+/// the reply chained the question on to, and the addresses it carried.
+#[derive(Debug, Clone, Default)]
+pub struct AnsweredName {
+    /// The names the reply chained the question on to, in the order it chained them — empty
+    /// for a name it answered without an alias.
+    pub chain: Vec<String>,
+    /// The addresses the reply carried, IPv4 first, as a resolver that prefers them answers.
+    pub addresses: Vec<IpAddr>,
+}
+
+/// The reply to ONE question, read apart ([`VpcAttachment::answered_of_type`]).
+#[derive(Debug, Clone, Default)]
+struct AnsweredRecords {
+    /// The addresses the answer section carried.
+    addresses: Vec<IpAddr>,
+    /// Its alias records: the name each was held under, and the name it stands for.
+    aliases: Vec<(String, String)>,
+}
+
+/// The names a reply chains a question about `name` on to, walked off its alias records: each
+/// alias stands for a name, and the name it stands for may itself stand at one.
+///
+/// Bounded by the records the reply carried, so a chain that comes back to a name it already
+/// passed through — which is what a zone holding a loop of aliases answers — ends there instead
+/// of being walked for ever.
+fn chained_names(name: &str, aliases: &[(String, String)]) -> Vec<String> {
+    let mut walked: Vec<String> = Vec::new();
+    let mut current = normalized_name(name);
+    while let Some((_, stands_for)) = aliases
+        .iter()
+        .find(|(held, _)| normalized_name(held) == current)
+    {
+        let next = normalized_name(stands_for);
+        if next == current || walked.contains(&next) {
+            break;
+        }
+        walked.push(next.clone());
+        current = next;
+        if walked.len() >= aliases.len() {
+            break;
+        }
+    }
+    walked
+}
+
+/// `name` as names are compared: without the trailing dot that spells the root explicitly, and
+/// case-folded — a name is compared without regard to case (RFC 4343).
+///
+/// The one folding this module reads a name through, which the name service above it reads a
+/// host through as well ([`super::guest_resolver`], after taking off the brackets an address
+/// literal may be written in) — so what counts as the same name cannot drift between the two.
+pub(super) fn normalized_name(name: &str) -> String {
+    let named = name.trim();
+    named
+        .strip_suffix('.')
+        .unwrap_or(named)
+        .to_ascii_lowercase()
+}
 
 /// ONE interface of the attachment: the private address EC2 handed it, and the range of the
 /// subnet it sits in.
@@ -382,12 +447,11 @@ impl VpcAttachment {
             answered.push(came_to);
         }
         let mut bytes = reply.build_bytes_vec().ok()?;
-        // The RESPONSE CODE is the low four bits of the second flag byte of the message
-        // header (RFC 1035 §4.1.1). The crate writes every other field of the reply and reads
-        // this one back (`Packet::rcode`), but exposes no setter for it, so it is written here
-        // over the header the crate itself just built.
-        let flags = bytes.get_mut(3)?;
-        *flags = (*flags & 0xF0) | (code & 0x0F);
+        // The RESPONSE CODE is written over the header the crate just built, through the tree's
+        // one write of it (`service_common::dns_record_wire::write_response_code`).
+        if !::service_common::dns_record_wire::write_response_code(&mut bytes, code) {
+            return None;
+        }
         // The queries this VPC's Resolver answered are recorded where the account asked for
         // them, which is the owning service's own write ([`Self::recorded`]).
         self.recorded(&asked.questions, &answered, code);
@@ -411,6 +475,30 @@ impl VpcAttachment {
             Some(Filtered::NoData) => return Answered::of(Vec::new(), RESPONSE_NO_ERROR, false),
             Some(Filtered::Record(record)) => {
                 return Answered::of(vec![*record], RESPONSE_NO_ERROR, false)
+            }
+            None => {}
+        }
+        // The RESOLVER RULES in force in this VPC decide the query before any zone is read for
+        // it: a query whose name the most specific rule reaching the VPC sends away goes to the
+        // resolvers that rule names, so nothing here answers it out of a zone. Which rules those
+        // are, which one decides the query and what answered at its targets are Route 53
+        // Resolver's own records, read out of the register that owns them
+        // ([`::service_common::vpc_private_dns`]).
+        match self.forwarded(question) {
+            // The query left the VPC and nothing answered: a resolver whose forwarders leave a
+            // query unanswered has no answer of its own for it, and the answer is not this
+            // resolver's authority's.
+            Some(ForwardedQuery::Unanswered) => {
+                return Answered::of(Vec::new(), RESPONSE_SERVER_FAILURE, false)
+            }
+            Some(ForwardedQuery::Answered(answered)) => {
+                let code = if answered.code == PrivateZoneCode::NxDomain {
+                    RESPONSE_NAME_ERROR
+                } else {
+                    RESPONSE_NO_ERROR
+                };
+                // Another resolver's answer, relayed: this one holds no authority for it.
+                return Answered::of(private_zone_records(&answered), code, false);
             }
             None => {}
         }
@@ -550,11 +638,48 @@ impl VpcAttachment {
         resolved
     }
 
+    /// What the VPC's own DNS server answers for `name`, ASKED OF IT the way a client asks:
+    /// the names the reply CHAINS the question on to, in the order it chained them, and the
+    /// addresses it carried.
+    ///
+    /// A resolver answers a question about a name an alias stands at with the alias record and
+    /// the records of the name it stands for, so what a client learns is the name the chain ENDS
+    /// at beside the addresses — the canonical name a lookup asking for the whole answer reports
+    /// ([`super::guest_resolver`]). A chain whose last name the reply carried no address for is
+    /// left for the caller to go on asking about, which is what a stub resolver does with one.
+    ///
+    /// Empty on both counts for a name the server holds nothing under; see [`Self::addresses_of`],
+    /// which is this answer's addresses alone.
+    #[must_use]
+    pub fn answered_name(&self, name: &str) -> AnsweredName {
+        let mut addresses: Vec<IpAddr> = Vec::new();
+        let mut aliases: Vec<(String, String)> = Vec::new();
+        for kind in [TYPE::A, TYPE::AAAA] {
+            let answered = self.answered_of_type(name, kind);
+            addresses.extend(answered.addresses);
+            for alias in answered.aliases {
+                if !aliases.contains(&alias) {
+                    aliases.push(alias);
+                }
+            }
+        }
+        AnsweredName {
+            chain: chained_names(name, &aliases),
+            addresses,
+        }
+    }
+
     /// The addresses of ONE family the server answers for `name`: the records of the reply to a
     /// question of that type.
     fn answered_addresses(&self, name: &str, kind: TYPE) -> Vec<IpAddr> {
+        self.answered_of_type(name, kind).addresses
+    }
+
+    /// The reply to a question of ONE type, read apart: the addresses it carried and the alias
+    /// records it answered with, each as the name it was held under and the name it stands for.
+    fn answered_of_type(&self, name: &str, kind: TYPE) -> AnsweredRecords {
         let Ok(asked) = Name::new(name) else {
-            return Vec::new();
+            return AnsweredRecords::default();
         };
         let mut query = Packet::new_query(LOOKUP_QUERY_ID);
         query.set_flags(PacketFlag::RECURSION_DESIRED);
@@ -565,28 +690,42 @@ impl VpcAttachment {
             false,
         ));
         let Ok(bytes) = query.build_bytes_vec() else {
-            return Vec::new();
+            return AnsweredRecords::default();
         };
         let Some(reply) = self.resolved(&bytes) else {
-            return Vec::new();
+            return AnsweredRecords::default();
         };
         let Ok(answered) = Packet::parse(&reply) else {
-            return Vec::new();
+            return AnsweredRecords::default();
         };
         if answered.rcode() != RCODE::NoError {
-            return Vec::new();
+            return AnsweredRecords::default();
         }
-        answered
-            .answers
-            .iter()
-            .filter_map(|record| match &record.rdata {
-                RData::A(A { address }) => Some(IpAddr::V4(Ipv4Addr::from(*address))),
-                RData::AAAA(AAAA { address }) => {
-                    Some(IpAddr::V6(::std::net::Ipv6Addr::from(*address)))
+        let mut read = AnsweredRecords::default();
+        for record in &answered.answers {
+            match &record.rdata {
+                RData::A(A { address }) => {
+                    read.addresses.push(IpAddr::V4(Ipv4Addr::from(*address)));
                 }
-                _other => None,
-            })
-            .collect()
+                RData::AAAA(AAAA { address }) => read
+                    .addresses
+                    .push(IpAddr::V6(::std::net::Ipv6Addr::from(*address))),
+                RData::CNAME(CNAME(stands_for)) => read
+                    .aliases
+                    .push((record.name.to_string(), stands_for.to_string())),
+                _other => {}
+            }
+        }
+        read
+    }
+
+    /// What the Resolver rules in force in this VPC do with one question, and `None` for a
+    /// question no rule of them sends away — as well as for a question whose TYPE this resolver
+    /// cannot name, which is one it answers nothing for either way.
+    fn forwarded(&self, question: &Question<'_>) -> Option<ForwardedQuery> {
+        let plane = self.plane.as_ref()?;
+        let record_type = type_keyword(question.qtype)?;
+        plane.forwarded(&self.vpc_id, &question.qname.to_string(), record_type)
     }
 
     /// What the PRIVATE HOSTED ZONES associated with this VPC hold for one question, and `None`
@@ -705,7 +844,7 @@ impl VpcAttachment {
 
     /// What the resolver holds for ONE question.
     fn answer_for(&self, asked: &Name<'_>, kind: QTYPE) -> Answer {
-        let name = asked.to_string().trim_end_matches('.').to_ascii_lowercase();
+        let name = normalized_name(&asked.to_string());
         let internal = ec2::private_dns_domain(&self.region).to_ascii_lowercase();
         if let Some(labels) = name.strip_suffix(&format!(".{REVERSE_ZONE}")) {
             return self.reverse_answer(asked, labels, kind, &internal);
@@ -948,17 +1087,12 @@ fn filtered_answer(asked: &Name<'_>, decision: FirewallDecision) -> Option<Filte
 ///
 /// This is the whole set of types a private hosted zone's answer is carried in below
 /// ([`private_zone_record`]): a record set of another type is one no question here asks for.
+///
+/// The tree's ONE reading of which type a question names
+/// (`service_common::dns_record_wire::record_type_keyword`), so this resolver and every other
+/// answer out of a hosted zone of this emulator name the same types.
 fn type_keyword(kind: QTYPE) -> Option<&'static str> {
-    match kind {
-        QTYPE::TYPE(TYPE::A) => Some("A"),
-        QTYPE::TYPE(TYPE::AAAA) => Some("AAAA"),
-        QTYPE::TYPE(TYPE::CNAME) => Some("CNAME"),
-        QTYPE::TYPE(TYPE::NS) => Some("NS"),
-        QTYPE::TYPE(TYPE::PTR) => Some("PTR"),
-        QTYPE::TYPE(TYPE::TXT) => Some("TXT"),
-        QTYPE::TYPE(TYPE::MX) => Some("MX"),
-        _other => None,
-    }
+    ::service_common::dns_record_wire::record_type_keyword(kind)
 }
 
 /// The answer section a private hosted zone's answer comes to, in the order the zone answered:
@@ -973,41 +1107,17 @@ fn private_zone_records(answered: &PrivateZoneAnswer) -> Vec<ResourceRecord<'sta
 }
 
 /// One record of such an answer, and `None` for a value that is not one of its own type.
+///
+/// The WIRE form of a record set's value is the tree's one reading of it
+/// (`service_common::dns_record_wire::resource_record`), so the records this resolver answers out
+/// of a zone and the ones a zone's own name servers answer carry the same bytes.
 fn private_zone_record(record: &PrivateZoneRecord) -> Option<ResourceRecord<'static>> {
-    let owner = Name::new(&record.name).ok()?.into_owned();
-    // A record set's TTL is held as the model declares it (`ResourceRecordSet$TTL`, 0..172800),
-    // and the header field it is written into is an unsigned 32-bit count of seconds.
-    let ttl = u32::try_from(record.ttl).unwrap_or(0);
-    let value = record.value.trim();
-    let rdata = match record.record_type.to_ascii_uppercase().as_str() {
-        "A" => RData::A(A {
-            address: u32::from(value.parse::<Ipv4Addr>().ok()?),
-        }),
-        "AAAA" => RData::AAAA(AAAA {
-            address: u128::from(value.parse::<::std::net::Ipv6Addr>().ok()?),
-        }),
-        "CNAME" => RData::CNAME(CNAME(Name::new(value).ok()?.into_owned())),
-        "NS" => RData::NS(NS(Name::new(value).ok()?.into_owned())),
-        "PTR" => RData::PTR(PTR(Name::new(value).ok()?.into_owned())),
-        // A `TXT` record set holds its character strings quoted, which is how Route 53 takes
-        // and reports them; what travels on the wire is the string itself.
-        "TXT" => RData::TXT(
-            TXT::new()
-                .with_string(value.trim_matches('"'))
-                .ok()?
-                .into_owned(),
-        ),
-        // "<preference> <exchange>" is the one form an `MX` value takes.
-        "MX" => {
-            let (preference, exchange) = value.split_once(char::is_whitespace)?;
-            RData::MX(MX {
-                preference: preference.trim().parse::<u16>().ok()?,
-                exchange: Name::new(exchange.trim()).ok()?.into_owned(),
-            })
-        }
-        _other => return None,
-    };
-    Some(ResourceRecord::new(owner, CLASS::IN, ttl, rdata))
+    ::service_common::dns_record_wire::resource_record(
+        &record.name,
+        &record.record_type,
+        record.ttl,
+        &record.value,
+    )
 }
 
 /// What one question came to in the resolver's own zone: a record, a name of its own zone with

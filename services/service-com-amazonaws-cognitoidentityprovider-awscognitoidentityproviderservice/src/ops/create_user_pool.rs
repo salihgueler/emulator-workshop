@@ -362,9 +362,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the request that creates the pool: the issuer is a URL a relying party
         // fetches later (`<iss>/.well-known/jwks.json`), so it has to name an
         // endpoint of this emulator rather than a regional host nothing on this
-        // machine resolves (`crate::state::issuer_endpoint_authority`).
+        // machine resolves (`crate::state::reached_endpoint_authority`).
         let issuer_endpoint =
-            crate::state::issuer_endpoint_authority(ctx.parts(), ctx.endpoint().as_str());
+            crate::state::reached_endpoint_authority(ctx.parts(), ctx.endpoint().as_str());
         let mut pool = crate::state::new_user_pool(
             input.pool_name.clone(),
             &region,
@@ -415,7 +415,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         pool.key_configuration = crate::state::effective_key_configuration(input.key_configuration);
         pool.issuer_configuration =
             crate::state::effective_issuer_configuration(input.issuer_configuration);
-        pool.acr_configuration = input.acr_configuration;
+        pool.acr_configuration =
+            crate::state::effective_acr_configuration(input.acr_configuration);
         pool.sms_authentication_message = input.sms_authentication_message;
         pool.tags = input.user_pool_tags.unwrap_or_default();
 

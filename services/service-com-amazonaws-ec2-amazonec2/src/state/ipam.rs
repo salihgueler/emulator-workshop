@@ -594,6 +594,34 @@ impl ComAmazonawsEc2Amazonec2State {
         }
         Some(view)
     }
+
+    /// The pool `pool_id` names as a call that ACTS on one resolves it: `None` when this
+    /// account holds no pool under that id — which a pool whose deletion has FINISHED is.
+    ///
+    /// A pool the clock has carried to [`IPAM_POOL_STATE_DELETE_COMPLETE`] has been deleted,
+    /// so there is nothing left of it to act on: an operation that names one as the subject or
+    /// the source of a change resolves it as ABSENT and refuses the id with the pool's own
+    /// `NotFound` code, exactly as it refuses an id no pool was ever minted for. The transient
+    /// [`IPAM_POOL_STATE_DELETE_IN_PROGRESS`] is the only state in which a deletion is still
+    /// under way, and so the only one a call is refused as a state conflict for.
+    ///
+    /// The record itself stays in the store, because a pool in either delete state still has a
+    /// state to REPORT ([`Self::begin_ipam_pool_deletion`]) — a read of the pools answers the
+    /// terminal state the delete left, the way it answers every other state.
+    ///
+    /// The ONE reader of "does this account still hold this pool", so two mutations cannot
+    /// disagree about whether a deleted pool is still there.
+    pub fn existing_ipam_pool(&self, pool_id: &str) -> Option<&IpamPool> {
+        self.ipam_pools
+            .get(pool_id)
+            .filter(|pool| !ipam_pool_is_deleted(pool))
+    }
+
+    /// Whether this account still holds a pool under `pool_id`, for the callers that only have
+    /// to know the pool is there ([`Self::existing_ipam_pool`] is the one reading both answer).
+    pub fn holds_ipam_pool(&self, pool_id: &str) -> bool {
+        self.existing_ipam_pool(pool_id).is_some()
+    }
 }
 
 // =============================================================================
@@ -672,6 +700,12 @@ pub const IPAM_ASSOCIATION_STATE_ASSOCIATE_IN_PROGRESS: &str = "associate-in-pro
 
 /// The state an association reaches once it is made: `associate-complete`.
 pub const IPAM_ASSOCIATION_STATE_ASSOCIATE_COMPLETE: &str = "associate-complete";
+
+/// A resource discovery association AWS is still taking down: the
+/// `IpamResourceDiscoveryAssociationState` enum's `disassociate-in-progress` member, which
+/// `DisassociateIpamResourceDiscovery` answers with and the clock then ends
+/// ([`ComAmazonawsEc2Amazonec2State::begin_ipam_resource_discovery_disassociation`]).
+pub const IPAM_ASSOCIATION_STATE_DISASSOCIATE_IN_PROGRESS: &str = "disassociate-in-progress";
 
 /// "`active` - Connection or permissions required to read the results of the resource
 /// discovery are intact" (`IpamResourceDiscoveryAssociation$ResourceDiscoveryStatus`): the
@@ -1632,6 +1666,101 @@ impl ComAmazonawsEc2Amazonec2State {
         }
     }
 
+    /// Take down the resource discovery association `association_id` names and answer it as
+    /// the store then holds it — `None` when the store holds no such association.
+    ///
+    /// The exact counterpart of
+    /// [`Self::insert_ipam_resource_discovery_association`]: the association is left in the
+    /// TRANSIENT [`IPAM_ASSOCIATION_STATE_DISASSOCIATE_IN_PROGRESS`] state with the clock
+    /// owing it the END of the link one [`TRANSITION_DELAY`] later
+    /// ([`Self::ipam_resource_discovery_association_removal_at`], applied by
+    /// [`Self::materialize_due_transitions`] through
+    /// [`Self::remove_ipam_resource_discovery_association`]) — the same arrangement, on the
+    /// same clock, as the `associate-in-progress` it started in, so a caller that reads
+    /// straight back still sees the disassociation under way and a later one finds the
+    /// association gone. The span is never zero and nothing is slept for.
+    ///
+    /// Any move the clock still owed this association is superseded: a link being taken down
+    /// is not going to land in the state its creation was moving it to.
+    pub fn begin_ipam_resource_discovery_disassociation(
+        &mut self,
+        association_id: &str,
+    ) -> Option<IpamResourceDiscoveryAssociation> {
+        let association = self
+            .ipam_resource_discovery_associations
+            .get_mut(association_id)?;
+        association.state = Some(IPAM_ASSOCIATION_STATE_DISASSOCIATE_IN_PROGRESS.to_string());
+        let view = association.clone();
+        self.ipam_resource_discovery_association_complete_at
+            .remove(association_id);
+        self.ipam_resource_discovery_association_removal_at
+            .insert(association_id.to_string(), Instant::now() + TRANSITION_DELAY);
+        Some(view)
+    }
+
+    /// Remove one resource discovery association, giving the bytes it held back to the store's
+    /// budget and recounting the IPAM it linked.
+    ///
+    /// The reverse of [`Self::insert_ipam_resource_discovery_association`]: exactly the share
+    /// that writer charged — the record's tags, the `ClientToken`s that name it and the one
+    /// record's [`STORED_RECORD_OVERHEAD_BYTES`] — is given back, those tokens go with the
+    /// record (a token left naming a record the store no longer holds would replay into a
+    /// dangling id), every move the clock still owed it is dropped, and
+    /// `Ipam$ResourceDiscoveryAssociationCount` is recounted from the associations that remain
+    /// ([`Self::recount_ipam_resource_discovery_associations`]).
+    pub(super) fn remove_ipam_resource_discovery_association(&mut self, association_id: &str) {
+        let Some(association) = self
+            .ipam_resource_discovery_associations
+            .remove(association_id)
+        else {
+            return;
+        };
+        let mut released = STORED_RECORD_OVERHEAD_BYTES
+            .saturating_add(tag_list_bytes(association.tags.as_deref().unwrap_or_default()));
+        let tokens: Vec<String> = self
+            .ipam_resource_discovery_association_client_tokens
+            .iter()
+            .filter(|(_, minted)| minted.as_str() == association_id)
+            .map(|(token, _)| token.clone())
+            .collect();
+        for token in tokens {
+            released = released.saturating_add(token.len());
+            self.ipam_resource_discovery_association_client_tokens
+                .remove(&token);
+        }
+        self.release_stored_bytes(released);
+        self.ipam_resource_discovery_association_complete_at
+            .remove(association_id);
+        self.ipam_resource_discovery_association_removal_at
+            .remove(association_id);
+        if let Some(ipam_id) = association.ipam_id.as_deref() {
+            self.recount_ipam_resource_discovery_associations(ipam_id);
+        }
+    }
+
+    /// Apply every resource discovery association removal `now` owes: an association a
+    /// `DisassociateIpamResourceDiscovery` left `disassociate-in-progress` is GONE once its
+    /// due instant has passed, whether or not anybody called again.
+    ///
+    /// The association's member of the clock-owed REMOVALS
+    /// [`Self::materialize_due_transitions`] applies, for the reason
+    /// [`Self::begin_ipam_resource_discovery_disassociation`] gives: a disassociated
+    /// association is one `DescribeIpamResourceDiscoveryAssociations` stops carrying.
+    pub(super) fn materialize_due_ipam_resource_discovery_disassociations(
+        &mut self,
+        now: Instant,
+    ) {
+        let due: Vec<String> = self
+            .ipam_resource_discovery_association_removal_at
+            .iter()
+            .filter(|(_, due_at)| now >= **due_at)
+            .map(|(association_id, _)| association_id.clone())
+            .collect();
+        for association_id in due {
+            self.remove_ipam_resource_discovery_association(&association_id);
+        }
+    }
+
     /// Whether another IPAM resource discovery fits inside the store's ceiling
     /// ([`MAX_STORED_RECORDS_PER_STORE`]) — the same contract as
     /// [`Self::has_ipam_resource_discovery_association_capacity`]: a create asks first and
@@ -1993,7 +2122,11 @@ pub(super) fn ipam_prefix_list_resolver_family_not_found<E>(
 pub const IPAM_PREFIX_LIST_RESOLVER_REFUSAL_NAME: &str = "IPAM Prefix List Resolver";
 
 /// The same for the resolver TARGET: the resolver's own name with the target's word on the end.
-const IPAM_PREFIX_LIST_RESOLVER_TARGET_REFUSAL_NAME: &str = "IPAM Prefix List Resolver Target";
+///
+/// Public for the same reason the resolver's is: the `NotFound` sentence below words itself
+/// with it, and so does the `IncorrectState` sentence `DeleteIpamPrefixListResolverTarget`
+/// refuses a target that is already going with ([`incorrect_state_of`]).
+pub const IPAM_PREFIX_LIST_RESOLVER_TARGET_REFUSAL_NAME: &str = "IPAM Prefix List Resolver Target";
 
 /// Refuse a prefix list resolver id this account holds no resolver for: HTTP 400
 /// [`INVALID_IPAM_PREFIX_LIST_RESOLVER_ID_NOT_FOUND`], worded by the template above.

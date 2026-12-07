@@ -339,18 +339,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // "The function's code is locked when you publish a version. You can't modify
         // the code of a published version, only the unpublished version." A qualifier
         // names a published version or an alias, and neither has code this call can
-        // replace.
-        if let Some(qualifier) = reference
+        // replace, so it is refused with the sentence AWS states for what such an API
+        // supports (see [`crate::state::QUALIFIER_UNSUPPORTED_MESSAGE`]).
+        if reference
             .qualifier
             .as_deref()
-            .filter(|qualifier| *qualifier != crate::state::VERSION_LATEST)
+            .is_some_and(|qualifier| qualifier != crate::state::VERSION_LATEST)
         {
-            return Err(invalid_parameter(format!(
-                "The code of a published version is locked: the qualifier '{qualifier}' in \
-                 'functionName' names a published version or an alias, and only the \
-                 unpublished {latest} version's code can be updated",
-                latest = crate::state::VERSION_LATEST
-            )));
+            return Err(invalid_parameter(
+                crate::state::QUALIFIER_UNSUPPORTED_MESSAGE.to_string(),
+            ));
         }
 
         let now = ::std::time::SystemTime::now();
@@ -728,9 +726,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let Some(config) = record.config_of(&reported_version).cloned() else {
             return Err(service_error("The updated function could not be read back"));
         };
-        Ok(function_configuration(
-            record.unqualified_configuration(&reported_version, &config),
-        ))
+        let runtime = record.config.runtime.clone();
+        let reported = record.unqualified_configuration(&reported_version, &config);
+        // A code change is a new revision of the function, so no environment built before it
+        // serves an invocation made after it: Lambda provisions a new instance of the
+        // function in the window this update opened, which is an EXECUTION ENVIRONMENT stood
+        // up off the next invocation's path
+        // (see `crate::state::execution::warm_pool::provision`).
+        crate::state::execution::warm_pool::provision(runtime.as_deref());
+        Ok(function_configuration(reported))
     }
 }
 
@@ -836,5 +840,7 @@ fn function_configuration(configuration: CreateFunctionOutput) -> UpdateFunction
         capacity_provider_config: configuration.capacity_provider_config,
         config_sha256: configuration.config_sha256,
         durable_config: configuration.durable_config,
+        runtime_config: configuration.runtime_config,
+        accelerator_config: configuration.accelerator_config,
     }
 }

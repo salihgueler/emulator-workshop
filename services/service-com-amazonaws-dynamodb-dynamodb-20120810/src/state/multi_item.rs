@@ -16,7 +16,7 @@ use super::*;
 // member walks ([`rendered_batch_get_request_items`]); `super` reaches only the shapes it
 // names itself.
 use crate::ops::types::{
-    KeysAndAttributes, ParameterizedStatement, TransactGetItem, TransactWriteItem, WriteRequest,
+    KeysAndAttributes, ParameterizedStatement, WriteRequest,
 };
 
 /// How many put-or-delete operations one `BatchWriteItem` may carry: "up to 25 item
@@ -121,6 +121,27 @@ pub fn batch_table_key(
 /// empty residue.
 pub const MIN_BATCH_WRITE_REQUESTS: usize = 1;
 
+/// The whole requirement set the write-request list one table was given must satisfy, as a
+/// clause about the MAP states it.
+///
+/// The bound 1..25 is declared on the map's VALUE shape (`smithy_query(query="shape",
+/// shape="com.amazonaws.dynamodb#BatchWriteItemRequestMap")` gives a value of
+/// `WriteRequests`, itself `@length{min:1,max:25}`), and a constraint a map's VALUES broke
+/// is stated at the MAP member carrying the value shape's WHOLE declared set, rather than at
+/// the entry whose own list broke it: `Map value must satisfy constraint: [ … ]`, the sibling
+/// of the `Map keys must satisfy constraint: [ … ]` a key that names no table earns
+/// ([`batch_table_key`]). The sentence around the set is the tree's one rendering of it
+/// (`service_common::validation_message::map_value_set_requirement`) and the requirements
+/// inside it are this service's own phrases ([`max_length_requirement`],
+/// [`min_length_requirement`]), stated maximum first, which is the order every constraint set
+/// this service states lists its bounds in.
+fn write_requests_requirement_set() -> String {
+    ::service_common::validation_message::map_value_set_requirement(&[
+        max_length_requirement(MAX_BATCH_WRITE_REQUESTS),
+        min_length_requirement(MIN_BATCH_WRITE_REQUESTS),
+    ])
+}
+
 /// How a `BatchWriteItem` whose `RequestItems` carries a number of write requests outside
 /// its declared bound is refused.
 ///
@@ -128,10 +149,13 @@ pub const MIN_BATCH_WRITE_REQUESTS: usize = 1;
 /// 1..25 the model declares is on the write-request LIST one table was given, and on the
 /// map's own entries (`smithy_query(query="shape",
 /// shape="com.amazonaws.dynamodb#BatchWriteItemRequestMap")`): a list outside it is a
-/// violation of a member the request sent, reported as the request validator's own clause —
-/// the member named by the lowerCamel path that validator builds
-/// ([`REQUEST_ITEMS_MEMBER_PATH`]) and the requirement for the bound that was broken, inside
-/// the envelope that counts the clauses ([`validation_message`]).
+/// constraint the map's VALUES broke, so it is reported at the MAP member — the lowerCamel
+/// path the request validator builds ([`REQUEST_ITEMS_MEMBER_PATH`]) — carrying the value
+/// shape's whole declared set ([`write_requests_requirement_set`]) rather than the one end of
+/// the bound the request happened to break, inside the envelope that counts the clauses
+/// ([`validation_message`]). A list outside EITHER end is that same violation, whichever
+/// table of the map carries it, so an entry given no request at all is refused even when
+/// another entry of the same map carries some.
 ///
 /// The ceiling on the OPERATIONS, "up to 25 item put or delete operations" counted across
 /// every table the request grouped them under, is the CALL's own quota rather than a bound
@@ -141,9 +165,11 @@ pub const MIN_BATCH_WRITE_REQUESTS: usize = 1;
 /// ([`too_many_batch_items`]) — which is how the batched READ refuses its own aggregate
 /// ceiling, and which echoes nothing of the request.
 ///
-/// The rejected value is quoted for a map that HAS entries and withheld for one that has
-/// none, because what the clause echoes is the map the request sent
-/// ([`rendered_batch_write_request_items`]) and an empty map has nothing to show.
+/// The MAP's own `@length` minimum is the third refusal, and the only one a map whose every
+/// entry is inside the value bound can still break: a map carrying no entry at all. Its
+/// clause states the member and the bound alone, because what a clause echoes is the map the
+/// request sent ([`rendered_batch_write_request_items`]) and an empty map has nothing to
+/// show.
 ///
 /// WHY THIS SEAM QUOTES THE MAP AND THE FRAMEWORK'S DOES NOT. The bound on the write
 /// REQUESTS is the handler's to apply — the validating walk ahead of it length-checks the
@@ -159,26 +185,32 @@ pub fn batch_write_requests_outside_bound(
     request_items: &HashMap<String, Vec<WriteRequest>>,
     requested: usize,
 ) -> Option<RequestError> {
-    // The longest list one table was given: the bound the model declares is on THAT list,
-    // whichever table carries it.
-    let longest = request_items.values().map(Vec::len).max().unwrap_or(0);
-    let requirement = if requested < MIN_BATCH_WRITE_REQUESTS {
-        min_length_requirement(MIN_BATCH_WRITE_REQUESTS)
-    } else if longest > MAX_BATCH_WRITE_REQUESTS {
-        max_length_requirement(MAX_BATCH_WRITE_REQUESTS)
-    } else if requested > MAX_BATCH_WRITE_REQUESTS {
+    // A list outside the bound the model declares for the map's VALUES, whichever table
+    // carries it: the clause is about the MAP, so it states that shape's whole set over the
+    // map the request sent.
+    let bound = MIN_BATCH_WRITE_REQUESTS..=MAX_BATCH_WRITE_REQUESTS;
+    if request_items
+        .values()
+        .any(|requests| !bound.contains(&requests.len()))
+    {
+        return Some(invalid_member(
+            REQUEST_ITEMS_MEMBER_PATH,
+            Some(&rendered_batch_write_request_items(request_items)),
+            &write_requests_requirement_set(),
+        ));
+    }
+    // The map's own minimum, which only a map carrying no entry at all reaches here.
+    if requested < MIN_BATCH_WRITE_REQUESTS {
+        return Some(invalid_member(
+            REQUEST_ITEMS_MEMBER_PATH,
+            None,
+            &min_length_requirement(MIN_BATCH_WRITE_REQUESTS),
+        ));
+    }
+    if requested > MAX_BATCH_WRITE_REQUESTS {
         return Some(too_many_batch_items(BATCH_WRITE_CALL));
-    } else {
-        return None;
-    };
-    let quoted = (!request_items.is_empty()).then(|| {
-        rendered_batch_write_request_items(request_items)
-    });
-    Some(invalid_member(
-        REQUEST_ITEMS_MEMBER_PATH,
-        quoted.as_deref(),
-        &requirement,
-    ))
+    }
+    None
 }
 
 /// A `BatchWriteItem`'s `RequestItems` map as the refusal of that member quotes it.
@@ -601,146 +633,11 @@ fn push_coral_blob(out: &mut BoundedText, bytes: &[u8]) {
     out.push(&::aws_smithy_types::base64::encode(bytes));
 }
 
-/// A `TransactGetItems`' `TransactItems` list as the refusal of that member quotes it.
-///
-/// The same OBJECT rendering [`rendered_batch_write_request_items`] states a refused
-/// structure value in, over this operation's own request objects —
-/// `[TransactGetItem(get=Get(key={<attribute>=AttributeValue(…)}, tableName=<table>,
-/// projectionExpression=null, expressionAttributeNames=null, workloadProfileName=null))]`
-/// — which is the form the recorded refusals of this member carry. Every value in it comes
-/// from the request; the field names and their order are the model's own
-/// (`smithy_query(query="shape", shape="com.amazonaws.dynamodb#Get")` gives
-/// `Key TableName ProjectionExpression ExpressionAttributeNames`) plus the one field the
-/// service's own request object carries beside them ([`TRAILING_REQUEST_FIELDS`]).
-///
-/// Bounded exactly as that rendering is: every byte goes through one [`BoundedText`], so
-/// what the clause quotes is clamped before it is produced rather than clipped afterwards.
-pub fn rendered_transact_get_items(items: &[TransactGetItem]) -> String {
-    let mut out = BoundedText::default();
-    out.push("[");
-    for (at, item) in items.iter().enumerate() {
-        if !out.has_room() {
-            break;
-        }
-        if at > 0 {
-            out.push(", ");
-        }
-        out.push("TransactGetItem(get=Get(key=");
-        push_coral_item(&mut out, &item.get.key);
-        push_rendered_text(&mut out, "tableName", Some(&item.get.table_name));
-        push_rendered_text(
-            &mut out,
-            "projectionExpression",
-            item.get.projection_expression.as_deref(),
-        );
-        push_rendered_name_map(
-            &mut out,
-            "expressionAttributeNames",
-            item.get.expression_attribute_names.as_ref(),
-        );
-        push_trailing_fields(&mut out);
-        out.push("))");
-    }
-    out.push("]");
-    out.into_text()
-}
-
-/// A `TransactWriteItems`' `TransactItems` list as the refusal of that member quotes it.
-///
-/// The same rendering as [`rendered_transact_get_items`], over this operation's own
-/// elements: `[TransactWriteItem(conditionCheck=null, put=Put(item={…},
-/// tableName=<table>, conditionExpression=null, expressionAttributeNames=null,
-/// expressionAttributeValues=null, returnValuesOnConditionCheckFailure=null,
-/// workloadProfileName=null), delete=null, update=null)]`. The four actions and the
-/// members of each are the model's own and in its order
-/// (`smithy_query(query="shape", shape="com.amazonaws.dynamodb#TransactWriteItem")` gives
-/// `ConditionCheck Put Delete Update`, and each action's own members are read off its
-/// shape), and an action the request did not state renders as the unset field it is.
-pub fn rendered_transact_write_items(items: &[TransactWriteItem]) -> String {
-    let mut out = BoundedText::default();
-    out.push("[");
-    for (at, item) in items.iter().enumerate() {
-        if !out.has_room() {
-            break;
-        }
-        if at > 0 {
-            out.push(", ");
-        }
-        out.push("TransactWriteItem(conditionCheck=");
-        match item.condition_check.as_ref() {
-            Some(check) => {
-                out.push("ConditionCheck(key=");
-                push_coral_item(&mut out, &check.key);
-                push_rendered_text(&mut out, "tableName", Some(&check.table_name));
-                push_action_tail(
-                    &mut out,
-                    Some(&check.condition_expression),
-                    check.expression_attribute_names.as_ref(),
-                    check.expression_attribute_values.as_ref(),
-                    check.return_values_on_condition_check_failure.as_deref(),
-                );
-            }
-            None => out.push(NULL_FIELD),
-        }
-        out.push(", put=");
-        match item.put.as_ref() {
-            Some(put) => {
-                out.push("Put(item=");
-                push_coral_item(&mut out, &put.item);
-                push_rendered_text(&mut out, "tableName", Some(&put.table_name));
-                push_action_tail(
-                    &mut out,
-                    put.condition_expression.as_deref(),
-                    put.expression_attribute_names.as_ref(),
-                    put.expression_attribute_values.as_ref(),
-                    put.return_values_on_condition_check_failure.as_deref(),
-                );
-            }
-            None => out.push(NULL_FIELD),
-        }
-        out.push(", delete=");
-        match item.delete.as_ref() {
-            Some(delete) => {
-                out.push("Delete(key=");
-                push_coral_item(&mut out, &delete.key);
-                push_rendered_text(&mut out, "tableName", Some(&delete.table_name));
-                push_action_tail(
-                    &mut out,
-                    delete.condition_expression.as_deref(),
-                    delete.expression_attribute_names.as_ref(),
-                    delete.expression_attribute_values.as_ref(),
-                    delete.return_values_on_condition_check_failure.as_deref(),
-                );
-            }
-            None => out.push(NULL_FIELD),
-        }
-        out.push(", update=");
-        match item.update.as_ref() {
-            Some(update) => {
-                out.push("Update(key=");
-                push_coral_item(&mut out, &update.key);
-                push_rendered_text(&mut out, "updateExpression", Some(&update.update_expression));
-                push_rendered_text(&mut out, "tableName", Some(&update.table_name));
-                push_action_tail(
-                    &mut out,
-                    update.condition_expression.as_deref(),
-                    update.expression_attribute_names.as_ref(),
-                    update.expression_attribute_values.as_ref(),
-                    update.return_values_on_condition_check_failure.as_deref(),
-                );
-            }
-            None => out.push(NULL_FIELD),
-        }
-        out.push(")");
-    }
-    out.push("]");
-    out.into_text()
-}
-
 /// An `ExecuteTransaction`'s `TransactStatements` list as the refusal of that member
 /// quotes it.
 ///
-/// The same OBJECT rendering the transactional item lists above are quoted in, over the
+/// The same OBJECT rendering [`rendered_batch_write_request_items`] states a refused
+/// structure value in, over the
 /// statements this operation carries —
 /// `[ParameterizedStatement(statement=<the statement the request sent>, parameters=null,
 /// returnValuesOnConditionCheckFailure=null)]`. Every value in it comes from the request;
@@ -805,24 +702,6 @@ fn push_rendered_value_list(
     out.push("]");
 }
 
-/// The members every action of a transactional write carries BEYOND the item or key it
-/// addresses and the table it names, in the order the model declares them, and the
-/// service's own trailing field after them — the frame closed.
-fn push_action_tail(
-    out: &mut BoundedText,
-    condition_expression: Option<&str>,
-    names: Option<&std::collections::HashMap<String, String>>,
-    values: Option<&Item>,
-    return_values: Option<&str>,
-) {
-    push_rendered_text(out, "conditionExpression", condition_expression);
-    push_rendered_name_map(out, "expressionAttributeNames", names);
-    push_rendered_value_map(out, "expressionAttributeValues", values);
-    push_rendered_text(out, "returnValuesOnConditionCheckFailure", return_values);
-    push_trailing_fields(out);
-    out.push(")");
-}
-
 /// One field of such a frame carrying TEXT: `, <field>=<the text the request sent>`, and
 /// the unset field for a member the request left out.
 fn push_rendered_text(out: &mut BoundedText, field: &str, value: Option<&str>) {
@@ -833,58 +712,6 @@ fn push_rendered_text(out: &mut BoundedText, field: &str, value: Option<&str>) {
         Some(text) => out.push(text),
         None => out.push(NULL_FIELD),
     }
-}
-
-/// One field carrying a SUBSTITUTION TABLE: the object form a map takes, its entries in
-/// NAME order for the reason an item's attributes are ([`push_coral_item`]).
-fn push_rendered_name_map(
-    out: &mut BoundedText,
-    field: &str,
-    entries: Option<&std::collections::HashMap<String, String>>,
-) {
-    out.push(", ");
-    out.push(field);
-    out.push("=");
-    let Some(entries) = entries else {
-        out.push(NULL_FIELD);
-        return;
-    };
-    out.push("{");
-    for (at, (name, value)) in entries
-        .iter()
-        .collect::<BTreeMap<_, _>>()
-        .into_iter()
-        .enumerate()
-    {
-        if !out.has_room() {
-            break;
-        }
-        if at > 0 {
-            out.push(", ");
-        }
-        out.push(name);
-        out.push("=");
-        out.push(value);
-    }
-    out.push("}");
-}
-
-/// One field carrying a table of ATTRIBUTE VALUES: the same object form, each value in the
-/// attribute-value frame every value of this rendering is written in.
-fn push_rendered_value_map(out: &mut BoundedText, field: &str, entries: Option<&Item>) {
-    out.push(", ");
-    out.push(field);
-    out.push("=");
-    match entries {
-        Some(entries) => push_coral_item(out, entries),
-        None => out.push(NULL_FIELD),
-    }
-}
-
-/// The service's own trailing field of a request object: `, workloadProfileName=null`.
-fn push_trailing_fields(out: &mut BoundedText) {
-    out.push(", ");
-    out.push(TRAILING_REQUEST_FIELDS);
 }
 
 /// A `BatchGetItem`'s `RequestItems` map as the request carried it: the JSON rendering of
@@ -1160,16 +987,16 @@ pub const INVALID_PARAMETER_CLAUSE: &str = "One or more parameter values were in
 /// * [`Self::Schema`] — the value is a well-formed attribute value and the table's KEY
 ///   SCHEMA is what does not admit it: a type the schema does not declare for that
 ///   attribute, a value past the size limit of the role the schema gives it, an attribute
-///   the schema declares no key for, or a key element a `Key`-shaped member leaves out.
+///   the schema declares no key for, or a key element a `Key`-shaped member leaves out —
+///   a member carrying no attribute at all leaving every one of them out.
 ///   Deciding it needs the table, so it is a refusal OF THAT ELEMENT and the transaction
 ///   cancels with the documented `ValidationError` reason
 ///   ([`cancelled_by_element_reasons`]).
-/// * [`Self::Request`] — the member the request sent is not shaped like a key for any
-///   schema to be read against: a member carrying no attribute at all, an `Item` that
-///   gives no value for a key attribute, a value that is no value of its own type (a
-///   number whose text is not a number), or an empty key value. Deciding it is deciding
-///   about the REQUEST, so the whole call is refused with that `ValidationException` and
-///   nothing is cancelled.
+/// * [`Self::Request`] — the member the request sent carries no value for a key the
+///   schema declares to be read at all: an `Item` that gives no value for a key
+///   attribute, or a value that is no value of its own type (a number whose text is not a
+///   number, an empty key value). Deciding it is deciding about the REQUEST, so the whole
+///   call is refused with that `ValidationException` and nothing is cancelled.
 ///
 /// The SENTENCE is the same either way — each path words its refusal exactly as the
 /// single-item one does — so what this carries is only which answer states it.
@@ -1261,6 +1088,20 @@ pub fn cancelled_element_reasons(
 /// items up to 4 KB" ("Read/write capacity mode", Amazon DynamoDB Developer Guide).
 pub const TRANSACTIONAL_CAPACITY_FACTOR: f64 = 2.0;
 
+/// What a transactional READ of ONE item of `size` bytes consumes: "transactional read
+/// requests require two read capacity units to perform one read per second for items up to
+/// 4 KB" ([`TRANSACTIONAL_CAPACITY_FACTOR`] over the read unit a strongly consistent read
+/// of that item costs), rounded up per ITEM because each item is read in its own right.
+///
+/// What the transactional READERS charge, and what a `ClientRequestToken` REPLAY of a
+/// completed write transaction is billed: the replay applies nothing and "returns the number
+/// of read capacity units consumed in reading the item"
+/// (`TransactWriteItems$ClientRequestToken`), so it is charged what reading those items
+/// costs and not what writing them cost.
+pub fn transactional_read_units(size: i64) -> f64 {
+    TRANSACTIONAL_CAPACITY_FACTOR * read_capacity_units(size, true)
+}
+
 /// How long a `ClientRequestToken` keeps a completed transaction idempotent: "A client
 /// request token is valid for 10 minutes after the first request that uses it is
 /// completed. After 10 minutes, any request with the same client token is treated as a
@@ -1271,10 +1112,12 @@ pub const TRANSACTION_IDEMPOTENCY_WINDOW: Duration = Duration::from_secs(10 * 60
 ///
 /// The modelled error says what happened — "DynamoDB rejected the request because you
 /// retried a request with a different payload but with an idempotent token that was
-/// already used" (`IdempotentParameterMismatchException`) — and the service states it in
-/// the one fixed sentence below, which names the token's window and nothing of the
-/// request that was sent. Shared by every operation a token makes idempotent, because it
-/// is one refusal.
+/// already used" (`IdempotentParameterMismatchException`) — and the TRANSACTIONAL
+/// operations state it in the one fixed sentence below, which names the token's window and
+/// nothing of the request that was sent. Shared by both of them, because to them it is one
+/// refusal; the bulk-operation surface words the same modelled error its own way
+/// ([`super::BULK_OPERATION_IDEMPOTENT_PARAMETER_MISMATCH_MESSAGE`]), so each surface's
+/// sentence is stated where that surface's rules live.
 pub const IDEMPOTENT_PARAMETER_MISMATCH_MESSAGE: &str =
     "Specified idempotent token was used with different request parameters within the idempotency \
      window";
@@ -1351,6 +1194,17 @@ pub struct CompletedTransaction {
     /// The capacity and item-collection figures that call reported, so a repeat is
     /// answered from what the transaction DID rather than re-applied.
     pub ledger: WriteLedger,
+    /// What a REPLAY of this token is billed, totalled per table: the transactional READ of
+    /// each item the transaction addressed ([`transactional_read_units`]).
+    ///
+    /// A replay applies nothing, so what it costs is not what the committing call cost:
+    /// "the initial TransactWriteItems call returns the amount of write capacity units
+    /// consumed in making the changes. Subsequent TransactWriteItems calls with the same
+    /// client token return the number of read capacity units consumed in reading the item"
+    /// (`TransactWriteItems$ClientRequestToken`) — two figures over the same items, one per
+    /// direction, which is why the read one is settled by the call that COMMITS (where the
+    /// items are in hand) and kept beside the write one.
+    pub replayed: ReadLedger,
 }
 
 /// The capacity and item-collection figures a multi-item WRITE reports, totalled per
@@ -1469,6 +1323,15 @@ impl ReadLedger {
     /// Add what one read consumed on `table`.
     pub fn record(&mut self, table: &str, units: f64) {
         *self.units.entry(table.to_string()).or_default() += units;
+    }
+
+    /// What this ledger holds, table by table — the read counterpart of
+    /// [`WriteLedger::itemised`], for the counting of those units into each table's own
+    /// consumption series ([`crate::state::charge_reported_read_ledger`]).
+    pub fn itemised(&self) -> impl Iterator<Item = (&str, f64)> {
+        self.units
+            .iter()
+            .map(|(table, units)| (table.as_str(), *units))
     }
 
     /// The `ConsumedCapacity` list the operation reports, one entry per table it read.

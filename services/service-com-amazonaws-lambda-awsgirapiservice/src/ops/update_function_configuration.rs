@@ -364,21 +364,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 ))
             })?;
 
-        // "These settings can vary between versions of a function and are locked when
-        // you publish a version. You can't modify the configuration of a published
-        // version, only the unpublished version." A name qualified with anything but the
-        // unpublished version therefore names a configuration no update can touch.
-        if let Some(qualifier) = reference
+        // "These settings can vary between versions of a function and are locked when you
+        // publish a version. You can't modify the configuration of a published version, only
+        // the unpublished version." A name qualified with anything but the unpublished
+        // version therefore names a configuration no update can touch, and the refusal is the
+        // one sentence AWS states for what such an API supports (see
+        // [`crate::state::QUALIFIER_UNSUPPORTED_MESSAGE`]).
+        if reference
             .qualifier
             .as_deref()
-            .filter(|qualifier| *qualifier != crate::state::VERSION_LATEST)
+            .is_some_and(|qualifier| qualifier != crate::state::VERSION_LATEST)
         {
-            return Err(invalid_parameter(format!(
-                "UpdateFunctionConfiguration modifies the unpublished {latest} configuration, \
-                 and the qualifier '{qualifier}' in 'functionName' names a published version \
-                 or an alias",
-                latest = crate::state::VERSION_LATEST
-            )));
+            return Err(invalid_parameter(
+                crate::state::QUALIFIER_UNSUPPORTED_MESSAGE.to_string(),
+            ));
         }
 
         // AWS's published Lambda quotas on `Timeout` (900 seconds), `MemorySize`
@@ -406,6 +405,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             crate::state::log_level_format_refusal(input.logging_config.as_ref())
         {
             return Err(invalid_parameter(message.to_string()));
+        }
+
+        // "Environment variables that are accessible from function code during execution":
+        // the `@pattern` the key shape of that map declares is the one constraint of this
+        // request no walk ahead of this handler applies (see
+        // [`crate::state::environment_key_shape_refusal`]), so it is applied here — on the
+        // REQUEST, before the record is read or touched, and answered the way the framework's
+        // own constraint walk answers a value outside a declared shape.
+        if let Some(message) =
+            crate::state::environment_key_shape_refusal(input.environment.as_ref())
+        {
+            return Err(crate::scaffolded::Scaffolded::validation(message));
         }
 
         // A member whose `@pattern` ALTERNATES whole-value branches is satisfied only by a
@@ -489,7 +500,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 store
                     .functions
                     .get(&reference.name)
-                    .map(|record| record.config.environment.clone())
+                    .map(|record| record.config.environment.clone().unwrap_or_default())
             };
             let Some(stored_variables) = stored else {
                 return Err(not_found(&region, &reference.name));
@@ -547,6 +558,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // `Layers` below reads the layer slice of this same store.
         if !store.functions.contains_key(&reference.name) {
             return Err(not_found(&region, &reference.name));
+        }
+
+        // The references a `VpcConfig` NAMES, resolved against the account's EC2 inventory
+        // before anything of this request is applied and before the state of the function is
+        // asked about at all: Lambda has to READ those resources from EC2 to create an
+        // interface in them, so a reference EC2 refuses to read is a permanent input error
+        // whatever this function's state happens to be, and the refusal relays EC2's own
+        // answer (see [`crate::state::vpc_references`], including the case that resolves
+        // nothing and refuses nothing).
+        if let Some(vpc_config) = input.vpc_config.as_ref() {
+            if let Some(message) =
+                crate::state::unresolvable_vpc_config(&*self.engine, &region, vpc_config)
+            {
+                return Err(invalid_parameter(message));
+            }
         }
 
         // The code-signing configuration this function deploys under, read BEFORE the
@@ -864,7 +890,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             config.memory_size = memory_size;
         }
         if let Some(environment) = environment {
-            config.environment = environment;
+            // An update that STATES the member replaces the variables the function holds
+            // with the ones it names, and leaves the function CONFIGURED with an environment
+            // whichever they are: one naming no variable empties the set rather than
+            // unconfiguring the member, so that function holds an environment of no
+            // variables and every read reports it as such.
+            config.environment = Some(environment);
         }
         if let Some(layers) = layers {
             config.layers = layers;
@@ -916,6 +947,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
         // `TenancyConfig` is the one setting this operation models no member for:
         // "Tenant isolation configuration cannot be modified after function creation."
+        if let Some(runtime_config) = input.runtime_config {
+            config.runtime_config = Some(runtime_config);
+        }
+        if let Some(accelerator_config) = input.accelerator_config {
+            config.accelerator_config = Some(accelerator_config);
+        }
 
         // A new revision is minted on every change to a function's configuration, and
         // `LastModified` is "The date and time that the function was last updated".
@@ -934,9 +971,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // Answered by reading the record back out of the store, so
         // `GetFunctionConfiguration` reports exactly what this call persisted.
         let stored = record.config.clone();
-        Ok(function_configuration(
-            record.configuration(crate::state::VERSION_LATEST, &stored),
-        ))
+        let reported = record.configuration(crate::state::VERSION_LATEST, &stored);
+        // A configuration change is a new revision of the function, so no environment built
+        // before it serves an invocation made after it: the instance Lambda provisions in the
+        // window this update opened is an EXECUTION ENVIRONMENT stood up off the next
+        // invocation's path (see `crate::state::execution::warm_pool::provision`).
+        crate::state::execution::warm_pool::provision(stored.runtime.as_deref());
+        Ok(function_configuration(reported))
     }
 }
 
@@ -1049,6 +1090,8 @@ fn function_configuration(
         capacity_provider_config,
         config_sha256,
         durable_config,
+        runtime_config,
+        accelerator_config,
     } = configuration;
     UpdateFunctionConfigurationOutput {
         function_name,
@@ -1091,5 +1134,7 @@ fn function_configuration(
         capacity_provider_config,
         config_sha256,
         durable_config,
+        runtime_config,
+        accelerator_config,
     }
 }

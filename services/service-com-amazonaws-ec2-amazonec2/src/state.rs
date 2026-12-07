@@ -40,11 +40,12 @@
 //!
 //! An instance TYPE itself is a fact of the same kind: nothing in the EC2 API creates a
 //! type, renames one or changes its vCPUs. So [`instance_type_record`] and
-//! [`instance_type_info`] derive everything about a type from its name — the family,
-//! generation, capability letters and size [`InstanceTypeName`] parses out of it, read
-//! against the per-family ratios AWS publishes — and `DescribeInstanceTypes` writes
-//! nothing: two calls describe one type identically, and the catalog cannot drift from
-//! the one `DescribeInstanceTypeOfferings` offers.
+//! [`instance_type_info`] report the per-type hardware figures AWS publishes, held row by
+//! row in the catalog table they read, and derive from the type's NAME only what follows
+//! from it — the family, generation, capability letters and size [`InstanceTypeName`]
+//! parses out of it, read against the per-family ratios AWS publishes — and
+//! `DescribeInstanceTypes` writes nothing: two calls describe one type identically, and the
+//! catalog cannot drift from the one `DescribeInstanceTypeOfferings` offers.
 //!
 //! The REGIONS themselves are facts of the account's partition in the same way — no EC2
 //! operation creates a Region, and opting one in or out is the Account API's job — so
@@ -558,11 +559,9 @@
 //! account has granted over those interfaces, as the modelled [`NetworkInterfacePermission`]
 //! shape itself, keyed by `NetworkInterfacePermissionId` in a [`BTreeMap`] for the same
 //! reason every other store here is: one stable order a pagination token can name a position
-//! in. A permission is recorded in the non-terminal `pending` state, so the clock owes it
-//! `granted` one [`TRANSITION_DELAY`] later; the due instant sits beside the record in
-//! [`ComAmazonawsEc2Amazonec2State::network_interface_permission_granted_at`], the way a
-//! `pending` VPC's does, and [`ComAmazonawsEc2Amazonec2State::materialize_due_transitions`]
-//! applies it. A permission names an interface, so
+//! in. A permission is recorded in force — the state a grant is answered and reported in is
+//! [`NETWORK_INTERFACE_PERMISSION_STATE_GRANTED`], so nothing is owed on one and no caller
+//! has to wait for a grant it was just given. A permission names an interface, so
 //! [`ComAmazonawsEc2Amazonec2State::remove_network_interface`] drops the permissions over the
 //! interface it removes rather than leaving a grant over something the account no longer
 //! holds.
@@ -1454,7 +1453,12 @@
 //! writer of a caller-made association. It too is answered in a non-terminal state, so its
 //! own due instant lives in
 //! [`ComAmazonawsEc2Amazonec2State::ipam_resource_discovery_association_complete_at`] — the
-//! IPAM's entry above covers only the default association that came up with it.
+//! IPAM's entry above covers only the default association that came up with it. A
+//! `DisassociateIpamResourceDiscovery` takes such a link down the same way round: the
+//! association is answered `disassociate-in-progress` and the instant its record LEAVES this
+//! store is recorded in
+//! [`ComAmazonawsEc2Amazonec2State::ipam_resource_discovery_association_removal_at`], on that
+//! same clock, because a disassociated association links nothing.
 //!
 //! ## IPAM prefix list resolvers and the targets created against them
 //!
@@ -1974,10 +1978,11 @@ use crate::ops::types::{
     ConnectionTrackingSpecificationResponse, InstanceIpv4Prefix, InstanceIpv6Address,
     InstanceIpv6Prefix, InstanceNetworkInterface, InstanceNetworkInterfaceAttachment,
     InstancePrivateIpAddress,
-    Ipam, IpamInternetRegistryAssociation, IpamOperatingRegion, IpamPolicy, IpamPool,
+    Ipam, IpamExternalResourceVerificationToken, IpamInternetRegistryAssociation,
+    IpamOperatingRegion, IpamPolicy, IpamPool,
     IpamPoolAllocation, IpamPoolCidr, IpamPoolCidrFailureReason,
     IpamPrefixListResolver, IpamPrefixListResolverRule, IpamPrefixListResolverTarget,
-    IpamResourceDiscovery, IpamResourceDiscoveryAssociation, IpamResourceTag,
+    IpamResourceCidr, IpamResourceDiscovery, IpamResourceDiscoveryAssociation, IpamResourceTag,
     IpamRoutingPolicyRegistration, IpamRoutingPolicyRegistrationDelta, IpamScope,
     MemoryInfo, NetworkCardInfo, NetworkInfo, NitroTpmInfo, PlacementGroupInfo, ProcessorInfo,
     VCpuInfo,
@@ -1986,7 +1991,7 @@ use crate::ops::types::{
     IpPermission, IpRange, Ipv6Range,
     LOCATION_TYPE_VALUES,
     LaunchTemplate, MacHost, MacModificationTask, MacSystemIntegrityProtectionConfiguration,
-    Monitoring, NatGateway, NetworkInsightsAccessScope,
+    Monitoring, NatGateway, NatGatewayAddress, NetworkInsightsAccessScope,
     NetworkInsightsAccessScopeAnalysis, NetworkInsightsAnalysis, NetworkInsightsPath,
     NetworkInterface, NetworkInterfacePermission,
     NetworkInterfacePermissionState, NetworkInterfaceIpv6Address, Ipv6PrefixSpecification,
@@ -2049,6 +2054,18 @@ pub use image_deprecation::*;
 mod image_recycle_bin;
 pub use image_recycle_bin::{RecycledImageRecord, recycled_image, require_recycled_image};
 
+// Where a DEREGISTERED AMI goes, and what its deregistration does to the snapshots its block
+// device mappings restore from, in a module of its own.
+mod image_deregistration;
+pub use image_deregistration::*;
+
+// WHO MAY LAUNCH from one AMI of the account beside its owner: the launch permissions
+// `ModifyImageAttribute` grants and revokes, `DescribeImageAttribute` reports and
+// `DescribeImages` narrows its `ExecutableUsers` on, in a module of its own. Re-exported, so a
+// handler reaches them as `crate::state::<item>` like every other primitive of this module.
+mod image_launch_permissions;
+pub use image_launch_permissions::*;
+
 // The Recycle Bin an EBS snapshot waits in between its deletion and its permanent deletion,
 // and every rule that moves one in or out of it, in a module of its own.
 mod snapshot_recycle_bin;
@@ -2061,8 +2078,8 @@ pub use snapshot_recycle_bin::{
 // service's resources and are read out of that service's own store.
 mod recycle_bin_rules;
 pub use recycle_bin_rules::{
-    RECYCLE_BIN_RESOURCE_TYPE_SNAPSHOT, RECYCLE_BIN_RESOURCE_TYPE_VOLUME,
-    recycle_bin_retention_period,
+    RECYCLE_BIN_RESOURCE_TYPE_IMAGE, RECYCLE_BIN_RESOURCE_TYPE_SNAPSHOT,
+    RECYCLE_BIN_RESOURCE_TYPE_VOLUME, recycle_bin_retention_period,
 };
 
 /// The account's KEY PAIRS: the record one is stored as, the bounds a create holds a
@@ -2154,6 +2171,14 @@ pub use ipv6_pools::*;
 /// module.
 pub mod traffic_mirror_sessions;
 pub use traffic_mirror_sessions::*;
+
+/// The CONTENT of an IPAM policy — the state a create leaves one in, and the allocation-rule
+/// documents its rules live in, keyed by the (locale, resource type) pair
+/// `ModifyIpamPolicyAllocationRules` writes against. Re-exported, so a handler reaches them
+/// as `crate::state::<item>` like every other primitive here. The policies themselves live in
+/// the "IPAM policies" section of this module.
+pub mod ipam_policy_documents;
+pub use ipam_policy_documents::*;
 
 /// The Traffic Mirror target store's own primitives — the id prefix, the bounds, the byte
 /// charge and the error channel the Traffic Mirror target operations share, with the one
@@ -2344,6 +2369,20 @@ pub use launch_template_security_groups::*;
 /// parameters no launch could use. Everything it declares is re-exported below.
 pub mod launch_template_warnings;
 pub use launch_template_warnings::*;
+
+/// The launch parameters a request SPECIFIED, out of the launch template data it carried: a
+/// parameter with no text is one the request did not send, so it is not stored, not reported
+/// and does not overwrite one inherited from a `SourceVersion`. Everything it declares is
+/// re-exported below.
+pub mod launch_template_parameters;
+pub use launch_template_parameters::*;
+
+/// What an `ImageId` of the `resolve:ssm:` form resolves to, asked of the service that OWNS
+/// Systems Manager parameters — the one resolution of such a value in this crate, which the
+/// launch and the describe that reports a resolved alias both read through. Everything it
+/// declares is re-exported below.
+pub mod ssm_image_aliases;
+pub use ssm_image_aliases::*;
 
 /// The PRIMARY network interface a LAUNCH creates for the instance it stores, in the subnet
 /// the launch places it in — one method on the state, in a module of its own, beside the
@@ -2720,6 +2759,39 @@ pub use instance_boots::*;
 /// [`ComAmazonawsEc2Amazonec2State::materialize_due_transitions`].
 pub mod instance_mapped_public_ipv4;
 
+/// What a launch has to be for HIBERNATION to be enabled on it — the instance type, the root
+/// device's encryption and its size — read in one place so every launch path that admits
+/// `HibernationOptions` reaches the same verdict. A SUBMODULE for the same reason
+/// [`image_usage_reports`] is one, and `pub use` keeps every name reachable as
+/// `crate::state::<name>`.
+pub mod hibernation_prerequisites;
+pub use hibernation_prerequisites::*;
+
+/// What HIBERNATING one instance does, and what the start that follows does with the memory
+/// image it left: a hibernating stop writes the instance's RAM to its root volume and the start
+/// reloads it, so the processes the guest was running are the ones it is running again — which a
+/// plain shutdown, having discarded that memory, is not. A SUBMODULE for the same reason
+/// [`image_usage_reports`] is one. Nothing is re-exported from it: both seams are methods on the
+/// store itself, the way [`instance_mapped_public_ipv4`]'s are.
+pub mod instance_hibernation;
+
+/// What one `RunInstances` `ClientToken` claimed — the reservation it minted and the digest of
+/// the launch it was spent on — so a replay answers that reservation and a request reusing the
+/// token with other parameters is refused. A SUBMODULE for the same reason
+/// [`image_usage_reports`] is one, and `pub use` keeps every name reachable as
+/// `crate::state::<name>`.
+pub mod launch_idempotency;
+pub use launch_idempotency::*;
+
+/// The Spot PRICE of an instance type in one Availability Zone: the market price a Spot
+/// Instance request's maximum price is weighed against and the one `DescribeSpotPriceHistory`
+/// reports a history of — one derivation, so a bid a client chose off the history is judged
+/// against the price the history showed it. A SUBMODULE for the same reason
+/// [`image_usage_reports`] is one, and `pub use` keeps every name reachable as
+/// `crate::state::<name>`.
+pub mod spot_market_prices;
+pub use spot_market_prices::*;
+
 /// The PROGRAM an instance's own user data gives its guest to run at boot — the commands
 /// cloud-init runs on every boot and the ones it runs once. A SUBMODULE for the same reason
 /// [`image_usage_reports`] is one.
@@ -2768,11 +2840,23 @@ pub use guest_commands::*;
 pub mod guest_metadata;
 pub use guest_metadata::*;
 
+/// The SSH public keys PUSHED AT one instance for its own guest to serve, which that guest's
+/// metadata service publishes under the OS user each was pushed for. A SUBMODULE for the same
+/// reason [`image_usage_reports`] is one.
+pub mod guest_managed_ssh_keys;
+pub use guest_managed_ssh_keys::*;
+
 /// The CREDENTIALS one instance's guest is served for the IAM role its instance profile
 /// carries — a session of that role, minted by the token service and published by the guest's
 /// own metadata service. A SUBMODULE for the same reason [`image_usage_reports`] is one.
 pub mod instance_role_credentials;
 pub use instance_role_credentials::*;
+
+/// The VPC ENDPOINT POLICIES in force on one instance's own traffic: the endpoints of its VPC
+/// that serve the subnet it is in, for the component that runs code inside its guest. A
+/// SUBMODULE for the same reason [`image_usage_reports`] is one.
+pub mod vpc_endpoint_policies;
+pub use vpc_endpoint_policies::*;
 
 /// What one instance's GUEST sees of its own CPUs: the processors, cores and threads the
 /// launch's `CpuOptions` gave it, published to that guest as the files the kernel publishes
@@ -2781,11 +2865,67 @@ pub use instance_role_credentials::*;
 pub mod guest_cpu;
 pub use guest_cpu::*;
 
+/// What one instance's GUEST sees of its own MEMORY: how much the instance type gives it and
+/// how much of it the machine's own state accounts for, published to that guest as the file the
+/// kernel publishes it in and the program that prints it. A SUBMODULE for the same reason
+/// [`image_usage_reports`] is one. Only the names its readers reach are re-exported: the
+/// measurement catalog it carries is one of several in this store, so it is reached through its
+/// own module rather than glob-exported into one namespace.
+pub mod guest_memory;
+
+/// The CLOUDWATCH AGENT one instance's guest can hold: the package it is installed as, the
+/// control program that configures and starts it, the StatsD listener it opens and the series
+/// its configuration declares. A SUBMODULE for the same reason [`image_usage_reports`] is one,
+/// and re-exported the way [`guest_memory`] is and for the same reason.
+pub mod guest_cloudwatch_agent;
+pub use guest_cloudwatch_agent::InstalledGuestPackage;
+
+/// What one instance's GUEST sees of its ROOT FILESYSTEM: how large it is, how much of it its
+/// own storage accounts for, the space a program of it RESERVES, and the programs it reports
+/// both with. A SUBMODULE for the same reason [`image_usage_reports`] is one, and re-exported
+/// the way [`guest_memory`] is and for the same reason.
+pub mod guest_filesystem;
+
 /// What one instance's GUEST sees of its own BLOCK DEVICES: the volumes attached to it, under
 /// the names the kernel inside it gives them, and the program it lists them with. A SUBMODULE
 /// for the same reason [`image_usage_reports`] is one.
 pub mod guest_block_devices;
 pub use guest_block_devices::*;
+
+/// The BLOCK I/O one instance's GUEST performs on the volumes attached to it: the stable device
+/// links the kernel publishes for an attached volume, the program that copies bytes through one,
+/// and the bytes that copy leaves ON that volume. A SUBMODULE for the same reason
+/// [`image_usage_reports`] is one, and re-exported the way [`guest_memory`] is and for the same
+/// reason.
+pub mod guest_disk_io;
+
+/// The `AWS/EBS` series one VOLUME publishes about the I/O performed on it — the metric families,
+/// what one I/O operation is, and the CloudWatch metric store they are appended to. A SUBMODULE for
+/// the same reason [`image_usage_reports`] is one, and reached through its own module for the same
+/// reason [`instance_telemetry`] is.
+pub mod volume_telemetry;
+
+/// What one instance's GUEST reads as the TIME, and the program it reads it with. A SUBMODULE for
+/// the same reason [`image_usage_reports`] is one, and re-exported the way [`guest_memory`] is and
+/// for the same reason.
+pub mod guest_clock;
+
+/// The SOCKETS one instance's guest is LISTENING on — the daemon its image ships enabled, the
+/// servers its own program started and the listener of its agent — and the program it reports
+/// them with. A SUBMODULE for the same reason [`image_usage_reports`] is one, and re-exported
+/// the way [`guest_memory`] is and for the same reason.
+pub mod guest_sockets;
+
+/// What one instance's GUEST reports about the INITIALISATION of its own boot, and the program
+/// it reports it with. A SUBMODULE for the same reason [`image_usage_reports`] is one, and
+/// re-exported the way [`guest_memory`] is and for the same reason.
+pub mod guest_cloud_init;
+
+/// The BYTES one EBS volume holds for the guests it is attached to, as the device's own blocks —
+/// sparse, so a large device costs what was written. A SUBMODULE for the same reason
+/// [`image_usage_reports`] is one, and reached through its own module the way [`guest_memory`] is.
+#[path = "state/zz_probe.rs"]
+pub mod volume_data;
 
 /// What one instance's GUEST sees of the filesystems MOUNTED into it, and the programs it
 /// asks about them with. A SUBMODULE for the same reason [`image_usage_reports`] is one.
@@ -2987,6 +3127,12 @@ mod fleet_placements;
 /// declares is re-exported below, so a handler reaches it as `crate::state::delete_fleet`
 /// like any helper of this module.
 mod fleet_deletion;
+/// The EVENT HISTORY one EC2 Fleet has been through: the stored event, the words it carries,
+/// how far back a report of them reaches, the order a report pages over and the writers that
+/// record one — in a file of its own rather than as more lines beside the fleet record.
+/// Everything it declares is re-exported below, so a handler reaches it as
+/// `crate::state::FleetHistoryEvent` like any primitive of this module.
+mod fleet_history;
 mod network_insights;
 /// Reading an Amazon Resource Name — the one reader of an ARN's fields and of the resource its
 /// resource field names, in a file of its own rather than as more lines here. Everything it
@@ -3000,7 +3146,25 @@ pub use amazon_resource_names::*;
 /// `crate::state::<item>` like any primitive of this module.
 mod reachability_trace;
 pub use reachability_trace::*;
+/// Running a Network Access Scope ANALYSIS — the findings a scope has, read off the stored
+/// network interfaces, security groups, network ACLs and routes — in a file of its own rather
+/// than as more lines beside the scope record. Everything it declares is re-exported below,
+/// so a handler reaches it as `crate::state::<item>` like any primitive of this module.
+mod access_scope_analysis;
+pub use access_scope_analysis::*;
 mod nat_gateways_and_vpn_connections;
+/// The NitroTPM endorsement key one instance holds, and the two published forms
+/// `GetInstanceTpmEkPub` reports it in — in a file of its own rather than as more lines beside
+/// the instance record. Everything it declares is re-exported below, so a handler reaches it
+/// as `crate::state::<item>` like any primitive of this module.
+pub mod instance_tpm;
+pub use instance_tpm::*;
+/// The AWS Local Zones a Region publishes and the zone groups this account has opted in to —
+/// the only part of a zone a caller can move — in a file of its own rather than as more lines
+/// beside the Availability Zone record. Everything it declares is re-exported below, so a
+/// handler reaches it as `crate::state::zones_in_region` like any primitive of this module.
+pub mod local_zones;
+pub use local_zones::*;
 /// The CloudWatch series a NAT gateway publishes about the traffic it carries — the namespace
 /// and dimension it is published under, the catalog of its metrics, and the clock the windows
 /// are published on — in a file of its own rather than as more lines beside the gateway
@@ -3014,6 +3178,27 @@ mod nat_gateway_metrics;
 /// beside the connection record. Everything it declares is re-exported below, so a handler
 /// reaches it as `crate::state::VpnConnectionSpec` like any primitive of this module.
 mod vpn_connection_creation;
+/// What ONE tunnel of a Site-to-Site VPN connection reports about itself — the tunnel a
+/// request names by its outside IP address, the security parameters that tunnel has
+/// negotiated out of the lists it was brought up with, and the provisioning status it is in —
+/// in a file of its own rather than as more lines beside the connection record. Everything it
+/// declares is re-exported below, so a handler reaches it as
+/// `crate::state::active_vpn_tunnel_status` like any helper of this module.
+mod vpn_tunnel_status;
+/// What MODIFYING the options of ONE tunnel of a Site-to-Site VPN connection consists of — the
+/// merge of the members a request names with the ones the tunnel is already running with, the
+/// bounds the resulting tunnel is held to, and the one write path that stores it and rebuilds
+/// the connection's configuration document — in a file of its own rather than as more lines
+/// beside the creation of a tunnel. Everything it declares is re-exported below, so a handler
+/// reaches it as `crate::state::modified_tunnel_option` like any helper of this module.
+mod vpn_tunnel_modification;
+/// What MODIFYING the CONNECTION-LEVEL options of a Site-to-Site VPN connection consists of —
+/// the merge of the members a request names with the ones the connection is already running
+/// with, the address family those network blocks have to belong to, and the one write path
+/// that stores them — in a file of its own rather than as more lines beside the modification
+/// of one tunnel. Everything it declares is re-exported below, so a handler reaches it as
+/// `crate::state::modified_vpn_connection_options` like any helper of this module.
+mod vpn_connection_options_modification;
 mod spot_fleets;
 /// The EVENT HISTORY one Spot Fleet request has been through: the stored event, the modelled
 /// `HistoryRecord` it is reported as, and the position a report of it pages over — in a file of
@@ -3054,6 +3239,30 @@ mod ipam;
 mod regional_internet_registries;
 pub use regional_internet_registries::*;
 mod ipam_deletion;
+/// Deleting an IPAM RESOURCE DISCOVERY — which discovery a delete may be asked of, the move it
+/// leaves the discovery in and the terminal state the clock owes it — in a file of its own
+/// rather than as more lines here. Everything it declares is re-exported below, so a handler
+/// reaches these as `crate::state::<item>` like any primitive of this module.
+mod ipam_resource_discovery_deletion;
+/// The IPAM external resource verification TOKEN store — the random value a mint draws, how
+/// long it stays usable, the states a token takes and the removal a delete owes it — in a file
+/// of its own rather than as more lines here. Everything it declares is re-exported below, so a
+/// handler reaches these as `crate::state::<item>` like any primitive of this module.
+mod ipam_verification_tokens;
+/// What a `ModifyIpamScope` does to a stored IPAM scope — the one reading of the external
+/// authority configuration a request names, what applying a modification leaves behind, and the
+/// one writer that applies it — in a file of its own rather than as more lines here. Everything
+/// it declares is re-exported below, so a handler reaches these as `crate::state::<item>` like
+/// any primitive of this module.
+mod ipam_scope_modifications;
+pub use ipam_scope_modifications::*;
+/// What a `ModifyIpamResourceDiscovery` does to a stored IPAM resource discovery — the one
+/// reading of an organizational-unit exclusion list a request names, what applying a
+/// modification leaves behind, and the one writer that applies it — in a file of its own rather
+/// than as more lines here. Everything it declares is re-exported below, so a handler reaches
+/// these as `crate::state::<item>` like any primitive of this module.
+mod ipam_resource_discovery_modifications;
+pub use ipam_resource_discovery_modifications::*;
 mod ipam_policy_enablement;
 mod ipam_prefix_list_resolver_deletion;
 /// The CIDR selection RULES of an IPAM prefix list resolver — the one reading of the rule set a
@@ -3075,6 +3284,12 @@ mod ipam_pool_cidrs;
 /// rather than as more lines here. Everything it declares is re-exported below, so a handler
 /// reaches these as `crate::state::<item>` like any primitive of this module.
 mod ipam_pool_allocations;
+/// The resource CIDRs IPAM MONITORS in a scope — the derivation of that set from the account's
+/// own VPCs and subnets, the monitoring a `ModifyIpamResourceCidr` records about one, and the
+/// management, compliance and overlap states a reported one carries — in a file of its own rather
+/// than as more lines here. Everything it declares is re-exported below, so a handler reaches
+/// these as `crate::state::<item>` like any primitive of this module.
+mod ipam_resource_cidrs;
 mod vpc_endpoints_and_transit_gateway_attachments;
 mod prefix_lists_and_dedicated_hosts;
 /// Which instances are ON a Dedicated Host — the recompute of `Host$Instances` from the
@@ -3113,6 +3328,13 @@ pub use published_distributions::*;
 /// below.
 mod published_image_metadata;
 pub use published_image_metadata::*;
+/// The node images Amazon EKS publishes a metadata hierarchy about — the EKS-optimized Amazon
+/// Linux 2023 builds a cluster's node group resolves its AMI from, one row per (Kubernetes
+/// minor, architecture, accelerator variant) — in a file of its own rather than as more rows
+/// of `published_image_metadata`, which projects them. Everything it declares is re-exported
+/// below.
+mod published_eks_node_images;
+pub use published_eks_node_images::*;
 mod import_image_tasks_and_verified_access;
 /// The export-image-task store: the status catalog `ExportImageTask$Status` publishes, the
 /// record `ExportImage` writes and `DescribeExportImageTasks` reports, and the ceilings that
@@ -3167,6 +3389,20 @@ mod launch_volume_keys;
 /// EventBridge bus. Everything it declares is re-exported below, so a handler reaches it as
 /// `crate::state::VolumeNotification` like any other primitive of this module.
 mod volume_notifications;
+/// The event an EBS snapshot's OUTCOME is published as, onto that same bus — the one a
+/// create's completion and a copy's ASYNCHRONOUS failure are both reported through.
+/// Everything it declares is re-exported below, so a handler reaches it as
+/// `crate::state::SnapshotNotification` like any other primitive of this module.
+mod snapshot_notifications;
+/// The event the COMPLETION of a multi-volume snapshot set is published as, onto that same
+/// bus — one event per `CreateSnapshots` call, beside the outcome of each snapshot of the
+/// set. Everything it declares is re-exported below, so a handler reaches it as
+/// `crate::state::MultiVolumeSnapshotsCompletion` like any other primitive of this module.
+mod multi_volume_snapshot_notifications;
+/// The event every change of an AMI's state is published as, onto that same bus. Everything
+/// it declares is re-exported below, so a handler reaches it as
+/// `crate::state::ImageStateNotification` like any other primitive of this module.
+mod image_state_notifications;
 /// The event every change of an INSTANCE's state is published as, onto that same bus.
 /// Everything it declares is re-exported below, so a handler reaches it as
 /// `crate::state::InstanceStateNotification` like any other primitive of this module.
@@ -3228,6 +3464,11 @@ mod flow_log_records;
 /// it declares is re-exported below, so a handler reaches it as
 /// `crate::state::drive_flow_log_delivery` like any other primitive of this module.
 mod flow_log_delivery;
+/// What this store HOLDS of those flow logs: how many more it has room for, which monitored
+/// resource each one is of, and the insert and removal that change what it holds — kept beside
+/// this root rather than in it, so the root stays inside the length a file of this workspace is
+/// held to.
+mod flow_log_stores;
 pub use flow_log_delivery::*;
 pub use flow_log_records::*;
 pub use bundle_tasks::*;
@@ -3249,6 +3490,9 @@ pub use tag_descriptions::*;
 pub use volume_encryption::*;
 pub use launch_volume_keys::*;
 pub use volume_notifications::*;
+pub use snapshot_notifications::*;
+pub use multi_volume_snapshot_notifications::*;
+pub use image_state_notifications::*;
 pub use instance_state_notifications::*;
 pub use volumes::*;
 pub use import_image_tasks_and_verified_access::*;
@@ -3273,12 +3517,15 @@ pub use host_reservations::*;
 pub use vpc_endpoints_and_transit_gateway_attachments::*;
 pub use ipam::*;
 pub use ipam_deletion::*;
+pub use ipam_resource_discovery_deletion::*;
+pub use ipam_verification_tokens::*;
 pub use ipam_policy_enablement::*;
 pub use ipam_prefix_list_resolver_deletion::*;
 pub use ipam_prefix_list_resolver_rules::*;
 pub use ipam_prefix_list_resolver_target_sync::*;
 pub use ipam_pool_cidrs::*;
 pub use ipam_pool_allocations::*;
+pub use ipam_resource_cidrs::*;
 pub use capacity_billing_and_recycle_bins::*;
 pub use image_usage_report_store::*;
 pub use image_block_public_access_and_metadata_defaults::*;
@@ -3293,10 +3540,14 @@ pub use spot_fleet_pools::*;
 pub use nat_gateways_and_vpn_connections::*;
 pub use nat_gateway_metrics::*;
 pub use vpn_connection_creation::*;
+pub use vpn_tunnel_status::*;
+pub use vpn_tunnel_modification::*;
+pub use vpn_connection_options_modification::*;
 pub use network_insights::*;
 pub use fleets::*;
 pub use fleet_placements::*;
 pub use fleet_deletion::*;
+pub use fleet_history::*;
 pub use network_acl_store::*;
 pub use account_attributes::*;
 
@@ -4084,6 +4335,10 @@ impl ComAmazonawsEc2Amazonec2State {
         if let Some(target) = enabled_target {
             self.disable_ipam_policy(policy_id, target.as_deref());
         }
+        // Its allocation rules go with it for the same reason, on the same terms: a policy on
+        // its way out has no rules anything allocates by, so `GetIpamPolicyAllocationRules`
+        // reports none from here on and the bytes they held go back to the budget.
+        self.drop_ipam_policy_documents(policy_id);
         let record = self.ipam_policies.get_mut(policy_id)?;
         let message = IPAM_POLICY_DELETE_IN_PROGRESS_MESSAGE.to_string();
         let charged = message.len();
@@ -4653,161 +4908,6 @@ fn flow_log_destination_of(
         log_destination
     };
     named.map(str::to_string)
-}
-
-impl ComAmazonawsEc2Amazonec2State {
-    /// Whether another `count` flow logs fit inside the store's ceiling
-    /// ([`MAX_STORED_RECORDS_PER_STORE`]).
-    ///
-    /// A COUNT, not one record, because `CreateFlowLogs` stores one flow log per monitored
-    /// resource and either stores the whole batch or none of it. The same contract as
-    /// [`Self::has_carrier_gateway_capacity`] otherwise: a create asks first and refuses
-    /// with [`flow_logs_limit_exceeded`] when it answers `false`.
-    pub fn has_flow_log_capacity_for(&self, count: usize) -> bool {
-        self.flow_logs.len().saturating_add(count) <= MAX_STORED_RECORDS_PER_STORE
-    }
-
-    /// Whether this account holds the resource `resource_id` of the `FlowLogsResourceType`
-    /// `resource_type` — the question `CreateFlowLogs` asks of every entry of its
-    /// `ResourceIds` before it stores anything.
-    ///
-    /// Each type is resolved against the ONE store this service keeps that resource in, so
-    /// a flow log can never name a resource no describe of that resource would report. A
-    /// READ: an id no store holds is not given a resource here.
-    pub fn holds_flow_log_resource(&self, resource_type: &str, resource_id: &str) -> bool {
-        match resource_type {
-            "VPC" => self.vpcs.contains_key(resource_id),
-            "Subnet" => self.subnets.contains_key(resource_id),
-            "NetworkInterface" => self.network_interfaces.contains_key(resource_id),
-            "TransitGateway" => self.holds_transit_gateway_in_service(resource_id),
-            "TransitGatewayAttachment" => {
-                self.transit_gateway_attachments.contains_key(resource_id)
-            }
-            "RegionalNatGateway" => self.nat_gateways.contains_key(resource_id),
-            // Unreachable: the model's `FlowLogsResourceType` enum has no other member, and
-            // the boundary validator refuses a value outside it before a handler runs. An
-            // unknown type resolves NO id, so it can only refuse, never admit.
-            _ => false,
-        }
-    }
-
-    /// Whether this account already holds any of the flow logs `specs` describe — the same
-    /// resource monitored the same way and delivered to the same destination
-    /// ([`FlowLogIdentity`]) — which is the question `CreateFlowLogs` asks of its WHOLE batch
-    /// before it stores anything.
-    ///
-    /// Each stored flow log's identity is read once and each spec's once, rather than once
-    /// per pair: one create may name hundreds of resources
-    /// ([`MAX_FLOW_LOG_RESOURCE_IDS`]) and the store holds up to
-    /// [`MAX_STORED_RECORDS_PER_STORE`] flow logs.
-    ///
-    /// A READ: it answers from the flow logs the store holds and writes nothing.
-    pub fn holds_any_flow_log_like(&self, specs: &[FlowLogSpec]) -> bool {
-        let held: HashSet<FlowLogIdentity> = self
-            .flow_logs
-            .values()
-            .map(|record| FlowLogIdentity::of_reported(&record.view))
-            .collect();
-        specs
-            .iter()
-            .any(|spec| held.contains(&FlowLogIdentity::of_spec(spec)))
-    }
-
-    /// Insert one flow log, and answer the `FlowLogId` it was given.
-    ///
-    /// Everything the service itself owns is derived here rather than taken from the caller
-    /// — the id, the creation time, the flow log status, the delivery status and the record
-    /// format a request that named none gets ([`DEFAULT_FLOW_LOG_FORMAT`]) — so no writer
-    /// can store a flow log a describe would have to invent a member for. Like
-    /// [`Self::insert_carrier_gateway`], the caller-chosen bytes the record retains
-    /// ([`flow_log_payload_bytes`]) are charged against the store's byte budget here, so a
-    /// writer cannot store them uncharged.
-    pub fn insert_flow_log(&mut self, spec: FlowLogSpec) -> String {
-        let payload_bytes = flow_log_payload_bytes(&spec);
-        let flow_log_id = self.next_id(FLOW_LOG_ID_PREFIX);
-        let view = FlowLog {
-            creation_time: Some(system_time_to_date_time(spec.created_at)),
-            // "The status of the logs delivery (SUCCESS | FAILED)"
-            // (`FlowLog$DeliverLogsStatus`) — reported for every flow log this store holds,
-            // on the same basis as the `ACTIVE` flow log status below: the create resolved
-            // the destination and the delivery role that destination requires before it got
-            // here, so this flow log's delivery is the one the member calls
-            // `DELIVER_LOGS_STATUS_SUCCESS`. "Information about the error that occurred"
-            // (`$DeliverLogsErrorMessage`) describes a delivery that failed, so a successful
-            // one carries no message.
-            deliver_logs_error_message: None,
-            deliver_logs_status: Some(DELIVER_LOGS_STATUS_SUCCESS.to_string()),
-            deliver_logs_permission_arn: spec.deliver_logs_permission_arn,
-            deliver_cross_account_role: spec.deliver_cross_account_role,
-            flow_log_id: Some(flow_log_id.clone()),
-            flow_log_status: Some(FLOW_LOG_STATUS_ACTIVE.to_string()),
-            log_group_name: spec.log_group_name,
-            resource_id: Some(spec.resource_id),
-            traffic_type: spec.traffic_type,
-            log_destination_type: Some(spec.log_destination_type),
-            log_destination: spec.log_destination,
-            // "If you omit this parameter, the flow log is created using the default
-            // format" (`CreateFlowLogsRequest$LogFormat`) — applied HERE, so no writer can
-            // store a flow log whose record layout a client cannot read.
-            log_format: Some(
-                spec.log_format
-                    .unwrap_or_else(|| DEFAULT_FLOW_LOG_FORMAT.to_string()),
-            ),
-            tags: Some(spec.tags),
-            max_aggregation_interval: Some(spec.max_aggregation_interval),
-            // "The destination options" (`FlowLog$DestinationOptions`) — reported exactly when
-            // the create ASKED for them, with each member it left out at the default that
-            // member's own documentation gives it (the create fills those in). The options are
-            // properties of the OBJECTS an Amazon S3 delivery writes
-            // (`DestinationOptionsResponse`: a file format, Hive-compatible prefixes, per-hour
-            // partitioning), so a create that named none — which is every create for any
-            // destination type but Amazon S3, those being refused the member outright
-            // ([`flow_log_member_unsupported_for_destination`]) — leaves the member unset
-            // rather than being reported a delivery layout it never configured.
-            destination_options: spec.destination_options,
-            tag_field_specifications: spec.tag_field_specifications,
-        };
-        self.add_stored_bytes(payload_bytes);
-        let client_token = spec.client_token;
-        if let Some(token) = client_token.clone() {
-            self.flow_log_client_tokens
-                .entry(token)
-                .or_default()
-                .push(flow_log_id.clone());
-        }
-        self.flow_logs.insert(
-            flow_log_id.clone(),
-            FlowLogRecord {
-                view,
-                payload_bytes,
-                client_token,
-            },
-        );
-        flow_log_id
-    }
-
-    /// Remove the flow log `flow_log_id` and answer it as it was last reported, or `None`
-    /// when the store holds no such flow log. The bytes the record held go back to the
-    /// store's budget — exactly the number the insert charged — and the `ClientToken` that
-    /// minted it stops naming it, so a replayed create cannot answer with a flow log that is
-    /// gone.
-    ///
-    /// The token entry is reached through the record's own
-    /// [`FlowLogRecord::client_token`], so removing a batch of flow logs costs one lookup
-    /// each rather than a walk of every stored token.
-    pub fn remove_flow_log(&mut self, flow_log_id: &str) -> Option<FlowLog> {
-        let record = self.flow_logs.remove(flow_log_id)?;
-        if let Some(token) = record.client_token.as_deref() {
-            if let Some(minted) = self.flow_log_client_tokens.get_mut(token) {
-                minted.retain(|minted_id| minted_id != flow_log_id);
-                if minted.is_empty() {
-                    self.flow_log_client_tokens.remove(token);
-                }
-            }
-        }
-        self.release_stored_bytes(record.payload_bytes);
-        Some(record.view)
-    }
 }
 
 // ---------------------------------------------------------------------------

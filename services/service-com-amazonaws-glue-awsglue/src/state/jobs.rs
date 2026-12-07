@@ -9,15 +9,76 @@ use super::*;
 /// missing or null, SCRIPT is assigned as the default value" (`CreateJob$JobMode`).
 pub const DEFAULT_JOB_MODE: &str = "SCRIPT";
 
-/// The `JobCommand$PythonVersion` a stored job definition whose submitted command named
-/// none carries: "The Python version being used to run a Python shell job. Allowed values
-/// are 2 or 3."
+/// The `JobCommand$PythonVersion` a stored job definition carries when the command the write
+/// submitted named none and the write itself named no `GlueVersion`: "The Python version
+/// being used to run a Python shell job. Allowed values are 2 or 3."
 ///
-/// RECORDED: a definition that sent a command without a Python version reads back with one
-/// INSIDE the command structure it sent, at the current major version of the language — the
-/// Python 2 of the other allowed value is end-of-life, so a job the service is to run is
-/// given the version it actually runs under.
-pub const DEFAULT_PYTHON_VERSION: &str = "3";
+/// RECORDED: a write that sent a command without a Python version reads back with one INSIDE
+/// the command structure it sent, and a write that stated no Glue version of its own is given
+/// the LOWER of the two values the member allows — the historical default — whatever Glue
+/// version the stored definition ends up on ([`DEFAULT_GLUE_VERSION`]). A write that DID state
+/// a Glue version is given the version that runtime has instead ([`default_python_version`]),
+/// and a command that named a version keeps the one it named.
+pub const DEFAULT_PYTHON_VERSION: &str = "2";
+
+/// The other value `JobCommand$PythonVersion` allows: the version filled into a command that
+/// named none for a write that STATED a Glue version whose runtime carries no Python 2
+/// ([`default_python_version`]).
+pub const PYTHON_VERSION_3: &str = "3";
+
+/// The first Glue version whose runtime carries no Python 2 — from it on, a Python job runs
+/// Python 3 and nothing else — which is what makes the version filled into a command of a
+/// write that STATED such a version [`PYTHON_VERSION_3`].
+const GLUE_VERSION_WITHOUT_PYTHON_2: u32 = 2;
+
+/// Whether `glue_version` names a Glue version that runs no Python 2
+/// ([`GLUE_VERSION_WITHOUT_PYTHON_2`] on). A `GlueVersion` is "major.minor"
+/// (`CreateJob$GlueVersion`: "for example: 1.0, 2.0, 3.0"), so it is the major number that
+/// says which runtime the job gets; a value that is no such version says nothing about one.
+fn runs_no_python_2(glue_version: &str) -> bool {
+    glue_version
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= GLUE_VERSION_WITHOUT_PYTHON_2)
+}
+
+/// The `PythonVersion` the service fills into a command that named none, for a write that
+/// STATED the Glue version `glue_version`.
+///
+/// The version follows the runtime that Glue version has ([`effective_glue_version`] reads
+/// `auto` as the version the service would have filled in): one whose runtime carries no
+/// Python 2 runs Python 3 ([`PYTHON_VERSION_3`]) and nothing else, so that is the version such
+/// a definition reads back with, while an early version that still ran Python 2 carries the
+/// historical default ([`DEFAULT_PYTHON_VERSION`]).
+///
+/// It is the version the WRITE stated that decides this, not the one the stored definition
+/// ends up on: a write that stated none is given [`DEFAULT_PYTHON_VERSION`]
+/// ([`stored_command`]) even though the definition is stored on the service's own current
+/// Glue version.
+pub fn default_python_version(glue_version: &str) -> &'static str {
+    if runs_no_python_2(effective_glue_version(glue_version)) {
+        PYTHON_VERSION_3
+    } else {
+        DEFAULT_PYTHON_VERSION
+    }
+}
+
+/// The Glue version a job stored under `glue_version` RUNS ON.
+///
+/// `auto` names no runtime of its own: the service runs such a job on the version it would
+/// have filled in ([`DEFAULT_GLUE_VERSION`]), so that is the version every question about the
+/// runtime of such a job is answered from. Any other value is the version it named.
+///
+/// The ONE reading of that mapping, so no two questions about a run's runtime can disagree
+/// about which version a job is on — which AWS SDK it supplies ([`super::bundled_sdk_of`]),
+/// for one.
+pub fn effective_glue_version(glue_version: &str) -> &str {
+    match glue_version.trim() {
+        AUTO_GLUE_VERSION => DEFAULT_GLUE_VERSION,
+        named => named,
+    }
+}
 
 /// The `JobCommand$Name` of a Ray job, the one command whose Python version is not this
 /// member's to state: "In Ray jobs, `Runtime` is used to specify the versions of Ray, Python
@@ -179,22 +240,64 @@ pub fn is_supported_glue_version(glue_version: &str) -> bool {
     glue_version == AUTO_GLUE_VERSION || SUPPORTED_GLUE_VERSIONS.contains(&glue_version)
 }
 
-/// The `JobCommand` a submitted job definition is STORED with: the one submitted, with the
-/// members the SERVICE fills in present on it.
+/// Why the service refuses the `JobCommand` of a submitted job DEFINITION, as the `Message`
+/// of the refusal, or `None` when the command names something to run.
 ///
-/// A nested structure is no exception to the defaults a create applies: the Python version a
-/// job runs under is the service's to decide when the command named none
-/// ([`DEFAULT_PYTHON_VERSION`]), so it is written INSIDE the structure the caller supplied
-/// rather than left for a client to guess — and a command that named one keeps it, whichever
-/// of the allowed values it is. The exception is a Ray job, whose versions its `Runtime`
-/// states (see [`RAY_COMMAND`]).
+/// A command NAMES the command the job runs and the script that command runs: "Specifies the
+/// Amazon Simple Storage Service (Amazon S3) path to a script that runs a job"
+/// (`JobCommand$ScriptLocation`). So a definition that names the command and carries no
+/// script location for it — absent, or a string with nothing in it — names nothing for that
+/// command to run, and is refused with the sentence the service states that requirement in,
+/// naming the command the definition asked for
+/// ([`messages::script_location_null_or_empty`]).
+///
+/// The requirement follows the NAME rather than a closed set of names: the member's documented
+/// names ("for an Apache Spark ETL job, this must be `glueetl` …") pick the defaults the
+/// service fills in and do not close the set a write admits, and whatever a definition names
+/// still has to be given a script to run. A command that names nothing at all is left to the
+/// members a definition is judged on ([`messages::job_definition_member_null`]): there is no
+/// command to state the requirement of.
+pub fn script_location_defect(command: &JobCommand) -> Option<String> {
+    let name = command.name.as_deref()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let script = command.script_location.as_deref().unwrap_or_default();
+    if !script.trim().is_empty() {
+        return None;
+    }
+    Some(messages::script_location_null_or_empty(name))
+}
+
+/// The `JobCommand` a job definition a write submits is STORED with: the one submitted, with
+/// the members the SERVICE fills in present on it.
+///
+/// A nested structure is no exception to the defaults a write applies: the Python version a
+/// job runs under is the service's to decide when the command named none — so it is written
+/// INSIDE the structure the caller supplied rather than left for a client to guess, and a
+/// command that named one keeps it, whichever of the allowed values it is. The exception is a
+/// Ray job, whose versions its `Runtime` states (see [`RAY_COMMAND`]).
+///
+/// WHICH version is filled in follows the Glue version the WRITE ITSELF STATED
+/// (`stated_glue_version`, the request's own `GlueVersion` member and `None` where it carried
+/// none): a write that stated a version is given the version that runtime has
+/// ([`default_python_version`]), and a write that stated none is given the historical default
+/// ([`DEFAULT_PYTHON_VERSION`]) rather than the version the Glue version the service fills in
+/// for it would call for.
 ///
 /// `CreateJob` and `UpdateJob` submit the same structure under the same documentation, so
-/// both store it through here.
-pub(super) fn stored_command(command: &JobCommand) -> JobCommand {
+/// both store it through here, each with the `GlueVersion` its own request stated.
+pub(super) fn stored_command(
+    command: &JobCommand,
+    stated_glue_version: Option<&str>,
+) -> JobCommand {
     let mut stored = command.clone();
     if stored.python_version.is_none() && command.name.as_deref() != Some(RAY_COMMAND) {
-        stored.python_version = Some(DEFAULT_PYTHON_VERSION.to_string());
+        let filled = match stated_glue_version {
+            Some(stated) => default_python_version(stated),
+            None => DEFAULT_PYTHON_VERSION,
+        };
+        stored.python_version = Some(filled.to_string());
     }
     stored
 }
@@ -224,6 +327,27 @@ pub const DEFAULT_SPARK_WORKER_TYPE: &str = "G.1X";
 /// `CreateJob$MaxCapacity` documents as a Spark job's default.
 pub const DEFAULT_SPARK_WORKERS: i32 = 10;
 
+/// The fewest workers of ANY worker type a job definition may allocate: the floor the
+/// service's published figures put under a worker configuration, which is two, because a
+/// job's documented capacity range starts there ("you can allocate from 2 to 100 DPUs",
+/// `CreateJob$MaxCapacity`) and two workers is the smallest configuration inside it.
+const SMALLEST_WORKER_CONFIGURATION: i32 = 2;
+
+/// The fewest workers of `worker_type` a job definition may allocate.
+///
+/// The service publishes the floor PER WORKER TYPE — its refusal names the type beside the
+/// number ([`messages::worker_count_below_minimum`]) — so it is asked for here by type rather
+/// than read off one constant. Every type publishes the same floor,
+/// [`SMALLEST_WORKER_CONFIGURATION`]: that is the one the recorded refusal states (for `G.1X`)
+/// and the one the documented capacity range puts under every worker type, and a type the
+/// service publishes another figure for is a row for this function rather than a second
+/// constant elsewhere.
+#[must_use]
+pub fn min_workers_for_worker_type(worker_type: &str) -> i32 {
+    let _ = worker_type;
+    SMALLEST_WORKER_CONFIGURATION
+}
+
 /// The lowest `GlueVersion` whose jobs express capacity as a worker configuration, by the
 /// sentence quoted on [`DEFAULT_SPARK_WORKER_TYPE`].
 pub const MIN_WORKER_TYPE_GLUE_VERSION: f64 = 2.0;
@@ -235,6 +359,23 @@ pub const SPARK_STREAMING_COMMAND: &str = "gluestreaming";
 /// The `JobCommand$Name` of a Python shell job, the command [`DEFAULT_PYTHON_SHELL_DPUS`]
 /// is documented for.
 pub const PYTHON_SHELL_COMMAND: &str = "pythonshell";
+
+/// Whether a job of this command may be sized by a WORKER CONFIGURATION at all.
+///
+/// A Python shell job's capacity is a DPU FIGURE and not a number of workers: "When you
+/// specify a Python shell job (`JobCommand.Name`="pythonshell"), you can allocate either
+/// 0.0625 or 1 DPU" (`CreateJob$MaxCapacity`), and the worker types the model documents are
+/// documented for Spark and Ray jobs ("Accepts a value of G.1X, G.2X, G.4X, G.8X or G.025X
+/// for Spark jobs. Accepts the value Z.2X for Ray jobs", `CreateJob$WorkerType`). So a
+/// definition that gives a Python shell job a worker type asks for a capacity that job cannot
+/// have, which the write refuses ([`messages::worker_type_unsupported_for_command`]).
+///
+/// Every OTHER command may carry one, the names the model documents and the names it does
+/// not alike: `JobCommand$Name` does not close the set a write admits, and a definition's
+/// worker configuration is what sizes the job whatever it named.
+pub fn command_takes_a_worker_configuration(command_name: &str) -> bool {
+    command_name != PYTHON_SHELL_COMMAND
+}
 
 /// The capacity a job definition runs with when it named none of `MaxCapacity`,
 /// `WorkerType` and `NumberOfWorkers`, as `(worker_type, number_of_workers,
@@ -539,8 +680,10 @@ impl JobEntry {
             .unwrap_or_else(|| DEFAULT_GLUE_VERSION.to_string());
         let max_concurrent_runs = max_concurrent_runs_of(input.execution_property.as_ref());
         // The `Command` is stored with the members the service fills in added inside the
-        // structure the caller supplied ([`stored_command`]).
-        let command = stored_command(&input.command);
+        // structure the caller supplied ([`stored_command`]), under the Glue version THIS
+        // REQUEST stated — and under none where it stated none, which is what makes such a
+        // definition carry the historical Python version.
+        let command = stored_command(&input.command, input.glue_version.as_deref());
         let (worker_type, number_of_workers, max_capacity) = capacity_members(
             input.max_capacity,
             input.allocated_capacity,
@@ -613,7 +756,14 @@ impl JobEntry {
             .clone()
             .unwrap_or_else(|| self.glue_version.clone());
         let max_concurrent_runs = max_concurrent_runs_of(update.execution_property.as_ref());
-        let command = stored_command(&update.command.clone().unwrap_or_default());
+        // The command the update submitted, stored with the members the service fills in
+        // ([`stored_command`]) under the Glue version THIS REQUEST stated — the one the
+        // update names, and none where it names none, whatever version the definition
+        // retains.
+        let command = stored_command(
+            &update.command.clone().unwrap_or_default(),
+            update.glue_version.as_deref(),
+        );
         let (worker_type, number_of_workers, max_capacity) = capacity_members(
             update.max_capacity,
             update.allocated_capacity,
@@ -1093,6 +1243,33 @@ pub const JOB_RUN_ID_PREFIX: &str = "jr_";
 /// has been started many times still costs a bounded amount of work and memory. The
 /// OLDEST record is dropped first, so the runs a caller is most likely to read are kept.
 pub const MAX_RUNS_PER_JOB: usize = 100;
+
+/// How many DELETED job definitions' run histories one store keeps
+/// ([`super::ComAmazonawsGlueAwsglueState::deleted_job_runs`]).
+///
+/// CHOSEN: the store is resident memory and a delete is reachable by any caller, so the
+/// histories one process holds are bounded the way the live records are
+/// ([`super::MAX_JOBS`]). The history whose delete is OLDEST is dropped first, so the runs
+/// a caller is most likely to still be reading are the ones kept.
+pub const MAX_DELETED_JOB_RUN_HISTORIES: usize = 100;
+
+/// The runs a deleted job definition leaves behind.
+///
+/// `DeleteJob` "deletes a specified job definition", and a run `StartJobRun` already
+/// started of that definition is a record of its own: the reads that address a run by its
+/// job name and run id keep reporting it once the definition is gone. What is kept is the
+/// removed job's own record, because every member a run read reports is projected off it
+/// ([`JobRunEntry::to_job_run`], [`JobEntry::settle_due_runs`]) and because a run still
+/// owed its script's one execution is performed from it — and it is reached ONLY through
+/// the run paths ([`super::ComAmazonawsGlueAwsglueState::job_runs_mut`]), so every read and
+/// write that addresses the DEFINITION still answers the modelled miss.
+#[derive(Debug, Clone)]
+pub struct DeletedJobRuns {
+    /// The removed job record, held for the runs on it.
+    pub job: JobEntry,
+    /// WHEN the delete removed it, which is the order the oldest-first eviction follows.
+    pub deleted_on: SystemTime,
+}
 
 /// How many job run ids this process has minted. A nonce source for
 /// [`new_job_run_id`], exactly as [`MINTED_DATABASE_IDS`] is for a database id.

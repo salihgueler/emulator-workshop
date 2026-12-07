@@ -81,6 +81,121 @@ fn a_wrapper_runs_the_command_it_names() {
     }
 }
 
+/// RULE: a command invoked through the wrapper that bounds how long it may run is that
+/// command — the duration and the wrapper's own options are not the command's words — and a
+/// command that ran out of that duration is reported as the wrapper having ended it.
+#[test]
+fn a_duration_wrapper_runs_the_command_it_names_for_the_duration_it_states() {
+    let statuses = Statuses::default();
+    // (case, the line, the status, the lines it wrote)
+    let rows: &[(&str, &str, i32, &[&str])] = &[
+        (
+            "a duration around a utility",
+            "timeout 5 echo kept",
+            statuses.success,
+            &["kept"],
+        ),
+        (
+            "a duration written with a unit",
+            "timeout 1m echo kept",
+            statuses.success,
+            &["kept"],
+        ),
+        (
+            "a fractional duration",
+            "timeout 0.5 echo kept",
+            statuses.success,
+            &["kept"],
+        ),
+        (
+            "the signal and kill-after options are the wrapper's own words",
+            "timeout -s KILL -k 1 5 echo kept",
+            statuses.success,
+            &["kept"],
+        ),
+        (
+            "a command that stayed inside the duration",
+            "timeout 10 sleep 5",
+            statuses.success,
+            &[],
+        ),
+        (
+            "a command that ran out of the duration",
+            "timeout 1 sleep 5",
+            super::TIMED_OUT_STATUS,
+            &[],
+        ),
+        (
+            // "--preserve-status: exit with the same status as COMMAND, even when the
+            // command times out".
+            "a command that ran out of a duration asked to keep its own answer",
+            "timeout --preserve-status 1 sleep 5",
+            statuses.success,
+            &[],
+        ),
+        (
+            // "A duration of 0 disables the associated timeout."
+            "a duration of zero, which bounds the command by nothing",
+            "timeout 0 sleep 5",
+            statuses.success,
+            &[],
+        ),
+        (
+            "another wrapper around it",
+            "nohup timeout 5 echo kept",
+            statuses.success,
+            &["kept"],
+        ),
+        (
+            "a wrapper around a command this session cannot run",
+            "timeout 5 nothing-of-this-session",
+            statuses.could_not_run,
+            &[],
+        ),
+        (
+            "a wrapper naming no duration at all",
+            "timeout",
+            statuses.could_not_run,
+            &[],
+        ),
+        (
+            "a wrapper naming a duration and no utility",
+            "timeout 5",
+            statuses.could_not_run,
+            &[],
+        ),
+        (
+            "a wrapper whose duration states none",
+            "timeout later echo kept",
+            statuses.could_not_run,
+            &[],
+        ),
+        (
+            // A number no span of seconds can hold once its suffix is applied to it.
+            "a wrapper whose duration no span can hold",
+            "timeout 1e308d echo kept",
+            statuses.could_not_run,
+            &[],
+        ),
+    ];
+    for (case, line, status, written) in rows {
+        // The rows that state a duration SPEND one, and `sleep` is a utility a session with a
+        // tree of its own performs ([`super::VOLUME_COMMANDS`]).
+        let mut held = session().with_file_utilities();
+        let answered = held.run(line);
+        assert_eq!(
+            answered, *status,
+            "case {case:?}: expected status {status}, got {answered}"
+        );
+        assert_eq!(
+            held.output(),
+            *written,
+            "case {case:?}: expected {written:?}, got {:?}",
+            held.output()
+        );
+    }
+}
+
 /// RULE: only the catalog's utilities are performed; every other command and every form
 /// this session does not perform answers "could not run" and writes nothing.
 #[test]
@@ -139,10 +254,73 @@ fn only_the_catalog_is_performed() {
     }
     assert_eq!(
         BUILT_IN_COMMANDS.len(),
-        12,
-        "case the catalog: expected the twelve session-local utilities, got \
+        13,
+        "case the catalog: expected the thirteen session-local utilities, got \
          {BUILT_IN_COMMANDS:?}"
     );
+}
+
+/// RULE: `expr` writes the VALUE of the expression its arguments make, and answers the status
+/// that utility answers for a value of zero and for an expression it does not evaluate.
+///
+/// The rows differ along what the rule generalises over: which operators the expression carries,
+/// how it is grouped, what the value comes to, and which expressions are evaluated at all.
+#[test]
+fn expr_writes_the_value_of_the_expression_its_arguments_make() {
+    let statuses = Statuses::default();
+    // (case, the program, the status, what it wrote)
+    let rows: [(&str, &str, i32, &[&str]); 9] = [
+        ("a sum", "expr 1 + 2", statuses.success, &["3"]),
+        ("a difference", "expr 9 - 4", statuses.success, &["5"]),
+        ("a product", "expr 6 '*' 7", statuses.success, &["42"]),
+        ("an integer quotient", "expr 7 / 2", statuses.success, &["3"]),
+        ("a remainder", "expr 7 % 2", statuses.success, &["1"]),
+        (
+            "a grouped expression",
+            "expr '(' 2 + 3 ')' '*' 4",
+            statuses.success,
+            &["20"],
+        ),
+        // "0 if the expression is neither null nor 0", so a value of zero answers 1.
+        ("a value of zero", "expr 5 - 5", statuses.failure, &["0"]),
+        // "2 — invalid expression": a word that is no integer, and a division by zero.
+        ("a word that is no integer", "expr one + 2", statuses.syntax_error, &[]),
+        ("a division by zero", "expr 1 / 0", statuses.syntax_error, &[]),
+    ];
+    for (case, line, expected_status, expected_output) in rows {
+        let mut held = session();
+        let status = held.run(line);
+        assert_eq!(
+            status, expected_status,
+            "case {case:?}: expected status {expected_status}, got {status}"
+        );
+        assert_eq!(
+            held.output(),
+            expected_output,
+            "case {case:?}: expected {expected_output:?}, got {:?}",
+            held.output()
+        );
+    }
+
+    // The text the words make is held to the bounds a line of the program is read under, so an
+    // expression nesting more groups than those bounds admit is evaluated by nothing — while one
+    // inside them is evaluated as it stands. The words reach this utility already expanded, so
+    // the nesting is theirs rather than the line's and the reading is checked where it is made.
+    // (case, how many groups the expression nests, what it comes to)
+    let nested: [(&str, usize, Option<i64>); 2] = [
+        ("inside the bounds", 8, Some(7)),
+        ("past them", 100, None),
+    ];
+    for (case, levels, expected) in nested {
+        let mut words: Vec<String> = vec!["(".to_string(); levels];
+        words.push("7".to_string());
+        words.extend(vec![")".to_string(); levels]);
+        let value = super::expression_value(&words, &Bounds::default());
+        assert_eq!(
+            value, expected,
+            "case {case:?}: expected {expected:?} for {levels} groups, got {value:?}"
+        );
+    }
 }
 
 /// RULE: `seq` writes the NUMBERS from the first operand to the last in steps of the
@@ -1593,6 +1771,42 @@ fn every_volume_bound_stops_the_work() {
         "case the expansion's own nesting: expected only the bounded expansion's value \
              on the console, got {written:?}"
     );
+
+    // How deeply an ARITHMETIC expansion may be resolved inside another: resolving one
+    // expands the expression's own text as a WORD, and a word is given the word budget
+    // afresh, so what bounds that recursion is the count of expansions being resolved inside
+    // one another — an expression nesting past it has no value rather than driving the
+    // recursion as far as its own text reaches.
+    // (case, how many levels the expression nests, the status the command answers)
+    let nesting = |levels: usize| {
+        let mut expression = "1".to_string();
+        for _ in 0..levels {
+            expression = format!("$(( {expression} + 1 ))");
+        }
+        format!("echo {expression} > /dev/console")
+    };
+    for (case, levels, expected) in [
+        ("inside the depth", 2, statuses.success),
+        ("past the depth", 64, statuses.could_not_run),
+    ] {
+        let mut held = ShellSession::in_volume(
+            BTreeMap::new(),
+            config(Bounds {
+                // Wide enough that the LINE's own nesting count is not what refuses it, which
+                // is the bound a caller handing a whole script states.
+                nesting: 512,
+                word_depth: 4,
+                ..Bounds::default()
+            }),
+            volume(),
+        );
+        assert_eq!(
+            held.run(&nesting(levels)),
+            expected,
+            "case {case:?}: expected the status {expected} for an arithmetic expansion nesting \
+             {levels} level(s)"
+        );
+    }
 }
 
 /// RULE: a program of the tree is RESOLVED the way the shell's own command search resolves
@@ -1739,6 +1953,58 @@ fn a_session_with_no_volume_performs_none_of_them() {
     }
 }
 
+/// RULE: a redirection of standard ERROR is OPENED when the command runs, the way a shell
+/// opens it before it resolves the command at all — so the file is there, EMPTY, for a command
+/// that wrote no diagnostic, the diagnostic a command does write is in it, and the `2>>` form
+/// leaves what the file already held.
+///
+/// The rows differ along what the command wrote to that stream (nothing, a diagnostic), which
+/// form the redirection takes, and what the file held before it.
+#[test]
+fn a_redirection_of_standard_error_opens_the_file_it_names() {
+    let statuses = Statuses::default();
+    const NOT_FOUND: &str = "sh: definitely-not-a-program: command not found";
+    // (case, the program, the lines the file holds afterwards)
+    let rows: [(&str, &str, &[&str]); 5] = [
+        ("a command that wrote no diagnostic", "true 2> err.txt", &[]),
+        (
+            "a command that wrote one",
+            "definitely-not-a-program 2> err.txt",
+            &[NOT_FOUND],
+        ),
+        (
+            "a file an earlier command left",
+            "echo held > err.txt; true 2> err.txt",
+            &[],
+        ),
+        (
+            "the appending form over a file an earlier command left",
+            "echo held > err.txt; true 2>> err.txt",
+            &["held"],
+        ),
+        (
+            "the appending form carrying a diagnostic",
+            "echo held > err.txt; definitely-not-a-program 2>> err.txt",
+            &["held", NOT_FOUND],
+        ),
+    ];
+    for (case, program, expected) in rows {
+        let mut held = in_volume();
+        held.run(program);
+        let read = held.run("cat err.txt");
+        assert_eq!(
+            read, statuses.success,
+            "case {case:?}: the file the redirection named must be there, got {read}"
+        );
+        assert_eq!(
+            held.output(),
+            expected,
+            "case {case:?}: expected the file to hold {expected:?}, got {:?}",
+            held.output()
+        );
+    }
+}
+
 /// A session whose own tree is the WORKING tree of its environment, which is what a
 /// caller holding storage of its own hands its program.
 fn working_tree_session() -> ShellSession {
@@ -1801,6 +2067,131 @@ fn a_session_over_a_working_tree_performs_the_file_utilities() {
     );
 }
 
+/// RULE: the arithmetic a program computes with is bounded by the EXPRESSION it carries rather
+/// than by the nesting of a quoted word, so an expression a program BUILDS out of a column of
+/// values — one term per value — has the value that expression comes to.
+///
+/// The rows differ along what the rule generalises over: how many terms the expression carries,
+/// and whether the program built it or wrote it.
+#[test]
+fn an_expression_built_out_of_a_column_of_values_has_its_value() {
+    let statuses = Statuses::default();
+    // (case, how many terms, the sum they come to)
+    let rows: [(&str, i64); 4] = [
+        ("one term", 1),
+        ("a few terms", 8),
+        ("a column of a hundred values", 100),
+        ("one of several hundred", 400),
+    ];
+    for (case, terms) in rows {
+        let mut held = working_tree_session();
+        let written: Vec<String> = (1..=terms).map(|number| number.to_string()).collect();
+        let line = format!("export TOTAL=\"$(( {} ))\"", written.join(" + "));
+        let status = held.run(&line);
+        assert_eq!(
+            status, statuses.success,
+            "case {case:?}: expected the expansion to be performed, got {status}"
+        );
+        let expected = (terms * (terms + 1) / 2).to_string();
+        assert_eq!(
+            held.variable("TOTAL"),
+            Some(expected.as_str()),
+            "case {case:?}: expected {expected:?}, got {:?}",
+            held.variable("TOTAL")
+        );
+    }
+}
+
+/// RULE: the result of an expansion performed on an UNQUOTED word is split into fields, so a
+/// construct performed over words is performed over one field per value the expansion came to —
+/// and a QUOTED expansion is one field however many separators its value carries.
+///
+/// The rows differ along what the rule generalises over: which construct is performed over the
+/// fields (a loop, a command's own words), where the values came from (a command substitution, a
+/// variable), how many of them there are, whether the expansion was quoted, and what a session
+/// publishes as its separators.
+#[test]
+fn an_unquoted_expansion_is_split_into_fields() {
+    let statuses = Statuses::default();
+    // (case, the program, the line it writes)
+    let rows: [(&str, &str, &str); 10] = [
+        (
+            "a loop over what a command wrote",
+            "T=0; for i in $(seq 1 100); do T=$((T+i)); done; echo SUM $T",
+            "SUM 5050",
+        ),
+        (
+            "a loop over the values a variable holds",
+            "export V=\"3 4 5\"; T=0; for i in $V; do T=$((T+i)); done; echo SUM $T",
+            "SUM 12",
+        ),
+        (
+            // "the result shall be one field": the loop runs once, over the whole value.
+            "the same variable, quoted",
+            "export V=\"3 4 5\"; N=0; for i in \"$V\"; do N=$((N+1)); done; echo SUM $N",
+            "SUM 1",
+        ),
+        (
+            "a word whose expansion came to nothing contributes no field",
+            "N=0; for i in $ABSENT; do N=$((N+1)); done; echo SUM $N",
+            "SUM 0",
+        ),
+        (
+            "a command's own words",
+            "export V=\"one two three\"; echo $V",
+            "one two three",
+        ),
+        (
+            // Three fields reach the utility, which writes them with one space between each.
+            "the fields reach the command as its own words",
+            "echo $(seq 1 3)",
+            "1 2 3",
+        ),
+        (
+            "a quoted expansion reaches it as one word",
+            "export V=\"a  b\"; echo \"$V\"",
+            "a  b",
+        ),
+        (
+            // "If the value of IFS is null, no field splitting shall be performed."
+            "a session that publishes no separators at all",
+            "export IFS=\"\"; export V=\"a b\"; echo $V",
+            "a b",
+        ),
+        (
+            // "The fields … that are the result of expansions in an assignment are not field
+            // split": the value a program holds is the whole of what the expansion came to.
+            "an assignment is not split",
+            "export V=\"a b\"; export W=$V; echo \"[$W]\"",
+            "[a b]",
+        ),
+        (
+            // A name word whose expansion came to no field leaves the command's own first
+            // word as its name, which is the command a shell then looks for.
+            "a name word that expands to nothing",
+            "$ABSENT echo kept",
+            "kept",
+        ),
+    ];
+    for (case, program, expected) in rows {
+        let mut held = working_tree_session();
+        let mut status = 0;
+        for line in program.lines() {
+            status = held.run(line);
+        }
+        assert_eq!(
+            status, statuses.success,
+            "case {case:?}: expected the program to be performed, got {status}"
+        );
+        assert_eq!(
+            held.output().last().map(String::as_str),
+            Some(expected),
+            "case {case:?}: expected {expected:?}, got {:?}",
+            held.output()
+        );
+    }
+}
+
 /// RULE: the environment SEEDS the files its program is to find in the working tree, and
 /// takes back out what the program left there — which is how a service hands a run its
 /// input and keeps its output.
@@ -1828,6 +2219,162 @@ fn the_working_trees_files_go_in_and_come_back_out() {
         files,
         [("out.txt", "produced\n"), ("payload.txt", "SEEDED")],
         "expected the seeded file and the one the program wrote, got {files:?}"
+    );
+}
+
+/// RULE: a session working over a tree performs a SUBSHELL and a `case` clause too — the
+/// subshell's list runs in an environment of its own (what it set is put back, what it WROTE
+/// is not), and a `case` runs the list of the first pattern its word matches.
+///
+/// The rows differ along what each rule generalises over: what the subshell changes (a
+/// variable, the directory, a file of the tree), how it ends (its last command, its own
+/// `exit`), which pattern form a `case` matches on (a literal, a wildcard, the catch-all,
+/// none at all) and what the clause it ran answers.
+#[test]
+fn a_session_over_a_tree_performs_a_subshell_and_a_case_clause() {
+    let statuses = Statuses::default();
+    // (case, the program, the status it answers, what the SESSION holds in STATE after it)
+    let rows: [(&str, &str, i32, &str); 12] = [
+        (
+            "a subshell answering its last command",
+            "( true )",
+            statuses.success,
+            "",
+        ),
+        (
+            "a subshell whose last command failed",
+            "( false )",
+            statuses.failure,
+            "",
+        ),
+        (
+            "a variable a subshell set does not outlive it",
+            "export STATE=outer; ( export STATE=inner )",
+            statuses.success,
+            "outer",
+        ),
+        (
+            "a variable a subshell unset is back after it",
+            "export STATE=outer; ( unset STATE )",
+            statuses.success,
+            "outer",
+        ),
+        (
+            "what a subshell wrote is the session's own output",
+            "( export STATE=written; echo inside )",
+            statuses.success,
+            "",
+        ),
+        (
+            "an exit inside a subshell ends the subshell alone",
+            "( exit 3 ); export STATE=after",
+            statuses.success,
+            "after",
+        ),
+        (
+            "a case clause matching a literal pattern",
+            "case beta in alpha) export STATE=first ;; beta) export STATE=second ;; esac",
+            statuses.success,
+            "second",
+        ),
+        (
+            "a case clause matching a wildcard pattern",
+            "case s3://pail/key in s3://*) export STATE=object ;; *) export STATE=other ;; esac",
+            statuses.success,
+            "object",
+        ),
+        (
+            "a case clause falling through to the catch-all",
+            "case nothing in alpha) export STATE=first ;; *) export STATE=other ;; esac",
+            statuses.success,
+            "other",
+        ),
+        (
+            "a case clause no pattern of which matches",
+            "case nothing in alpha) export STATE=first ;; esac",
+            statuses.success,
+            "",
+        ),
+        // A pattern the comparison does not READ is a `case` this session performs nothing of:
+        // it answers as a command that could not be run rather than taking another branch for
+        // a pattern nothing decided.
+        (
+            "a case clause carrying a bracket expression",
+            "case 7 in [0-9]) export STATE=digit ;; *) export STATE=other ;; esac",
+            statuses.could_not_run,
+            "",
+        ),
+        (
+            "a bracket expression in a later pattern of the same clause",
+            "case other in alpha) export STATE=first ;; [a-z]) export STATE=letter ;; esac",
+            statuses.could_not_run,
+            "",
+        ),
+    ];
+    for (case, program, expected, state) in rows {
+        let mut held = working_tree_session();
+        let status = held.run(program);
+        assert_eq!(
+            status, expected,
+            "case {case:?}: expected the status {expected}, got {status}"
+        );
+        assert_eq!(
+            held.variable("STATE").unwrap_or_default(),
+            state,
+            "case {case:?}: expected STATE {state:?}, got {:?}",
+            held.variable("STATE")
+        );
+    }
+    // What a subshell WROTE is the session's own, on both of the streams it shares with the
+    // shell that started it, and so is the file it left in the tree.
+    let mut held = working_tree_session();
+    assert_eq!(
+        held.run("( echo out; definitely-not-a-program )"),
+        statuses.could_not_run,
+        "a subshell answers the status of its last command, whatever that command was"
+    );
+    assert_eq!(
+        held.output(),
+        ["out"],
+        "expected what the subshell wrote, got {:?}",
+        held.output()
+    );
+    assert_eq!(
+        held.errors(),
+        ["sh: definitely-not-a-program: command not found"],
+        "expected the diagnostic of the command inside it, got {:?}",
+        held.errors()
+    );
+    let mut held = working_tree_session();
+    assert_eq!(
+        held.run("( echo kept > inside.txt )"),
+        statuses.success,
+        "a subshell shares the filesystem of the shell that started it"
+    );
+    assert_eq!(
+        held.tree_files(),
+        [("inside.txt", "kept\n")],
+        "expected the file the subshell left, got {:?}",
+        held.tree_files()
+    );
+    // ... and a `case` whose pattern the comparison does not read SAYS so, which is what makes
+    // a pattern nothing decided tellable from one that matched nothing.
+    let mut held = working_tree_session();
+    assert_eq!(
+        held.run("case 7 in [0-9]) echo digit ;; esac"),
+        statuses.could_not_run,
+        "a pattern this session does not read is a command that did not run"
+    );
+    assert_eq!(
+        held.errors(),
+        ["sh: [0-9]: this pattern is not performed"],
+        "expected the clause to say which pattern it performed nothing of, got {:?}",
+        held.errors()
+    );
+    assert!(
+        held.output().is_empty(),
+        "expected no branch to have run, got {:?}",
+        held.output()
     );
 }
 
@@ -1915,10 +2462,10 @@ fn a_session_over_a_tree_performs_the_grammars_control_flow() {
     // (case, the program)
     let endless = [
         ("built from simple commands", "while true; do : ; done"),
-        ("a condition and a body of subshells", "until ( : ); do ( : ); done"),
+        ("a condition and a body of subshells", "until ( false ); do ( : ); done"),
         (
             "a condition this session does not perform",
-            "until case x in esac; do ( : ); done",
+            "until (( 1 )); do ( : ); done",
         ),
         (
             "a condition that is itself a loop",
@@ -2347,6 +2894,39 @@ fn a_command_nothing_resolved_says_so_on_standard_error() {
     );
 }
 
+/// RULE: a session COUNTS the commands of its program that named something nothing resolved,
+/// so a caller can tell a program this session performed in full from one that asked for
+/// something this environment provides none of — whose effect is held nowhere.
+///
+/// The rows differ along what the rule generalises over: a program every command of which ran,
+/// one command nothing resolved, several of them, a program that mixes the two, one whose
+/// unresolved command stands inside a pipeline, and one reached through a wrapper.
+#[test]
+fn a_session_counts_the_commands_nothing_resolved() {
+    // (case, the program, how many of its commands named something nothing resolved)
+    let rows: &[(&str, &str, usize)] = &[
+        ("a program every command of which ran", "echo kept\necho again", 0),
+        ("one command nothing resolved", "jq", 1),
+        ("two of them", "jq\ncurl https://example.invalid", 2),
+        (
+            "a program that mixes the two",
+            "echo kept\n/opt/sidecar --listen 9090\necho again",
+            1,
+        ),
+        ("one inside a pipeline", "jq . | cat", 1),
+        ("one reached through a wrapper", "nohup jq -r .", 1),
+        ("no program at all", "", 0),
+    ];
+    for (case, program, expected) in rows {
+        let held = run(program);
+        let counted = held.unresolved_commands();
+        assert_eq!(
+            counted, *expected,
+            "case {case:?}: expected {expected} unresolved command(s), got {counted}"
+        );
+    }
+}
+
 /// RULE: `set` turns the shell OPTIONS its words name on and off, and the options hold for
 /// the commands AFTER it — `-e` ends the program at the first command that fails other than
 /// one whose status the program itself reads, `-u` makes the expansion of a variable the
@@ -2585,4 +3165,320 @@ fn a_caller_reporting_both_streams_keeps_a_diagnostic_off_the_console() {
         "case \"the two streams apart\": expected the diagnostic on the error stream, got {:?}",
         apart.errors()
     );
+}
+
+/// RULE: the operands a nested `sh -c PROGRAM [NAME [ARGUMENT…]]` invocation carries after the
+/// program text are that program's POSITIONAL PARAMETERS — POSIX (`sh`): "command_name … shall
+/// be assigned to special parameter 0" and the operands after it "shall be assigned to the
+/// positional parameters" from `1` on, while an invocation with "no operands after
+/// command_string" leaves "the name that the shell was invoked by" as `$0`. `$#` counts the
+/// arguments without that name, `$@` and `$*` are those arguments, and a position the
+/// invocation gave nothing at expands to nothing, the way an unset parameter does.
+#[test]
+fn a_nested_programs_operands_are_its_positional_parameters() {
+    // (case, the line, the line it wrote last)
+    let written: [(&str, &str, &str); 8] = [
+        (
+            "the first operand is the name the program runs under",
+            "sh -c 'echo name=$0' runner",
+            "name=runner",
+        ),
+        (
+            "an invocation with no operands keeps the shell's own name",
+            "sh -c 'echo name=$0'",
+            "name=sh",
+        ),
+        (
+            "the operands after that name are its arguments",
+            "sh -c 'echo args=$1,$2' runner alpha beta",
+            "args=alpha,beta",
+        ),
+        (
+            "a position the invocation gave nothing at expands to nothing",
+            "sh -c 'echo third=[$3]' runner alpha",
+            "third=[]",
+        ),
+        (
+            "the count is of the arguments and not of the name",
+            "sh -c 'echo count=$#' runner alpha beta",
+            "count=2",
+        ),
+        (
+            "a program given a name only has no arguments to count",
+            "sh -c 'echo count=$#' runner",
+            "count=0",
+        ),
+        (
+            "all the arguments, joined",
+            "sh -c 'echo all=$@' runner alpha beta",
+            "all=alpha beta",
+        ),
+        (
+            "and the other spelling of them",
+            "sh -c 'echo star=$*' runner alpha beta",
+            "star=alpha beta",
+        ),
+    ];
+    for (case, line, expected) in written {
+        let mut held = working_tree_session();
+        held.run(line);
+        let wrote = held.output().last().cloned().unwrap_or_default();
+        assert_eq!(
+            wrote, expected,
+            "case {case:?}: expected {expected:?}, got {wrote:?}"
+        );
+    }
+
+    // And what the program DOES with one: the status it exits with is the operand's.
+    // (case, the line, the status the session ends with)
+    let statuses: [(&str, &str, i32); 3] = [
+        (
+            "the status is the name the program was invoked under",
+            "sh -c 'exit \"$0\"' 3",
+            3,
+        ),
+        (
+            "the status is one of its arguments",
+            "sh -c 'exit \"$1\"' runner 4",
+            4,
+        ),
+        (
+            "an operand that is no number at all is the shell's own usage failure",
+            "sh -c 'exit \"$1\"' runner not-a-number",
+            Statuses::default().failure,
+        ),
+    ];
+    for (case, line, expected) in statuses {
+        let mut held = working_tree_session();
+        let answered = held.run(line);
+        assert_eq!(
+            answered, expected,
+            "case {case:?}: expected the status {expected}, got {answered}"
+        );
+    }
+}
+
+/// RULE: a shell invoked with NO operand at all reads its commands from standard input —
+/// POSIX (`sh`): "if there are no operands and the -c option is not specified, the -s option
+/// shall be assumed" — and a session has no standard input, which is an input already at end
+/// of file. So no command of it runs, and the status is the one a shell that executed none
+/// exits with: "the exit status shall be that of the last command executed", or zero where no
+/// command was. An invocation that asks for anything this session cannot give it — a program
+/// text it did not carry, a script the tree holds no file for, an option — is still a command
+/// that could not run.
+#[test]
+fn a_shell_invoked_with_no_operand_runs_nothing_and_succeeds() {
+    let statuses = Statuses::default();
+    // (case, the line, the status the session answers)
+    let rows: [(&str, &str, i32); 7] = [
+        ("a shell with no operand", "sh", statuses.success),
+        ("the other name it is invoked under", "bash", statuses.success),
+        (
+            "a shell whose last command decided the status",
+            "sh -c 'exit 5'",
+            5,
+        ),
+        (
+            "a shell asked for a program text it did not carry",
+            "sh -c",
+            statuses.could_not_run,
+        ),
+        (
+            "a shell asked for an option this session has no input for",
+            "sh -s",
+            statuses.could_not_run,
+        ),
+        (
+            "a shell asked for a script the tree holds no file for",
+            "sh /absent.sh",
+            statuses.could_not_run,
+        ),
+        (
+            "a shell given its program on standard input",
+            "echo 'exit 7' | sh",
+            7,
+        ),
+    ];
+    for (case, line, expected) in rows {
+        let mut held = working_tree_session();
+        let answered = held.run(line);
+        assert_eq!(
+            answered, expected,
+            "case {case:?}: expected the status {expected}, got {answered}"
+        );
+    }
+}
+
+/// RULE: a BACKSLASH preserves the literal value of the character after it, so a word a POSIX
+/// quoter wrote reaches the command as exactly the word it quoted — and inside double quotes
+/// the backslash escapes only the characters that are still special there, staying in the word
+/// before any other.
+///
+/// Rows differ along what is escaped and where: a quote inside a quoted run (the form a quoter
+/// writes a single quote as), a separator and an operator character escaped on their own, a
+/// backslash before a newline (a line continuation, which preserves nothing), and the escapes
+/// that do and do not keep their meaning inside double quotes. The word is read back through
+/// `echo`, which writes its operands as the command received them.
+#[test]
+fn a_backslash_preserves_the_character_after_it() {
+    // (case, the line, what the command received)
+    let rows: [(&str, &str, &str); 8] = [
+        (
+            "a quote written as a quoted escape between two quoted runs",
+            r"echo 'INSERT INTO t VALUES (1, '\''alpha'\'')'",
+            "INSERT INTO t VALUES (1, 'alpha')",
+        ),
+        ("an escaped quote on its own", r"echo \'", "'"),
+        ("an escaped space joins the word", r"echo one\ two", "one two"),
+        ("an escaped backslash", r"echo one\\two", r"one\two"),
+        ("an escaped dollar sign expands nothing", r"echo \$HOME", "$HOME"),
+        (
+            "a backslash before a newline preserves nothing",
+            "echo one\\\ntwo",
+            "onetwo",
+        ),
+        (
+            "the escapes that keep their meaning inside double quotes",
+            r#"echo "a \"quoted\" \$word""#,
+            r#"a "quoted" $word"#,
+        ),
+        (
+            "an escape before a character that is not special inside double quotes",
+            r#"echo "one\dtwo""#,
+            r"one\dtwo",
+        ),
+    ];
+    for (case, line, expected) in rows {
+        let mut held = session();
+        held.run(line);
+        let written = held.output().join("\n");
+        assert_eq!(
+            written, expected,
+            "case {case:?}: expected the command to receive {expected:?}, got {written:?}"
+        );
+    }
+}
+
+/// RULE: the time the environment a program runs in ALLOWS it
+/// ([`SessionConfig::allowed_time`]) is measured against what that program's own waits STATE it
+/// took ([`ShellSession::slept`]), and a program that passes it is ENDED where it stands — so
+/// nothing of it after that wait is performed, the lines it had written are all it ever wrote,
+/// and it carries the status such an end gives it ([`super::ENDED_FOR_TIME_STATUS`]) rather
+/// than one of its own. A program whose waits stay inside the allowance, and one the caller
+/// allows no particular time at all, runs to its own end.
+///
+/// The rows differ along what the rule generalises over: how many waits the program states and
+/// where they stand in it, whether they add up past the allowance or stay inside it, the wait
+/// that lands exactly on it, and the absence of an allowance altogether.
+#[test]
+fn a_program_past_the_time_its_environment_allows_it_is_ended_where_it_stands() {
+    /// One row: the program, the seconds the environment allows it, whether it was ended there,
+    /// and the lines it wrote.
+    struct Row {
+        case: &'static str,
+        program: &'static str,
+        allowed: Option<u64>,
+        ended: bool,
+        wrote: &'static [&'static str],
+    }
+    let rows: &[Row] = &[
+        Row {
+            case: "one wait well inside the allowance",
+            program: "echo one; sleep 30; echo two",
+            allowed: Some(60),
+            ended: false,
+            wrote: &["one", "two"],
+        },
+        Row {
+            case: "one wait past the allowance",
+            program: "echo one; sleep 90; echo two",
+            allowed: Some(60),
+            ended: true,
+            wrote: &["one"],
+        },
+        Row {
+            case: "two waits that add up past it, the second one ending the program",
+            program: "echo one; sleep 30; echo two; sleep 40; echo three",
+            allowed: Some(60),
+            ended: true,
+            wrote: &["one", "two"],
+        },
+        Row {
+            case: "a wait that lands exactly on the allowance is inside it",
+            program: "echo one; sleep 60; echo two",
+            allowed: Some(60),
+            ended: false,
+            wrote: &["one", "two"],
+        },
+        Row {
+            case: "no allowance at all leaves the program to its own words",
+            program: "echo one; sleep 600; echo two",
+            allowed: None,
+            ended: false,
+            wrote: &["one", "two"],
+        },
+        Row {
+            case: "a program that states no wait is never ended for one",
+            program: "echo one; echo two",
+            allowed: Some(60),
+            ended: false,
+            wrote: &["one", "two"],
+        },
+    ];
+    for row in rows {
+        let case = row.case;
+        // `sleep` is one of the commands a session working over a TREE provides, so the session
+        // is given its own working one — exactly as the callers that state an allowance do.
+        let mut held = ShellSession::new(
+            BTreeMap::new(),
+            SessionConfig {
+                output: Some(OutputLimits {
+                    lines: 8,
+                    line_bytes: 64,
+                }),
+                ..SessionConfig::default()
+            },
+        )
+        .with_file_utilities();
+        if let Some(allowed) = row.allowed {
+            held = held.allowing_time(std::time::Duration::from_secs(allowed));
+        }
+        let status = held.run(row.program);
+        assert_eq!(
+            held.ended_for_time(),
+            row.ended,
+            "case {case:?}: expected ended_for_time {}, got {}",
+            row.ended,
+            held.ended_for_time()
+        );
+        let written = held.output().to_vec();
+        assert_eq!(
+            written, row.wrote,
+            "case {case:?}: expected the lines {:?}, got {written:?}",
+            row.wrote
+        );
+        if row.ended {
+            assert_eq!(
+                held.exit_status(),
+                Some(super::ENDED_FOR_TIME_STATUS),
+                "case {case:?}: expected the status an ended program carries, got {status}"
+            );
+            // The program got no further than the allowance, so that is the time it states it
+            // took — a caller that honours the duration waits for that and no longer.
+            assert_eq!(
+                held.slept(),
+                row.allowed
+                    .map(std::time::Duration::from_secs)
+                    .unwrap_or_default(),
+                "case {case:?}: expected the stated time to be the allowance, got {:?}",
+                held.slept()
+            );
+        } else {
+            assert!(
+                held.exit_status().is_none() || held.exit_status() == Some(0),
+                "case {case:?}: a program left to its own end carries no such status, got {:?}",
+                held.exit_status()
+            );
+        }
+    }
 }

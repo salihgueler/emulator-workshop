@@ -21,7 +21,9 @@
 //! reported back in its `TableDescription` as `VectorIndexDescription`s, each `CREATING`
 //! until the table's own transition falls due, and the attributes a vector index's
 //! `VectorAttribute` and `SearchSchema` name count as used by the attribute-definition
-//! usage check; SSE and the other members
+//! usage check; a global secondary index's own `OnDemandThroughput` ceiling is stored with
+//! it and reported back in its description, by the rules the table's own ceiling follows
+//! ([`crate::state::OnDemandCeilings`]); SSE and the other members
 //! this slice does not store are refused with the scaffold's 501 and filed as their
 //! own gap issues — after the request's own contradictions, so an on-demand capacity
 //! ceiling named for a table created PROVISIONED is the `ValidationException` the two
@@ -389,12 +391,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // REQUEST, so it is refused ahead of the scaffold refusal below.
         crate::state::check_on_demand_ceilings(&billing_mode, requested_on_demand_ceilings(&input))
             .map_err(lift)?;
-        // Each ceiling the request names is held to the values the member takes: 1 or more
-        // SETS a maximum and -1 removes one, so anything else asks for a maximum the
-        // capacity model has no meaning for
-        // ([`crate::state::check_on_demand_ceiling_values`]).
-        crate::state::check_on_demand_ceiling_values(input.on_demand_throughput.as_ref())
-            .map_err(lift)?;
+        // EVERY ceiling the request names — the table's own and the one each global
+        // secondary index carries — is held to the values the member takes: 1 or more SETS a
+        // maximum and -1 removes one, so anything else asks for a maximum the capacity model
+        // has no meaning for ([`crate::state::check_on_demand_ceiling_values`]). An index's
+        // capacity mode is the table's, so the same rule holds for every one of them.
+        for ceiling in requested_on_demand_ceilings(&input) {
+            crate::state::check_on_demand_ceiling_values(Some(ceiling)).map_err(lift)?;
+        }
         // A member this slice does not store is refused as "not written yet" rather
         // than accepted and silently dropped.
         if let Some(member) = unsupported_member(&input) {
@@ -566,7 +570,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         )
         .map_err(sse_unresolved)?;
         let table = crate::state::mint_table(crate::state::MintedTable {
-            region,
+            region: region.clone(),
             name: name.clone(),
             key_schema,
             attribute_definitions: input.attribute_definitions.clone().unwrap_or_default(),
@@ -591,7 +595,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .apply(input.on_demand_throughput.as_ref()),
         });
         let description = table.describe(now);
+        let encryption = table.encryption.clone();
         store.insert_table(table);
+        // This store is released before the permission the table's items need on their KMS
+        // key is recorded: that grant lives in the KMS service's store and no call holds two
+        // at once ([`crate::state::encryption_grant`]).
+        drop(store);
+        // A table encrypted with a KMS key holds a grant on that key for this service,
+        // constrained to the table: the service asks the key for the data key the items are
+        // encrypted under long after this call has returned, so the permission is KMS's to
+        // hold and the key's owner to audit and revoke. A table on the Amazon Web Services
+        // owned key names no key of the account's and holds none.
+        crate::state::encryption_grant::settle_table_grant(
+            &*self.engine,
+            &region,
+            &name,
+            encryption.as_ref(),
+        );
         // The audit record for a state-changing call: who asked, what was created and that
         // it succeeded. Never a credential — only the access key id the caller presented.
         ::tracing::info!(
@@ -768,15 +788,6 @@ fn unsupported_member(input: &CreateTableInput) -> Option<&'static str> {
     }
     if input.global_table_settings_replication_mode.is_some() {
         return Some("GlobalTableSettingsReplicationMode");
-    }
-    // An index's ON-DEMAND throughput is the one member this slice does not store: an
-    // index's throughput is stored as a PROVISIONED one, so an on-demand ceiling asked
-    // for per index is "not written yet" rather than accepted and dropped. Its WARM
-    // throughput is stored and reported, by the same rule the table's own is.
-    for index in input.global_secondary_indexes.iter().flatten() {
-        if index.on_demand_throughput.is_some() {
-            return Some("GlobalSecondaryIndexes carrying OnDemandThroughput");
-        }
     }
     None
 }
@@ -1284,12 +1295,24 @@ pub(crate) fn validated_indexes(
             &definitions,
             &IndexKeyShape::GLOBAL,
         )?;
-        validated_projection(&index.index_name, &index.projection)?;
+        validated_projection(&index.projection)?;
         let throughput = validated_index_throughput(
             &index.index_name,
             billing_mode,
             index.provisioned_throughput.clone(),
         )?;
+        // "The maximum number of read and write units for the specified global secondary
+        // index. If you use this parameter, you must specify MaxReadRequestUnits,
+        // MaxWriteRequestUnits, or both" (`GlobalSecondaryIndex$OnDemandThroughput`) — the
+        // other half of an index's capacity members, which an index of an ON-DEMAND table
+        // carries where a provisioned table's index carries the pair above. Both rules it
+        // is held to were settled with the table's own ceiling, over every ceiling the
+        // request names including each index's
+        // ([`crate::state::check_on_demand_ceiling_values`] for the values each member may
+        // take, [`crate::state::check_on_demand_ceilings`] for the capacity mode that
+        // admits them at all), so what is left here is to store it.
+        let on_demand_throughput =
+            crate::state::OnDemandCeilings::default().apply(index.on_demand_throughput.as_ref());
         // "Represents the warm throughput value (in read units per second and write
         // units per second) for the specified secondary index. If you use this
         // parameter, you must specify ReadUnitsPerSecond, WriteUnitsPerSecond, or both"
@@ -1307,6 +1330,7 @@ pub(crate) fn validated_indexes(
             key_schema: index.key_schema.clone(),
             projection: index.projection.clone(),
             provisioned_throughput: throughput,
+            on_demand_throughput,
             transient_status: crate::state::IndexStatus::Creating,
             active_at: now + crate::state::STATUS_TRANSITION,
             throughput_history: crate::state::ThroughputHistory::default(),
@@ -1363,7 +1387,7 @@ fn validated_local_indexes(
             &definitions,
             &IndexKeyShape::LOCAL,
         )?;
-        validated_projection(&index.index_name, &index.projection)?;
+        validated_projection(&index.projection)?;
         let hash_key = index
             .key_schema
             .iter()
@@ -1493,7 +1517,7 @@ impl DeclaredVectorIndex<'_> {
         backfill: crate::state::IndexBackfill,
         now: ::std::time::SystemTime,
     ) -> Result<crate::state::VectorIndex, crate::state::RequestError> {
-        validated_projection(self.index_name, self.projection)?;
+        validated_projection(self.projection)?;
         check_vector_dimensions(self.dimensions)?;
         // "HASH - A partition key that partitions the vector index for independent
         // scaling" (`SearchSchemaElement$SearchSchemaElementType`): ONE partition key
@@ -1542,6 +1566,13 @@ impl DeclaredVectorIndex<'_> {
             // settles with the table, and one added to a table that already holds items
             // keeps building after the table's own update has settled.
             active_at: backfill.settled_at(now + crate::state::STATUS_TRANSITION),
+            // An index's resources are allocated for the span the table's own update takes,
+            // and only then does the build read what it was given to read
+            // ([`crate::state::VectorIndex::in_resource_allocation`]).
+            allocated_at: now + crate::state::STATUS_TRANSITION,
+            // Nobody has asked for this index to be removed, so the clock owes it no
+            // removal ([`crate::state::VectorIndex::begin_deletion`]).
+            deleting_at: None,
             reported_counters: crate::state::MeteredCounters::new(now),
             backfill,
         })
@@ -1725,8 +1756,11 @@ pub(crate) fn validated_index_key_schema(
 /// under another type projects something no type projects, and an `INCLUDE` projection
 /// that names none states which attributes are projected nowhere. Either way the index
 /// cannot be built as asked for, so the request is refused before any of it is stored.
+///
+/// Every sentence here is about the PAIR of members and names no index: the projection
+/// contradicts itself the same way wherever it was declared, which is why this takes the
+/// projection alone.
 pub(crate) fn validated_projection(
-    index_name: &str,
     projection: &Projection,
 ) -> Result<(), crate::state::RequestError> {
     // A projection that states no type states nothing the enum names, so there is no
@@ -1747,10 +1781,9 @@ pub(crate) fn validated_projection(
         .as_ref()
         .is_some_and(|attributes| !attributes.is_empty());
     if non_key && projection_type != "INCLUDE" {
-        return Err(crate::state::RequestError::Validation(format!(
-            "Invalid Projection for index {index_name}: NonKeyAttributes can only be specified \
-             with a ProjectionType of INCLUDE"
-        )));
+        return Err(crate::state::RequestError::Validation(
+            non_key_attributes_outside_include_message(projection_type),
+        ));
     }
     if !non_key && projection_type == "INCLUDE" {
         return Err(crate::state::RequestError::Validation(
@@ -1780,6 +1813,21 @@ pub(crate) const UNKNOWN_PROJECTION_TYPE_VALUE: &str = "null";
 pub(crate) const INCLUDE_WITHOUT_NON_KEY_ATTRIBUTES_MESSAGE: &str =
     "One or more parameter values were invalid: ProjectionType is INCLUDE, but NonKeyAttributes \
      is not specified";
+
+/// AWS's text for the OTHER half of that pair: a projection that names `NonKeyAttributes`
+/// under a type which projects no such list.
+///
+/// The same sentence as [`INCLUDE_WITHOUT_NON_KEY_ATTRIBUTES_MESSAGE`] read the other way
+/// round — the two members, and which of the two the projection stated — with the
+/// projection type the request carried as its one variable part, so each value of the enum
+/// but `INCLUDE` states its own refusal. Nothing of the index is named: the member pair is
+/// what contradicts itself, and it does so the same way for every index of every table.
+pub(crate) fn non_key_attributes_outside_include_message(projection_type: &str) -> String {
+    format!(
+        "One or more parameter values were invalid: ProjectionType is {projection_type}, but \
+         NonKeyAttributes is specified"
+    )
+}
 
 /// The most dimensions one vector may carry: a vector index holds vectors of up to 4096
 /// dimensions ("Service, Account, and Table Quotas" in the Amazon DynamoDB Developer

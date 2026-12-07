@@ -274,15 +274,19 @@ impl ComAmazonawsEc2Amazonec2State {
         record.view.available_instance_count = Some(instance_count.saturating_sub(used).max(0));
     }
 
-    /// Cancel the Capacity Reservation `capacity_reservation_id` names, and answer whether
-    /// the store held one.
+    /// Cancel the Capacity Reservation `capacity_reservation_id` names with NO cancellation
+    /// charge to apply, and answer whether the store held one.
     ///
     /// "Cancels the specified Capacity Reservation, releases the reserved capacity, and
     /// changes the Capacity Reservation's state to `cancelled`"
-    /// (`CancelCapacityReservation`): the ONE place that transition is written, so the
-    /// operation that cancels and every reader of a cancelled reservation agree on what it
-    /// holds. The reserved capacity stays the reservation's own count — "the total number of
-    /// instances for which the Capacity Reservation reserves capacity"
+    /// (`CancelCapacityReservation`): the state a cancel ends in, reached in this call for a
+    /// reservation with nothing to charge for — one that committed to nothing, one whose
+    /// "commitment duration has elapsed" and one whose commitment is waived (same doc). A
+    /// cancel that winds a live commitment down goes through
+    /// [`Self::wind_down_capacity_reservation`] instead, and both share the one writer below,
+    /// so the operation that cancels and every reader of a cancelled reservation agree on
+    /// what it holds. The reserved capacity stays the reservation's own count — "the total
+    /// number of instances for which the Capacity Reservation reserves capacity"
     /// (`CapacityReservation$TotalInstanceCount`) is what was reserved, whatever state the
     /// reservation ends in.
     ///
@@ -294,6 +298,30 @@ impl ComAmazonawsEc2Amazonec2State {
     /// allocated capacity is the source's again and the allocation reaches its terminal
     /// status on the clock.
     pub fn cancel_capacity_reservation(&mut self, capacity_reservation_id: &str) -> bool {
+        self.write_capacity_reservation_cancellation(capacity_reservation_id, false)
+    }
+
+    /// Cancel the Capacity Reservation `capacity_reservation_id` names with its cancellation
+    /// CHARGES applied, and answer whether the store held one.
+    ///
+    /// The same cancellation [`Self::cancel_capacity_reservation`] writes, reached by a
+    /// cancel that winds a commitment down: "The Capacity Reservation transitions to
+    /// `cancelling` while charges are applied" (`CancelCapacityReservation`), so the
+    /// reservation is reported in that state until the move to `cancelled` the clock owes it
+    /// falls due ([`CapacityReservationMove::Cancelled`]) rather than reaching the terminal
+    /// state in the same instant the charges start being applied.
+    pub fn wind_down_capacity_reservation(&mut self, capacity_reservation_id: &str) -> bool {
+        self.write_capacity_reservation_cancellation(capacity_reservation_id, true)
+    }
+
+    /// The ONE writer behind [`Self::cancel_capacity_reservation`] and
+    /// [`Self::wind_down_capacity_reservation`]: `charges_applied` says whether the cancel
+    /// winds a commitment down, which is the only thing the two differ in.
+    fn write_capacity_reservation_cancellation(
+        &mut self,
+        capacity_reservation_id: &str,
+        charges_applied: bool,
+    ) -> bool {
         let Some(record) = self.capacity_reservations.get(capacity_reservation_id) else {
             return false;
         };
@@ -312,6 +340,20 @@ impl ComAmazonawsEc2Amazonec2State {
         }
         if carries_allocation {
             self.release_interruptible_allocation(capacity_reservation_id);
+        }
+        // A cancel that applies charges spends the record's one `pending` slot on the move to
+        // `cancelled` those charges end in, whatever it held: a source whose allocation was
+        // just released above is owed that allocation's terminal status at the same instant,
+        // and [`CapacityReservationMove::Cancelled`] carries BOTH — the state the charges end
+        // in and the terminal status of the allocation this very call released — so neither
+        // move is dropped and no reservation is parked in a state nothing moves it out of.
+        if charges_applied {
+            if let Some(record) = self.capacity_reservations.get_mut(capacity_reservation_id) {
+                record.view.state = Some(CAPACITY_RESERVATION_STATE_CANCELLING.to_string());
+                record.pending = Some(ClockTransition::starting_now(
+                    CapacityReservationMove::Cancelled,
+                ));
+            }
         }
         true
     }
@@ -549,6 +591,27 @@ pub fn invalid_capacity_reservation_id_not_found<E>(
         INVALID_CAPACITY_RESERVATION_ID_NOT_FOUND,
         400,
         format!("The capacity-reservation ID '{capacity_reservation_id}' does not exist"),
+    )
+}
+
+/// Refuse a request that named a Capacity Reservation id no reservation of the account has, in
+/// the OTHER sentence EC2 words that condition with: `Capacity Reservation ID '<id>' could not
+/// be found`.
+///
+/// Same code as [`invalid_capacity_reservation_id_not_found`], different wording: EC2's
+/// per-operation validators do not word this id alike any more than they AGREE about it (see
+/// [`require_capacity_reservation_by_id_shape`] beside [`require_resolvable_capacity_reservation`]),
+/// and the billing-assignment WITHDRAWAL
+/// (`crate::ops::disassociate_capacity_reservation_billing_owner`) is recorded answering this
+/// one — `ID`, capitalised as the resource names itself, with no terminating period. An
+/// operation whose own recorded sentence is the other one keeps that one.
+pub fn capacity_reservation_id_could_not_be_found<E>(
+    capacity_reservation_id: &str,
+) -> crate::scaffolded::Scaffolded<E> {
+    crate::scaffolded::Scaffolded::service_error(
+        INVALID_CAPACITY_RESERVATION_ID_NOT_FOUND,
+        400,
+        format!("Capacity Reservation ID '{capacity_reservation_id}' could not be found"),
     )
 }
 
@@ -1996,10 +2059,12 @@ impl FastLaunchRecord {
 ///
 /// "The images available to you include public images, private images that you own, and
 /// private images owned by other Amazon Web Services accounts for which you have explicit
-/// launch permissions" (`DescribeImages`). Nothing in this slice grants an explicit launch
-/// permission — `ModifyImageAttribute` is still a scaffold — so the images available are
-/// the public ones and the account's own, and a private image of another account is
-/// invisible however a request asks for it.
+/// launch permissions" (`DescribeImages`). The explicit launch permissions this slice records
+/// are the ones the account GRANTS on its own images
+/// ([`ComAmazonawsEc2Amazonec2State::image_launch_permissions`]) — an account cannot grant one
+/// on an image it does not own — so the images available are still the public ones and the
+/// account's own, and a private image of another account is invisible however a request asks
+/// for it.
 pub fn image_is_visible(image: &Image, account: &str) -> bool {
     image.public.unwrap_or(false) || image.owner_id.as_deref() == Some(account)
 }
@@ -2320,6 +2385,23 @@ pub const MAX_STORED_ADDRESSES: usize = 4096;
 /// before giving up, so the search cannot spin when the block it draws from is full.
 pub const MAX_ELASTIC_IP_PROBES: u32 = 4096;
 
+/// The first octet of every public IPv4 address this store hands out of Amazon's own pool —
+/// the `127.0.0.0/8` block RFC 1122 reserves for host loopback.
+///
+/// A public IPv4 address is what a client DIALS: an instance's `PublicIpAddress` and the
+/// hostname built from it, the Elastic IP an account allocates and associates, and the outside
+/// address of a VPN tunnel are all addresses this emulator hands a caller to reach a resource
+/// at. So each of them has to be an address of the machine this process runs on, and the only
+/// family of such addresses there are enough of to give every resource one of its own is that
+/// block: "127.0.0.0/8 … loopback" reaches the host it is dialled from, whichever interface the
+/// core bound its listeners on (`EMULATOR_BIND_ADDRESS`, loopback unless the operator says
+/// otherwise). An address out of a routable range Amazon advertises would name a host somewhere
+/// else entirely, so a client that connected to the address this API reports would leave this
+/// emulator — which is the one thing a published address must never do, exactly as the
+/// PrivateLink names this crate publishes sit in the loopback zone rather than in a zone Amazon
+/// Web Services serves ([`crate::state::ENDPOINT_DNS_SUFFIX`]).
+pub const AMAZON_PUBLIC_IPV4_POOL_PREFIX: &str = "127";
+
 /// `AddressLimitExceeded` (HTTP 400): the allocation would take the account past the
 /// number of Elastic IP addresses it may hold.
 pub const ADDRESS_LIMIT_EXCEEDED: &str = "AddressLimitExceeded";
@@ -2377,8 +2459,8 @@ pub const ELASTIC_IP_ASSOCIATION_ID_PREFIX: &str = "eipassoc";
 impl ComAmazonawsEc2Amazonec2State {
     /// The next unused Elastic IP address, or `None` when the search is exhausted.
     ///
-    /// Drawn from `54.0.0.0/8`, a block Amazon advertises EC2 public addresses from, which
-    /// is what "Amazon's pool of IPv4 addresses" (`AllocateAddress`) is here. The host
+    /// Drawn from [`AMAZON_PUBLIC_IPV4_POOL_PREFIX`], which is what "Amazon's pool of IPv4
+    /// addresses" (`AllocateAddress`) is here. The host
     /// part comes from the store's own monotonic counter and never from the request — a
     /// caller "cannot specify" which Amazon-pool address it gets — and the last octet skips
     /// `0` and `255`, which no interface is given. An address some allocation still holds
@@ -2389,7 +2471,7 @@ impl ComAmazonawsEc2Amazonec2State {
             self.next_elastic_ip = self.next_elastic_ip.wrapping_add(1);
             let host = self.next_elastic_ip;
             let candidate = format!(
-                "54.{}.{}.{}",
+                "{AMAZON_PUBLIC_IPV4_POOL_PREFIX}.{}.{}.{}",
                 (host / (254 * 256)) % 256,
                 (host / 254) % 256,
                 1 + host % 254
@@ -3412,5 +3494,30 @@ pub fn invalid_network_interface_id_not_found<E>(network_interface_id: &str) -> 
         INVALID_NETWORK_INTERFACE_ID_NOT_FOUND,
         400,
         format!("The networkInterface ID '{network_interface_id}' does not exist"),
+    )
+}
+
+/// Refuse a value the DESCRIBE of the account's network interfaces cannot read as an interface
+/// id: HTTP 400 [`INVALID_NETWORK_INTERFACE_ID_MALFORMED`], in that operation's own recorded
+/// sentence — the service's shared id-parser template [`invalid_id_message`], `Invalid id:
+/// "<value>"`, around the value the REQUEST sent.
+///
+/// NOT [`invalid_network_interface_id_malformed`]'s `The interface ID '<id>' is malformed`,
+/// which is what the operations that ACT on one interface (an assignment, an attachment, a
+/// delete, an attribute change) were recorded answering and keep: which sentence an operation
+/// words is a fact of THAT operation's validator, read off its own recorded refusal — the same
+/// split this crate already carries under one code for an AMI id
+/// ([`invalid_ami_id_malformed`] beside [`invalid_ami_id_malformed_expecting_ami`]).
+///
+/// Answered BEFORE the id is looked up, so a value that can never name an interface is never
+/// reported as an interface that does not exist
+/// ([`invalid_network_interface_id_not_found`]).
+pub fn invalid_network_interface_id_malformed_invalid_id<E>(
+    network_interface_id: &str,
+) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_NETWORK_INTERFACE_ID_MALFORMED,
+        400,
+        invalid_id_message(network_interface_id),
     )
 }

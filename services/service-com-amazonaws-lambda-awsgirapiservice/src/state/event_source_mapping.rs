@@ -60,16 +60,21 @@ pub const EVENT_SOURCE_MAPPING_STATE_ENABLING: &str = "Enabling";
 /// turns polling OFF — the PAUSE, which is in force once the mapping reports `Disabled`.
 pub const EVENT_SOURCE_MAPPING_STATE_DISABLING: &str = "Disabling";
 
-/// The `State` a mapping `CreateEventSourceMapping` has just accepted is in, from the
-/// `Enabled` setting the request asked for: "When true, the event source mapping is
-/// active. When false, Lambda pauses polling and invocation."
+/// The `State` a mapping `CreateEventSourceMapping` has just accepted is in, for a create
+/// that asked for polling as `enabled` says.
 ///
-/// A mapping asked to be ACTIVE has a poller to stand up before it reads anything, which
-/// is the transitional `Creating` window the clock closes
-/// ([`EventSourceMappingRecord::materialize`]). A mapping asked for with polling PAUSED
-/// has nothing to stand up, so it is already in the terminal state its settings ask for
-/// at the instant it is created, and a caller waiting for it to leave a transitional
-/// state has nothing to wait for.
+/// A create of a mapping that is to POLL is ACCEPTED rather than applied — it answers 202 —
+/// so such a mapping is being STOOD UP: it reports `Creating` from the create's own answer
+/// until the clock settles it ([`EventSourceMappingRecord::materialize`]) into
+/// [`EVENT_SOURCE_MAPPING_STATE_ENABLED`], the state its `Enabled` setting asks for — "when
+/// true, the event source mapping is active". A client that polls the mapping after creating
+/// it therefore watches it leave `Creating`, which is the lifecycle `State` enumerates.
+///
+/// A create that asks for polling to be PAUSED stands no poller up at all — "when false,
+/// Lambda pauses polling and invocation" — so there is nothing for the clock to settle and
+/// the mapping is in the state its setting asks for from the create's own answer:
+/// [`EVENT_SOURCE_MAPPING_STATE_DISABLED`], which is a terminal state and not a transitional
+/// one ([`EventSourceMappingRecord::is_settling`]).
 #[must_use]
 pub fn created_event_source_mapping_state(enabled: bool) -> &'static str {
     if enabled {
@@ -224,17 +229,36 @@ pub const LAST_PROCESSING_RESULT_OK: &str = "OK";
 /// is not checkpointed past it and a queue source deletes none of its messages.
 pub const LAST_PROCESSING_RESULT_FUNCTION_CALL_FAILED: &str = "PROBLEM: Function call failed";
 
-/// `LastProcessingResult` after a pass that could not REACH the event source at all, in that
-/// same `PROBLEM: <reason>` form — the sentence AWS Lambda words a mapping's failure to
-/// connect to its source in, naming the mapping's own source configuration as what to check.
+/// `LastProcessingResult` after a pass of a mapping on an APACHE KAFKA cluster that could not
+/// REACH its event source at all, in that same `PROBLEM: <reason>` form — the sentence Lambda
+/// words such a mapping's failure to connect in, naming the mapping's own source configuration
+/// as what to check.
 ///
-/// It is a reading of the SOURCE and not of the function: a mapping whose source Lambda
-/// cannot consume from — a broker that is not there, or one holding no queue of the name the
-/// mapping consumes — has made no attempt at a batch, so this is what its last pass came to,
-/// and the mapping keeps polling, which is what lets the reading change by itself once the
-/// source is in place.
+/// It is a reading of the SOURCE and not of the function: a mapping whose cluster Lambda
+/// cannot consume from — one that is not there, or one holding none of the topics the mapping
+/// names — has made no attempt at a batch, so this is what its last pass came to, and the
+/// mapping keeps polling, which is what lets the reading change by itself once the source is
+/// in place.
+///
+/// Each KIND of event source carries its own wording for that same failure — an Amazon MQ
+/// broker's is [`LAST_PROCESSING_RESULT_BROKER_CONNECT_FAILED`] — because this text is the
+/// whole durable record a client reads a broken source off, so none of them is a sentence to
+/// word here for a source it was not observed on.
 pub const LAST_PROCESSING_RESULT_CONNECTION_ERROR: &str =
     "PROBLEM: Connection error. Please check your event source connection configuration.";
+
+/// `LastProcessingResult` after a pass of a mapping on an AMAZON MQ broker that could not
+/// consume its event source, in that same `PROBLEM: <reason>` form: the sentence Lambda words
+/// a broker source's failure to be connected to in, which is FIXED text whole — the queue
+/// name, the broker, its host and the instant of the pass are no part of it.
+///
+/// Every way such a pass fails to consume is that one reading: a broker that answers no client
+/// yet, one that is gone, and one holding no queue of the name the mapping consumes are each a
+/// failure to connect to the source, and none of them is an attempt at a batch. The mapping
+/// keeps polling while it reports this — it stays `Enabled` — which is what lets the reading
+/// change by itself once the queue is declared.
+pub const LAST_PROCESSING_RESULT_BROKER_CONNECT_FAILED: &str =
+    "PROBLEM: Failed to connect with event source.";
 
 /// Where in ONE shard of a mapping's event source that mapping reads next.
 ///
@@ -439,6 +463,34 @@ pub fn supports_at_timestamp(vendor: Option<&str>, self_managed: bool) -> bool {
         )
 }
 
+/// Whether a mapping on this event source can be read from `position`.
+///
+/// `StartingPosition` is "the position in a stream from which to start reading", and the one
+/// restriction its documentation states is on reading from a stated INSTANT: "AT_TIMESTAMP is
+/// supported only for Amazon Kinesis streams, Amazon DocumentDB, Amazon MSK, and self-managed
+/// Apache Kafka" ([`supports_at_timestamp`]). A source outside that set paired with that
+/// position is a pairing no poller could open, and is refused with
+/// [`unsupported_starting_position_message`].
+#[must_use]
+pub fn supports_starting_position(vendor: Option<&str>, self_managed: bool, position: &str) -> bool {
+    position != STARTING_POSITION_AT_TIMESTAMP || supports_at_timestamp(vendor, self_managed)
+}
+
+/// What a `CreateEventSourceMapping` asking for a position the event source it names cannot
+/// be read from is refused with, inside the modelled `InvalidParameterValueException`.
+///
+/// The model states no text for it, so the wording is the service's own, as observed: the
+/// refusal is keyed on the KIND of resource the ARN names rather than on the position asked
+/// for, and names that ARN bare. The single variable part is the `EventSourceArn` the
+/// request sent.
+#[must_use]
+pub fn unsupported_starting_position_message(event_source_arn: Option<&str>) -> String {
+    format!(
+        "Unsupported starting position for arn type: {}",
+        event_source_arn.unwrap_or_default()
+    )
+}
+
 /// `BatchSize` when the request states none: see [`DEFAULT_BATCH_SIZE_QUEUE`].
 #[must_use]
 pub fn default_batch_size(vendor: Option<&str>) -> i32 {
@@ -502,9 +554,15 @@ pub fn names_event_source(arn: &::service_common::arn::Arn<'_>) -> bool {
     let resource_type = arn.resource_type();
     match arn.vendor {
         EVENT_SOURCE_VENDOR_KINESIS => resource_type == EVENT_SOURCE_RESOURCE_STREAM,
+        // "Amazon DynamoDB Streams – The ARN of the stream" is the stream OF a table,
+        // addressed by the table it belongs to and the label that identifies it among that
+        // table's streams, so a resource field naming either half as anything but one thing
+        // names no stream — read through the one place this crate reads that pair
+        // ([`super::event_source_stream_resolution`]), which is the reading the service that
+        // OWNS those streams judges its own identifiers by.
         EVENT_SOURCE_VENDOR_DYNAMODB => {
             resource_type == EVENT_SOURCE_RESOURCE_TABLE
-                && arn.resource.contains(DYNAMODB_STREAM_SEGMENT)
+                && super::event_source_stream_resolution::names_one_table_stream(arn.resource)
         }
         // A queue's ARN carries the queue NAME as its whole resource field, and a queue
         // name admits neither separator, so a resource field carrying one names no queue.
@@ -725,8 +783,10 @@ pub struct EventSourceMappingRecord {
     /// at; see [`ShardCursor::AtTimestamp`].
     pub created_at: SystemTime,
     /// Where this mapping reads next in each shard it has already read from, keyed by
-    /// shard id; a shard absent from the map has not been read yet and is read from
-    /// [`Self::initial_shard_cursor`]. Written by the poller
+    /// shard id — and, for a mapping on a Kafka source, in each PARTITION it has already
+    /// read from, keyed by the topic and partition that source identifies one by
+    /// ([`crate::state::kafka_poller`]); a position absent from the map has not been read
+    /// yet and is read from [`Self::initial_shard_cursor`]. Written by the poller
     /// ([`crate::state::event_source_poller`]) as it checkpoints past each delivered
     /// batch.
     pub shard_cursors: BTreeMap<String, ShardCursor>,

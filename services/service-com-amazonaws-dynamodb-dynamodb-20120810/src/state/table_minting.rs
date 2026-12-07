@@ -128,9 +128,15 @@ pub fn mint_table(minted: MintedTable) -> Table {
         point_in_time_recovery: PointInTimeRecovery::default(),
         // The seeded set propagates to the tag reader like any other tag change.
         tags: ResourceTags::seeded(tags, creation_date_time),
+        // A stream's tags are the stream's own, and a table minted here publishes to a
+        // stream nothing has tagged yet.
+        stream_tags: ResourceTags::default(),
         creation_date_time,
         active_at,
         updated_at: None,
+        // Nothing has moved this table's capacity: it was created with the capacity it
+        // serves.
+        capacity_moving_until: None,
         removed_at: None,
         resource_policy,
         // A stream's policy is the stream's own, and a table minted here publishes to a
@@ -139,8 +145,9 @@ pub fn mint_table(minted: MintedTable) -> Table {
         stream,
         items: BTreeMap::new(),
         stored_bytes: 0,
-        // A new table has consumed none of the capacity it is provisioned for, so its first
-        // write has the whole documented burst behind it, and the same for its reads.
+        // A new table has consumed none of the capacity it is provisioned for, so the whole
+        // burst allowance stands behind its first request ([`CapacityBudget::new`]), in reads
+        // as in writes.
         write_budget: CapacityBudget::new(creation_date_time),
         read_budget: CapacityBudget::new(creation_date_time),
         key_write_budgets: KeyWriteBudgets::default(),
@@ -156,6 +163,10 @@ pub fn mint_table(minted: MintedTable) -> Table {
         // A created table is a regional table of its own: a replication group is established
         // by `UpdateTable`'s `ReplicaUpdates`, so it has no replica and is no global table.
         replicas: Vec::new(),
+        // ...and no multi-Region consistency configuration either: both members that state
+        // one belong to `UpdateTable`, which is what establishes the group they configure.
+        multi_region_consistency: None,
+        witnesses: Vec::new(),
         encryption,
         on_demand_throughput,
         // Nothing scales a new table's capacities.

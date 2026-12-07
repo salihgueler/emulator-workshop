@@ -335,6 +335,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let mut reported_key = encryption.kms_key.clone();
         if let Some(kms_key) = crate::state::key_grant::granted_key(&encryption) {
             match crate::state::key_grant::take(
+                &*self.engine,
                 ctx,
                 &region,
                 kms_key,
@@ -407,9 +408,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     // the last value for it rather than two entries for one key.
                     repo.merge_tags(tags);
 
-                    // Reported at the address this emulator answers THIS caller's registry
+                    // Published at the endpoint this emulator answers THIS caller's registry
                     // requests at (`crate::state::registry_address`), which is the authority
-                    // the repository's `repositoryUri` is published on.
+                    // the repository's `repositoryUri` carries — the one address the client
+                    // that was handed it can open a connection to.
                     let repository =
                         repo.to_repository(&crate::state::announced_registry_endpoint(ctx));
                     store
@@ -426,7 +428,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let repository = match written {
             Ok(repository) => repository,
             Err(refusal) => {
-                crate::state::key_grant::retire(ctx, &region, &granted).await;
+                crate::state::key_grant::retire(&*self.engine, ctx, &region, &granted).await;
                 return Err(refusal);
             }
         };

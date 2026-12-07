@@ -288,9 +288,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // a tag list this crate holds (`crate::state::supplied_tags`), which every `Tag*`
         // and `Create*` call in this crate shares.
         let tags = input.tags.filter(|tags| !tags.is_empty());
-        if let Some(refusal) =
-            crate::state::supplied_tag_refusal(tags.iter().flatten().map(|tag| tag.key.as_str()))
-        {
+        if let Some(refusal) = crate::state::supplied_tag_refusal(
+            crate::state::TagListTarget::Principal,
+            tags.iter().flatten().map(|tag| tag.key.as_str()),
+        ) {
             return Err(CreateRoleErrorModeled::InvalidInputException(
                 InvalidInputException {
                     message: Some(refusal.to_string()),
@@ -316,10 +317,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // IAM authorizes its own API: the caller's identity-based policies are evaluated
         // before the role is created and before the store is consulted, on the ARN the
         // role WOULD carry — which the refusal names too, because the role does not exist
-        // yet — with the tags this request attaches handed to the gate: the same decision
-        // `CreateUser` makes for the same reasons. Nothing is created when it refuses.
+        // yet — with the tags this request attaches and the boundary it sets handed to the
+        // gate: the same decision `CreateUser` makes for the same reasons. Nothing is
+        // created when it refuses.
         let created_arn = crate::state::role_arn(&path, &input.role_name);
-        crate::state::authorization::authorize_written(
+        crate::state::authorization::authorize_setting_boundary(
             &store,
             ctx,
             crate::state::authorization::CREATE_ROLE,
@@ -328,6 +330,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             crate::state::authorization::WrittenTags::Pairs(
                 tags.as_deref().unwrap_or_default(),
             ),
+            input.permissions_boundary.as_deref(),
         )?;
 
         // The IDENTITIES of this account the trust document names are RESOLVED against the
@@ -426,10 +429,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             assume_role_policy_document: Some(crate::state::stored_trust_policy(
                 &input.assume_role_policy_document,
             )),
-            // A `Description` carrying no text is no description, so it is held as none —
-            // the one spelling a record keeps for its absence
-            // (`crate::state::held_description`) — and no reader of the role then reports
-            // the member at all.
+            // The description the request carried, held in the one reading a record keeps a
+            // description by (`crate::state::held_description`): the text as it was written,
+            // the empty string included, and no description at all for a create that carried
+            // no member — which is the only case a later read omits the member for.
             description: crate::state::held_description(input.description),
             // "If you do not specify a value for this setting, the default value of
             // one hour is applied."
@@ -461,13 +464,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             role_name: input.role_name,
         };
 
-        // The response is the record that was stored, with its trust policy written out in
-        // the form every IAM response carries a policy document in
-        // (`crate::state::reported_role`), so a caller sees exactly what a later `GetRole`
-        // reports.
+        // The record that was stored, with ONE member answered from the request rather than
+        // from the store: a create restates the trust policy document the request carried,
+        // while the account holds the rendering of it that every later read reports
+        // (`crate::state::created_role_report`). Both are percent-encoded, the form every IAM
+        // response carries a policy document in.
         store.roles.insert(key, role.clone());
         Ok(CreateRoleOutput {
-            role: crate::state::reported_role(role),
+            role: crate::state::created_role_report(role, &input.assume_role_policy_document),
         })
     }
 }

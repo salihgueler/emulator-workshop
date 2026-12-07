@@ -69,12 +69,14 @@ elliptic-curve = { version = "0.14", default-features = false, features = [
 # Ed25519ph, the PREHASHED Edwards25519 signature scheme of RFC 8032 Section 5.1, which
 # aws-lc-rs does not expose; already in this workspace's lock file. `hazmat` is what lets
 # the scheme be driven from the digest a caller submits, with the scheme's own hashing
-# left as the standard defines it.
-ed25519-dalek = { version = "2", default-features = false, features = [
+# left as the standard defines it. The 3.x line, which is the one that builds on
+# `curve25519-dalek` 5 — the release line without the AVX-512 scalar-multiplication
+# defect the 1.x–5.0 range carries.
+ed25519-dalek = { version = "3", default-features = false, features = [
+    "alloc",
     "digest",
     "hazmat",
     "pkcs8",
-    "std",
 ] }
 # KeyMaterialId (64 lowercase hex characters) and the opaque ListKeys marker.
 sha2 = { workspace = true }
@@ -84,6 +86,15 @@ hex = { workspace = true }
 # workspace already encodes public keys with (it is in the lock file through `sm2`'s
 # PKCS#8 support) rather than from a structure laid out here.
 spki = { version = "0.8", features = ["alloc"] }
+# The PKCS#8 `PrivateKeyInfo` an ML-KEM data key pair's private half is reported in, which
+# `aws-lc-rs` exports no DER for: the structure comes from the maintained PKCS#8 crate
+# beside the SPKI one above (both are in the lock file through `sm2`'s PKCS#8 support).
+pkcs8 = { version = "0.11", features = ["alloc"] }
+# The SEC1 `ECPrivateKey` of RFC 5915 that sits inside the PKCS#8 private half of an
+# elliptic-curve key pair: its OPTIONAL named-curve parameters, which KMS carries and the
+# generating library omits, are set through this maintained crate rather than by editing
+# DER bytes (it is in the lock file through the curve crates above).
+sec1 = { version = "0.8", features = ["alloc", "der"] }
 # Version-4 UUIDs: the form a KMS key id takes.
 uuid = { version = "1", features = ["v4"] }
 # `iam_authorization`: the shared evaluation of IAM policy documents against

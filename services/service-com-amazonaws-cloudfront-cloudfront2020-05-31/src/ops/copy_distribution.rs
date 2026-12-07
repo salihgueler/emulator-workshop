@@ -310,6 +310,12 @@ impl From<CopyDistributionErrorModeled> for CopyDistributionError {
 /// omit this field, the default value is `True`" (`CopyDistributionRequest$Enabled`).
 const DEFAULT_ENABLED: bool = true;
 
+/// The model's name for the member this operation carries the copied distribution's
+/// identifier in (`CopyDistributionRequest$PrimaryDistributionId`), which is the member the
+/// refusal of an identifier this route cannot read names
+/// (`crate::state::unresolved_distribution_id`).
+const PRIMARY_DISTRIBUTION_ID_MEMBER: &str = "PrimaryDistributionId";
+
 /// Why a `Staging` value other than `true` is refused: `CopyDistributionRequest$Staging`
 /// is "the type of distribution that your primary distribution will be copied to. The
 /// only valid value is `True`, indicating that you are copying to a staging
@@ -445,20 +451,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(crate::state::store_unavailable());
         };
         let now = SystemTime::now();
-        // The listener the copy's edge is served on, opened BEFORE the store lock is taken:
-        // binding a socket is asynchronous and a lock held across an await would make this
-        // future non-`Send`. The handle is a local this function owns, so every path out of
-        // here that does not store a distribution — each refusal below, and the create's own
-        // — DROPS it, and dropping it closes the port ([`crate::state::EdgeEndpoint`]); the
-        // bound on how many distributions this emulator holds is read first, so a create it
-        // refuses for capacity opens nothing at all. A copy is always a STANDARD
-        // distribution — it is created `Staging`, a member only a standard distribution has
-        // — so it always has a domain name of its own to publish.
+        // The address the copy's edge is published at, settled BEFORE the store lock is
+        // taken: opening a listener for it binds a socket, which is asynchronous, and a lock
+        // held across an await would make this future non-`Send`. Any handle it carries is a
+        // local this function owns, so every path out of here that does not store a
+        // distribution — each refusal below, and the create's own — DROPS it, and dropping it
+        // closes the port ([`crate::state::EdgeEndpoint`]); the bound on how many
+        // distributions this emulator holds is read first, so a create it refuses for
+        // capacity opens nothing at all. A copy is always a STANDARD distribution — it is
+        // created `Staging`, a member only a standard distribution has — so it always has a
+        // domain name of its own to publish.
         if state.lock().at_distribution_capacity() {
             return Err(create_refusal(crate::state::too_many_distributions()));
         }
-        let edge_endpoint =
-            crate::state::open_edge_endpoint(&*self.engine, ctx.callback().clone()).await;
+        let edge_endpoint = crate::state::opened_edge_endpoint(&*self.engine, ctx).await;
         // EVERYTHING THIS REQUEST READS AND WRITES OF THE STORE IS WEIGHED UNDER ONE GUARD,
         // which is released as the block ends: the grant that follows the standard logging
         // the copy runs under awaits, and a guard held across an await would make this
@@ -476,7 +482,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .map(|stored| (stored.etag.clone(), stored.config.clone()))
             else {
                 return Err(CopyDistributionErrorModeled::NoSuchDistribution(
-                    crate::state::no_such_distribution(),
+                    crate::state::unresolved_distribution_id(
+                        PRIMARY_DISTRIBUTION_ID_MEMBER,
+                        &input.primary_distribution_id,
+                    ),
                 )
                 .into());
             };

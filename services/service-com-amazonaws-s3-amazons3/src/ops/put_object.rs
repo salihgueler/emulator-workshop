@@ -381,10 +381,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
         // owes names the call it came of by them.
         let correlation = crate::state::request_ids::RequestCorrelation::mint();
 
-        // The confused-deputy guard the request itself asks for, judged before the store is
-        // reached through the one rule every operation of this service judges it by, so a
+        // The confused-deputy guard the request itself asks for, judged for a bucket that
+        // exists through the one rule every operation of this service judges it by, so a
         // mismatched guard says nothing about what the bucket holds.
         if let Some(refusal) = crate::service::authorization::expected_bucket_owner_refusal(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
             input.expected_bucket_owner.as_deref(),
         ) {
             return Err(refusal);
@@ -461,6 +462,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
         // is what this write computes the object's checksum WITH (see below), and a value
         // one of them carries is the client's own for the same bytes, which is neither
         // verified nor echoed.
+
+        // One FORM of a precondition is refused here, though: `If-None-Match` "expects the
+        // '*' (asterisk) character" (`PutObjectRequest$IfNoneMatch`), so a specific entity
+        // tag in it asks for a write conditioned on WHICH representation the key holds —
+        // functionality the header implies and the operation does not implement, refused
+        // through the one rule every write carrying that member is judged by
+        // ([`crate::state::if_none_match_is_unsupported`]) and before anything is stored.
+        if crate::state::if_none_match_is_unsupported(input.if_none_match.as_deref()) {
+            return Err(crate::scaffolded::Scaffolded::not_implemented_header(
+                crate::state::IF_NONE_MATCH_CONDITION,
+            ));
+        }
 
         // The CUSTOMER-PROVIDED key this write asks the object to be encrypted under. WHETHER
         // the bucket it addresses serves that encryption form at all comes first: a DIRECTORY
@@ -690,6 +703,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
                     ),
                 ));
             }
+        }
+
+        // And the context itself has to be the MAP that member is declared to carry: "a
+        // Base64-encoded string holding a UTF-8 encoded JSON of additional encryption context
+        // key-value pairs" (`PutObjectRequest$SSEKMSEncryptionContext`) — anything else is a
+        // value KMS could never be handed as an encryption context, so the write is refused
+        // `InvalidArgument` with the sentence that refusal publishes and the value echoed
+        // beside it ([`crate::state::sse_kms::ENCRYPTION_CONTEXT_MESSAGE`]), and nothing is
+        // stored under a context no reader could decode.
+        if let Some(value) = crate::state::sse_kms::malformed_encryption_context(
+            requested.kms_encryption_context.as_deref(),
+        ) {
+            return Err(crate::scaffolded::Scaffolded::invalid_argument(
+                crate::state::sse_kms::ENCRYPTION_CONTEXT_HEADER,
+                Some(value),
+                crate::state::sse_kms::ENCRYPTION_CONTEXT_MESSAGE,
+            ));
         }
 
         // WHO is asking is resolved BEFORE the store is locked, so the STS and IAM stores
@@ -1030,18 +1060,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
         // replaces goes with it, exactly as its tag set does.
         let acl = requested_acl(&input)?;
         if let Some(grants) = acl.as_deref() {
-            // "Buckets that use this setting only accept PUT requests that don't specify an
-            // ACL or PUT requests that specify bucket owner full control ACLs … PUT
-            // requests that contain other ACLs … fail and return a 400 error with the error
-            // code AccessControlListNotSupported" (same member documentation), which is the
-            // ACL the bucket owner already has: the owner's `FULL_CONTROL` and nothing
-            // else.
-            if bucket_record.acls_disabled() && grants != crate::state::default_acl_grants() {
-                return Err(crate::scaffolded::Scaffolded::unmodeled(
-                    crate::state::ACL_NOT_SUPPORTED_CODE,
-                    crate::state::ACL_REFUSAL_STATUS,
-                    crate::state::ACL_NOT_SUPPORTED_MESSAGE,
-                ));
+            // A bucket whose Object Ownership setting disables ACLs accepts only an ACL that
+            // reaches no further than its owner, through the one gate every object write of
+            // this service shares
+            // ([`crate::service::object_write::disabled_acl_refusal`] carries the rule).
+            if let Some(refusal) = crate::service::object_write::disabled_acl_refusal(
+                bucket_record,
+                input.acl.as_deref(),
+                Some(grants),
+            ) {
+                return Err(refusal);
             }
             crate::state::validate_acl_grants(grants, &bucket_record.region).map_err(
                 |rejection| {
@@ -1206,10 +1234,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
         // PutObject to only update a single piece of metadata for an existing object."
         //
         // The store reports what the write did, because it may refuse: a bucket this
-        // emulator does not hold, an over-long key, and the four ceilings (per bucket and
-        // service-wide) that keep its object store bounded whatever a caller does. Each is
-        // answered as a refusal, so nothing is recorded and the caller is told; none of
-        // them is a 501, which would claim the operation is unwritten.
+        // emulator does not hold, an over-long key, metadata past the published 2 KB, and
+        // the one memory guard that keeps its object store bounded whatever a caller does.
+        // Each is answered as a refusal, so nothing is recorded and the caller is told; none
+        // of them is a 501, which would claim the operation is unwritten.
         let Some(outcome) = store.put_object(&input.bucket, &input.key, object) else {
             return Err(PutObjectErrorModeled::NoSuchBucket(NoSuchBucket {}).into());
         };
@@ -1232,42 +1260,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObject<Eng> {
             crate::state::ObjectWrite::MetadataTooLarge { bytes } => {
                 return Err(crate::scaffolded::Scaffolded::metadata_too_large(bytes));
             }
-            // The emulator's own ceilings, not AWS quotas (S3 bounds neither the number of
-            // objects nor their total size), so no AWS error code describes them: they go
-            // out through the framework's 400 `ValidationException` channel, the same
-            // channel `CreateBucket` uses for the unmodelled bucket quota.
-            crate::state::ObjectWrite::ObjectCountReached => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "the bucket {:?} already holds the maximum of {} objects this \
-                     emulator keeps per bucket; delete an object before writing {:?}",
-                    input.bucket,
-                    crate::state::MAX_OBJECTS_PER_BUCKET,
-                    input.key
-                )));
-            }
-            crate::state::ObjectWrite::ByteBudgetReached { would_hold } => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "storing {:?} would leave the bucket {:?} holding {would_hold} bytes \
-                     of objects, past the {} bytes this emulator keeps per bucket",
-                    input.key,
-                    input.bucket,
-                    crate::state::MAX_OBJECT_BYTES_PER_BUCKET
-                )));
-            }
-            crate::state::ObjectWrite::TotalObjectCountReached => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "this emulator already holds the maximum of {} objects across every \
-                     bucket; delete an object before writing {:?}",
-                    crate::state::MAX_OBJECTS_TOTAL, input.key
-                )));
-            }
-            crate::state::ObjectWrite::TotalByteBudgetReached { would_hold } => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "storing {:?} would leave this emulator holding {would_hold} bytes of \
-                     objects across every bucket, past the {} bytes it keeps in total",
-                    input.key,
-                    crate::state::MAX_OBJECT_BYTES_TOTAL
-                )));
+            // The store's own memory guard, which is no quota of the API: S3 bounds neither
+            // what a bucket holds nor what an account holds, and this operation models no
+            // capacity error at all, so the answer is the code S3 publishes for a request it
+            // cannot handle ([`crate::service::object_write::store_full`]).
+            crate::state::ObjectWrite::TotalVersionCountReached
+            | crate::state::ObjectWrite::TotalByteBudgetReached { .. } => {
+                return Err(crate::service::object_write::store_full());
             }
         }
 

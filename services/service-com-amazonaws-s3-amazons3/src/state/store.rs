@@ -41,7 +41,8 @@ pub struct ComAmazonawsS3Amazons3State {
     /// What the objects AWS publishes ([`aws_published`]) retain, and how many stored
     /// versions they are, measured ONCE when the store was seeded with them.
     ///
-    /// The whole-store ceilings ([`MAX_OBJECTS_TOTAL`] / [`MAX_OBJECT_BYTES_TOTAL`]) bound
+    /// The whole-store guards ([`MAX_STORED_VERSIONS_TOTAL`] / [`MAX_RETAINED_BYTES_TOTAL`])
+    /// bound
     /// what this process holds because a CALLER asked it to, and the published catalog is
     /// fixed by the code rather than by anything a caller does — so this fixed amount is
     /// subtracted from the store's footprint ([`Self::caller_retained_bytes`] /
@@ -834,7 +835,7 @@ impl ComAmazonawsS3Amazons3State {
     }
 
     /// How many stored versions the caller-stored half of this store holds, which is what
-    /// [`MAX_OBJECTS_TOTAL`] bounds: every version in the store, less the published
+    /// [`MAX_STORED_VERSIONS_TOTAL`] bounds: every version in the store, less the published
     /// catalog's own ([`Self::published_allowance`]).
     pub(super) fn caller_stored_versions(&self) -> usize {
         let (_, versions) = self.published_allowance();
@@ -846,7 +847,7 @@ impl ComAmazonawsS3Amazons3State {
     }
 
     /// How many bytes the caller-stored half of this store retains, which is what
-    /// [`MAX_OBJECT_BYTES_TOTAL`] bounds: everything the store retains, less the published
+    /// [`MAX_RETAINED_BYTES_TOTAL`] bounds: everything the store retains, less the published
     /// catalog's own ([`Self::published_allowance`]).
     pub(super) fn caller_retained_bytes(&self) -> usize {
         let (bytes, _) = self.published_allowance();
@@ -895,20 +896,26 @@ impl ComAmazonawsS3Amazons3State {
     /// `None` when this emulator holds no such bucket (so an object write refuses a name
     /// that is not a bucket instead of creating one).
     ///
-    /// This is also where an object's VERSION ID is minted, because this is the only place
-    /// that sees both the bucket's versioning state and the store's version sequence: a
-    /// write into a bucket whose status is `Enabled` mints a fresh id and keeps the version
-    /// it supersedes ("All objects added to the bucket receive a unique version ID" —
-    /// `PutBucketVersioning`), and a write anywhere else mints none and replaces what the
-    /// key held, which is the `null` version. The id the write stored is read back off the
-    /// stored object, so nothing reports an id the store did not record.
+    /// This is also where a ONE-SHOT write's VERSION ID is minted, because it and
+    /// [`Self::create_multipart_upload`] are the only places that see both the bucket's
+    /// versioning state and the store's version sequence: a write into a bucket whose status
+    /// is `Enabled` mints a fresh id and keeps the version it supersedes ("All objects added
+    /// to the bucket receive a unique version ID" — `PutBucketVersioning`), and a write
+    /// anywhere else mints none and replaces what the key held, which is the `null` version.
+    /// The id the write stored is read back off the stored object, so nothing reports an id
+    /// the store did not record.
     ///
-    /// This is the ONLY way an object is recorded, because it is the only place that can
-    /// see BOTH the per-bucket ceilings and the service-wide ones: the per-bucket pair
-    /// alone would leave the store bounded only by their product with
-    /// [`MAX_BUCKETS_PER_ACCOUNT`], so the whole-store checks here ([`MAX_OBJECTS_TOTAL`]
-    /// and [`MAX_OBJECT_BYTES_TOTAL`]) are what bound this process's object memory
-    /// whatever a caller does. Nothing is written unless the answer is
+    /// A write whose id was settled ELSEWHERE does not come through here: a replica keeps the
+    /// id of the source version it copies ([`Self::put_replica`]) and a multipart completion
+    /// keeps the id its initiation reserved ([`Self::complete_multipart_upload`]), so both go
+    /// through [`Self::record_object`] with that id and mint nothing.
+    ///
+    /// Every one of those paths records the object through [`Self::record_object`], because
+    /// that is the only place that can see the whole store: AWS bounds neither how many
+    /// objects one bucket holds, how many versions one key keeps, nor how many bytes either
+    /// of them carries, so there is no per-bucket ceiling to apply and the only bound is this
+    /// process's own memory ([`MAX_STORED_VERSIONS_TOTAL`] and [`MAX_RETAINED_BYTES_TOTAL`],
+    /// measured across every bucket). Nothing is written unless the answer is
     /// [`ObjectWrite::Created`] or [`ObjectWrite::Replaced`]; a refusal leaves every
     /// stored object exactly as it was, and mints nothing.
     pub fn put_object(&mut self, bucket: &str, key: &str, object: Object) -> Option<ObjectWrite> {
@@ -921,9 +928,9 @@ impl ComAmazonawsS3Amazons3State {
     ///
     /// A replica keeps its source's version id: the copy is the same version of the same
     /// object in another bucket, which is what lets a reader address it there by the id the
-    /// source reported. Everything else is [`Self::put_object`]'s: the same per-bucket and
-    /// service-wide ceilings bound a replica, so a destination that is full refuses the copy
-    /// rather than growing past them — which is what the source version then reports as a
+    /// source reported. Everything else is [`Self::put_object`]'s: the same whole-store
+    /// memory guard bounds a replica, so a store that can hold no more refuses the copy
+    /// rather than growing past it — which is what the source version then reports as a
     /// replication that did not happen (see [`Self::replicate_write`]).
     pub fn put_replica(
         &mut self,
@@ -935,15 +942,16 @@ impl ComAmazonawsS3Amazons3State {
         self.record_object(bucket, key, object, replicated_version)
     }
 
-    /// [`Self::put_object`] and [`Self::put_replica`] in one: `replicated_version` is the
-    /// version id a REPLICA keeps, and `None` asks for the id the bucket's versioning state
-    /// calls for.
+    /// [`Self::put_object`] and [`Self::put_replica`] in one: `reserved_version` is a version
+    /// id this write must store the object under — the id a REPLICA keeps from the source
+    /// version it copies, and the id a multipart upload RESERVED when it was initiated — and
+    /// `None` asks for the id the bucket's versioning state calls for.
     pub(super) fn record_object(
         &mut self,
         bucket: &str,
         key: &str,
         object: Object,
-        replicated_version: Option<&str>,
+        reserved_version: Option<&str>,
     ) -> Option<ObjectWrite> {
         let held_bucket = self.buckets.get(bucket)?;
         let versioned = held_bucket.versioning_enabled();
@@ -960,15 +968,16 @@ impl ComAmazonawsS3Amazons3State {
         // of the store ([`Self::caller_retained_bytes`]), which is what these budgets
         // bound; a write into a bucket AWS publishes counts here like any other.
         let held_versions: usize = self.caller_stored_versions();
-        if (keeps || !held) && held_versions >= MAX_OBJECTS_TOTAL {
-            return Some(ObjectWrite::TotalObjectCountReached);
+        if (keeps || !held) && held_versions >= MAX_STORED_VERSIONS_TOTAL {
+            return Some(ObjectWrite::TotalVersionCountReached);
         }
         // The id is minted before the budgets are measured, so the bytes it retains are
         // counted; a refusal below leaves it unused, which costs nothing but the sequence
-        // number it consumed (ids are opaque, and nothing numbers them). A REPLICA mints
-        // none: it keeps the id of the source version it copies.
-        let minted = match replicated_version {
-            Some(replicated) => Some(replicated.to_string()),
+        // number it consumed (ids are opaque, and nothing numbers them). A write under an id
+        // RESERVED for it mints none: a replica keeps the id of the source version it copies,
+        // and a multipart completion keeps the one its initiation reserved.
+        let minted = match reserved_version {
+            Some(reserved) => Some(reserved.to_string()),
             None => versioned.then(|| {
                 self.minted_versions = self.minted_versions.saturating_add(1);
                 mint_version_id(bucket, key, self.minted_versions)
@@ -992,11 +1001,11 @@ impl ComAmazonawsS3Amazons3State {
             .sum::<usize>()
             .saturating_sub(published_bytes)
             + incoming;
-        if would_hold > MAX_OBJECT_BYTES_TOTAL {
+        if would_hold > MAX_RETAINED_BYTES_TOTAL {
             return Some(ObjectWrite::TotalByteBudgetReached { would_hold });
         }
 
-        // Then the per-bucket ceilings, which also perform the write.
+        // Then the key and metadata rules, which also perform the write.
         self.buckets
             .get_mut(bucket)
             .map(|held| held.put_object(key, object, minted))
@@ -1047,10 +1056,15 @@ impl ComAmazonawsS3Amazons3State {
         key: &str,
         access: &replication::RoleAccess,
     ) -> Option<ObjectReplication> {
-        // The tag set alone, because that is all the SELECTION needs: a bucket with no
-        // configuration — and a key no rule covers — pays no copy of the object at all.
-        let tags = self.bucket(bucket)?.object(key)?.tags.clone();
-        let destinations = replication::destinations(self, bucket, key, &tags);
+        // The tag set and the ENCRYPTION alone, because that is all the SELECTION needs: a
+        // bucket with no configuration — and a key no rule covers — pays no copy of the
+        // object at all.
+        let selected = {
+            let version = self.bucket(bucket)?.object(key)?;
+            (version.tags.clone(), version.encryption.uses_kms())
+        };
+        let (tags, encrypted_with_kms) = selected;
+        let destinations = replication::destinations(self, bucket, key, &tags, encrypted_with_kms);
         if destinations.is_empty() {
             return None;
         }
@@ -1104,6 +1118,8 @@ impl ComAmazonawsS3Amazons3State {
                 &source_version,
                 target.storage_class.as_deref(),
                 SystemTime::now(),
+                self.bucket(&target.bucket)
+                    .is_some_and(Bucket::object_lock_enabled),
             );
             let written = self.put_replica(
                 &target.bucket,
@@ -1178,7 +1194,11 @@ impl ComAmazonawsS3Amazons3State {
         if access.copies_nothing() {
             return 0;
         }
-        let marked: Vec<String> = replication::destinations(self, bucket, key, &[])
+        // A delete MARKER is not an object stored under any encryption, so the source
+        // selection that withholds the KMS-encrypted objects of a rule has nothing to
+        // withhold here: what decides whether a marker travels is the rule's own
+        // `DeleteMarkerReplication` ([`replication::replicates_delete_markers`]).
+        let marked: Vec<String> = replication::destinations(self, bucket, key, &[], false)
             .into_iter()
             .filter(|target| target.delete_markers && target.bucket != bucket)
             // A destination the ROLE may not lay a replicated delete in is left unmarked, the
@@ -1205,6 +1225,90 @@ impl ComAmazonawsS3Amazons3State {
         laid
     }
 
+    /// Replicate the METADATA the version of `key` addressed by `version_id` in the bucket
+    /// named `bucket` now carries, reporting how many replicas it reached.
+    ///
+    /// Replication keeps a replica in step with its source, and what a later call changes
+    /// about a replicated version — its ACL, its tag set and, where the destination locks
+    /// objects, its Object Lock retention and legal hold — is replicated like the version
+    /// itself ([`replication::apply_replicated_metadata`] is the one place that says which
+    /// members those are, and the one [`replication::replica_of`] takes them from when the
+    /// copy is first written). Nothing of the replica's own bytes, entity tag or version id is
+    /// touched, and no version is stored: this is a change to a copy that is already there.
+    ///
+    /// The copy it reaches is the replica of THIS version: the one the destination holds under
+    /// the same key and the same version id, which is the id a replica keeps
+    /// ([`Self::put_replica`]). A destination holding no such version, or holding one that is
+    /// not a replica — an object a caller wrote there itself — is left exactly as it is, so a
+    /// metadata change can never be written over a version replication did not make.
+    ///
+    /// Every destination is the one a covering rule names, read through the same report the
+    /// write path reads ([`replication::destinations`]), under the same role
+    /// ([`replication::role_access`]) and bounded by the same
+    /// [`MAX_REPLICATION_DESTINATIONS_PER_WRITE`] ceiling: a role S3 cannot act as reaches
+    /// nothing, and one that may not write a destination's objects leaves that destination's
+    /// copy as it was.
+    ///
+    /// Called by the call that made the change, after the store accepted it, so a refused
+    /// change replicates nothing.
+    pub fn replicate_metadata(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        version_id: Option<&str>,
+        access: &replication::RoleAccess,
+    ) -> usize {
+        if access.copies_nothing() {
+            return 0;
+        }
+        let Some(source_version) = self
+            .bucket(bucket)
+            .and_then(|held| held.addressed_object(key, version_id))
+            .cloned()
+        else {
+            return 0;
+        };
+        let targets: Vec<String> = replication::destinations(
+            self,
+            bucket,
+            key,
+            &source_version.tags,
+            source_version.encryption.uses_kms(),
+        )
+        .into_iter()
+        .filter(|target| target.bucket != bucket)
+        .filter(|target| access.may_replicate_object(&target.bucket))
+        .map(|target| target.bucket)
+        .take(MAX_REPLICATION_DESTINATIONS_PER_WRITE)
+        .collect();
+        let mut reached = 0usize;
+        for destination in targets {
+            let locks_objects = self
+                .bucket(&destination)
+                .is_some_and(Bucket::object_lock_enabled);
+            let Some(held) = self.buckets.get_mut(&destination) else {
+                continue;
+            };
+            let Some(replica) =
+                held.addressed_object_mut(key, source_version.version_id.as_deref())
+            else {
+                continue;
+            };
+            // Only a REPLICA is kept in step: an object a caller wrote into the destination
+            // itself is that caller's, whatever key it is under.
+            if !replica
+                .replication
+                .as_ref()
+                .is_some_and(|record| record.settled == REPLICATION_STATUS_REPLICA)
+            {
+                continue;
+            }
+            replication::apply_replicated_metadata(replica, &source_version, locks_objects);
+            reached += 1;
+        }
+        reached
+    }
+
     /// Record `upload` as a new multipart upload in progress in the bucket named
     /// `bucket`, reporting what that did and the id the upload is addressed by — or
     /// `None` when this emulator holds no such bucket (so an initiation refuses a name
@@ -1229,9 +1333,10 @@ impl ComAmazonawsS3Amazons3State {
     pub fn create_multipart_upload(
         &mut self,
         bucket: &str,
-        upload: MultipartUpload,
+        mut upload: MultipartUpload,
     ) -> Option<MultipartUploadCreation> {
         let held_bucket = self.buckets.get(bucket)?;
+        let versioned = held_bucket.versioning_enabled();
         if upload.key.len() > MAX_OBJECT_KEY_BYTES {
             return Some(MultipartUploadCreation::KeyTooLong {
                 bytes: upload.key.len(),
@@ -1257,6 +1362,18 @@ impl ComAmazonawsS3Amazons3State {
 
         self.minted_upload_ids = self.minted_upload_ids.saturating_add(1);
         let upload_id = mint_upload_id(bucket, &upload.key, self.minted_upload_ids);
+        // The VERSION ID of the object this upload will complete into, reserved here because
+        // this is the only place that sees both the bucket's versioning state and the store's
+        // version sequence — the two [`Self::record_object`] mints a one-shot write's id from.
+        // "Returns the Version ID of the object for the initiated multipart upload, if bucket
+        // versioning is enabled" (`CreateMultipartUploadOutput$VersionId`): a bucket that is
+        // not versioning-enabled reserves none, the way a write into one mints none. Reserved
+        // only once the refusals above are past, so nothing an initiation refuses consumes a
+        // sequence number.
+        upload.version_id = versioned.then(|| {
+            self.minted_versions = self.minted_versions.saturating_add(1);
+            mint_version_id(bucket, &upload.key, self.minted_versions)
+        });
         self.buckets
             .get_mut(bucket)?
             .multipart_uploads
@@ -1280,10 +1397,9 @@ impl ComAmazonawsS3Amazons3State {
     /// retained are released with it.
     ///
     /// This is the ONLY way a part is recorded, because it is the only place that can see
-    /// BOTH the per-bucket byte budget ([`MAX_OBJECT_BYTES_PER_BUCKET`]) and the
-    /// service-wide one ([`MAX_OBJECT_BYTES_TOTAL`]) — the same two budgets a stored
-    /// object is measured against, since a retained part holds this process's memory the
-    /// same way. Nothing is written unless the answer is [`PartUpload::Stored`].
+    /// the whole store's byte budget ([`MAX_RETAINED_BYTES_TOTAL`]) — the same budget a
+    /// stored object is measured against, since a retained part holds this process's memory
+    /// the same way. Nothing is written unless the answer is [`PartUpload::Stored`].
     pub fn upload_part(
         &mut self,
         bucket: &str,
@@ -1307,20 +1423,16 @@ impl ComAmazonawsS3Amazons3State {
             .map_or(0, UploadedPart::retained_bytes);
         let incoming = part.retained_bytes();
 
-        let would_hold_in_bucket = held_bucket.retained_bytes().saturating_sub(released) + incoming;
-        if would_hold_in_bucket > MAX_OBJECT_BYTES_PER_BUCKET {
-            return Some(PartUpload::ByteBudgetReached {
-                would_hold: would_hold_in_bucket,
-            });
-        }
         // The whole-store budget measures the caller-stored half of the store
         // ([`Self::caller_retained_bytes`]); a part uploaded into a bucket AWS publishes
-        // counts against it like any other.
+        // counts against it like any other. There is no per-bucket budget beside it: S3
+        // bounds what one bucket holds not at all, and "Part size: 5 MiB to 5 GiB" is the
+        // only rule it publishes about the size of one part.
         let would_hold: usize = self
             .caller_retained_bytes()
             .saturating_sub(released)
             + incoming;
-        if would_hold > MAX_OBJECT_BYTES_TOTAL {
+        if would_hold > MAX_RETAINED_BYTES_TOTAL {
             return Some(PartUpload::TotalByteBudgetReached { would_hold });
         }
 
@@ -1396,10 +1508,14 @@ impl ComAmazonawsS3Amazons3State {
     /// store this size has room for: the bytes the parts retained are released as the same
     /// bytes are recorded under the key.
     ///
-    /// The write goes through [`Self::put_object`], the one place an object is recorded, so
-    /// a completed upload is subject to exactly the ceilings a one-shot write is and mints
-    /// its version id the same way. A write that is REFUSED leaves the upload in progress
-    /// with every part it held, so a caller can retry it rather than losing the parts.
+    /// The write goes through [`Self::record_object`], the one place an object is recorded,
+    /// so a completed upload is subject to exactly the ceilings a one-shot write is. The
+    /// version id is the one the INITIATION reserved rather than one minted here, because S3
+    /// settles it at initiation ("Returns the Version ID of the object for the initiated
+    /// multipart upload, if bucket versioning is enabled",
+    /// `CreateMultipartUploadOutput$VersionId`) and every reader of the upload has been
+    /// reporting it. A write that is REFUSED leaves the upload in progress with every part it
+    /// held, so a caller can retry it rather than losing the parts.
     pub fn complete_multipart_upload(
         &mut self,
         bucket: &str,
@@ -1417,8 +1533,18 @@ impl ComAmazonawsS3Amazons3State {
         let Some(upload) = held_bucket.multipart_uploads.remove(upload_id) else {
             return Some(UploadCompletion::NoSuchUpload);
         };
+        // The id the INITIATION reserved for the object this upload completes into, which is
+        // the id every reader of the upload has reported since
+        // ([`MultipartUpload::version_id`]), so the completion stores the object under it
+        // rather than minting a second one. Taken only while the bucket is STILL
+        // versioning-enabled: a bucket whose versioning was suspended in the meantime stores
+        // the `null` version, like every other write into it.
+        let reserved = upload
+            .version_id
+            .clone()
+            .filter(|_| held_bucket.versioning_enabled());
 
-        let write = self.put_object(bucket, key, object);
+        let write = self.record_object(bucket, key, object, reserved.as_deref());
         match write {
             Some(write @ (ObjectWrite::Created | ObjectWrite::Replaced)) => {
                 // The address is retired as the upload becomes the object, so a cleanup
@@ -1601,10 +1727,10 @@ impl ComAmazonawsS3Amazons3State {
     /// version.
     ///
     /// This is the ONLY way an object's tag set is recorded, because it is the only place
-    /// that can see BOTH the per-bucket byte budget and the service-wide one: a tag set is
+    /// that can see the whole store's byte budget: a tag set is
     /// retained with the object ([`Object::retained_bytes`]) and is not bounded by
     /// anything [`Self::put_object`] checked, so a tag set that would take the store past
-    /// either budget is refused rather than recorded. Nothing is written unless the answer
+    /// that budget is refused rather than recorded. Nothing is written unless the answer
     /// is [`ObjectTagWrite::Applied`].
     pub fn replace_object_tags(
         &mut self,
@@ -1618,20 +1744,16 @@ impl ComAmazonawsS3Amazons3State {
             return Some(ObjectTagWrite::NoSuchKey);
         };
 
-        // What the bucket and the whole store would retain with this tag set in place of
-        // the object's current one: everything they retain now, less the bytes the tag set
-        // being replaced holds, plus the bytes of the replacement.
+        // What the whole store would retain with this tag set in place of the object's
+        // current one: everything it retains now, less the bytes the tag set being replaced
+        // holds, plus the bytes of the replacement.
         let released = tag_set_bytes(&object.tags);
         let taken = tag_set_bytes(&tags);
-        let would_hold = held.retained_bytes().saturating_sub(released) + taken;
-        if would_hold > MAX_OBJECT_BYTES_PER_BUCKET {
-            return Some(ObjectTagWrite::ByteBudgetReached { would_hold });
-        }
         let total_would_hold = self
             .caller_retained_bytes()
             .saturating_sub(released)
             + taken;
-        if total_would_hold > MAX_OBJECT_BYTES_TOTAL {
+        if total_would_hold > MAX_RETAINED_BYTES_TOTAL {
             return Some(ObjectTagWrite::TotalByteBudgetReached {
                 would_hold: total_would_hold,
             });
@@ -1664,7 +1786,7 @@ impl ComAmazonawsS3Amazons3State {
     /// [`ObjectRetention::weakens`] — this is the storage seam those answers end at.
     ///
     /// It is the ONLY way an object's retention is recorded, because it is the only place
-    /// that can see BOTH the per-bucket byte budget and the service-wide one: a retention
+    /// that can see the whole store's byte budget: a retention
     /// is retained with the object ([`Object::retained_bytes`]) and is not bounded by
     /// anything [`Self::put_object`] checked. Nothing is written unless the answer is
     /// [`ObjectRetentionWrite::Applied`].
@@ -1680,9 +1802,9 @@ impl ComAmazonawsS3Amazons3State {
             return Some(ObjectRetentionWrite::NoSuchObject);
         };
 
-        // What the bucket and the whole store would retain with this retention in place of
-        // the version's current one: everything they retain now, less the bytes the record
-        // being replaced holds, plus the bytes of the replacement.
+        // What the whole store would retain with this retention in place of the version's
+        // current one: everything it retains now, less the bytes the record being replaced
+        // holds, plus the bytes of the replacement.
         let released = object
             .retention
             .as_ref()
@@ -1690,15 +1812,11 @@ impl ComAmazonawsS3Amazons3State {
         let taken = retention
             .as_ref()
             .map_or(0, ObjectRetention::retained_bytes);
-        let would_hold = held.retained_bytes().saturating_sub(released) + taken;
-        if would_hold > MAX_OBJECT_BYTES_PER_BUCKET {
-            return Some(ObjectRetentionWrite::ByteBudgetReached { would_hold });
-        }
         let total_would_hold = self
             .caller_retained_bytes()
             .saturating_sub(released)
             + taken;
-        if total_would_hold > MAX_OBJECT_BYTES_TOTAL {
+        if total_would_hold > MAX_RETAINED_BYTES_TOTAL {
             return Some(ObjectRetentionWrite::TotalByteBudgetReached {
                 would_hold: total_would_hold,
             });
@@ -1729,7 +1847,7 @@ impl ComAmazonawsS3Amazons3State {
     /// properties" (that operation's own documentation).
     ///
     /// It is the ONLY way an existing object's encryption is re-recorded, because it is the
-    /// only place that can see BOTH the per-bucket byte budget and the service-wide one: an
+    /// only place that can see the whole store's byte budget: an
     /// encryption configuration is retained with the object
     /// ([`ObjectEncryption::retained_bytes`]). Nothing is written unless the answer is
     /// [`ObjectEncryptionWrite::Applied`].
@@ -1745,16 +1863,12 @@ impl ComAmazonawsS3Amazons3State {
             return Some(ObjectEncryptionWrite::NoSuchObject);
         };
 
-        // What the bucket and the whole store would retain with this configuration in place
-        // of the object's current one, measured exactly as a retention replacement is.
+        // What the whole store would retain with this configuration in place of the
+        // object's current one, measured exactly as a retention replacement is.
         let released = object.encryption.retained_bytes();
         let taken = encryption.retained_bytes();
-        let would_hold = held.retained_bytes().saturating_sub(released) + taken;
-        if would_hold > MAX_OBJECT_BYTES_PER_BUCKET {
-            return Some(ObjectEncryptionWrite::ByteBudgetReached { would_hold });
-        }
         let total_would_hold = self.caller_retained_bytes().saturating_sub(released) + taken;
-        if total_would_hold > MAX_OBJECT_BYTES_TOTAL {
+        if total_would_hold > MAX_RETAINED_BYTES_TOTAL {
             return Some(ObjectEncryptionWrite::TotalByteBudgetReached {
                 would_hold: total_would_hold,
             });
@@ -1814,7 +1928,7 @@ impl ComAmazonawsS3Amazons3State {
     /// handler's judgement — this is the storage seam those answers end at.
     ///
     /// It is the ONLY way an object's ACL is recorded, because it is the only place that
-    /// can see BOTH the per-bucket byte budget and the service-wide one: an ACL is retained
+    /// can see the whole store's byte budget: an ACL is retained
     /// with the object ([`Object::retained_bytes`]) and is not bounded by anything
     /// [`Self::put_object`] checked. Nothing is written unless the answer is
     /// [`ObjectAclWrite::Applied`].
@@ -1830,17 +1944,13 @@ impl ComAmazonawsS3Amazons3State {
             return Some(ObjectAclWrite::NoSuchObject);
         };
 
-        // What the bucket and the whole store would retain with this ACL in place of the
-        // version's current one: everything they retain now, less the bytes the ACL being
-        // replaced holds, plus the bytes of the replacement.
+        // What the whole store would retain with this ACL in place of the version's current
+        // one: everything it retains now, less the bytes the ACL being replaced holds, plus
+        // the bytes of the replacement.
         let released = acl_grants_bytes(object.acl.as_deref().unwrap_or_default());
         let taken = acl_grants_bytes(&grants);
-        let would_hold = held.retained_bytes().saturating_sub(released) + taken;
-        if would_hold > MAX_OBJECT_BYTES_PER_BUCKET {
-            return Some(ObjectAclWrite::ByteBudgetReached { would_hold });
-        }
         let total_would_hold = self.caller_retained_bytes().saturating_sub(released) + taken;
-        if total_would_hold > MAX_OBJECT_BYTES_TOTAL {
+        if total_would_hold > MAX_RETAINED_BYTES_TOTAL {
             return Some(ObjectAclWrite::TotalByteBudgetReached {
                 would_hold: total_would_hold,
             });
@@ -1873,7 +1983,7 @@ impl ComAmazonawsS3Amazons3State {
     /// changes is the state every reader reports through `x-amz-restore`.
     ///
     /// It is the ONLY way a restore is recorded, because it is the only place that can see
-    /// BOTH the per-bucket byte budget and the service-wide one: the record is retained
+    /// the whole store's byte budget: the record is retained
     /// with the object ([`Object::retained_bytes`]) and is not bounded by anything
     /// [`Self::put_object`] checked. Nothing is written unless the answer is
     /// [`ObjectRestoreWrite::Applied`].
@@ -1889,23 +1999,19 @@ impl ComAmazonawsS3Amazons3State {
             return Some(ObjectRestoreWrite::NoSuchObject);
         };
 
-        // What the bucket and the whole store would retain with this record in place of the
-        // version's current one: everything they retain now, less the bytes the record
-        // being replaced holds, plus the bytes of the replacement.
+        // What the whole store would retain with this record in place of the version's
+        // current one: everything it retains now, less the bytes the record being replaced
+        // holds, plus the bytes of the replacement.
         let released = object
             .restore
             .as_ref()
             .map_or(0, ObjectRestore::retained_bytes);
         let taken = restore.retained_bytes();
-        let would_hold = held.retained_bytes().saturating_sub(released) + taken;
-        if would_hold > MAX_OBJECT_BYTES_PER_BUCKET {
-            return Some(ObjectRestoreWrite::ByteBudgetReached { would_hold });
-        }
         let total_would_hold = self
             .caller_retained_bytes()
             .saturating_sub(released)
             + taken;
-        if total_would_hold > MAX_OBJECT_BYTES_TOTAL {
+        if total_would_hold > MAX_RETAINED_BYTES_TOTAL {
             return Some(ObjectRestoreWrite::TotalByteBudgetReached {
                 would_hold: total_would_hold,
             });
@@ -1937,8 +2043,8 @@ impl ComAmazonawsS3Amazons3State {
     /// [`MAX_ANNOTATION_PAYLOAD_BYTES`] — this is the storage seam those answers end at.
     ///
     /// It is the ONLY way an annotation is recorded, because it is the only place that can
-    /// see BOTH the per-object ceiling ([`MAX_ANNOTATIONS_PER_OBJECT`]) and the two byte
-    /// budgets: an annotation is retained with the object ([`Object::retained_bytes`]) and
+    /// see BOTH the per-object ceiling ([`MAX_ANNOTATIONS_PER_OBJECT`]) and the store's byte
+    /// budget: an annotation is retained with the object ([`Object::retained_bytes`]) and
     /// is not bounded by anything [`Self::put_object`] checked. Nothing is written unless
     /// the answer is [`AnnotationWrite::Applied`].
     pub fn put_object_annotation(
@@ -1968,22 +2074,18 @@ impl ComAmazonawsS3Amazons3State {
             });
         }
 
-        // What the bucket and the whole store would retain with this annotation in place
-        // of the one that name carries: everything they retain now, less the bytes that
-        // annotation holds, plus the bytes of the replacement — and the NAME's own bytes
-        // too when the name is new, since those are retained with it.
+        // What the whole store would retain with this annotation in place of the one that
+        // name carries: everything it retains now, less the bytes that annotation holds,
+        // plus the bytes of the replacement — and the NAME's own bytes too when the name is
+        // new, since those are retained with it.
         let released = replaces.map_or(0, Annotation::retained_bytes);
         let taken = annotation.retained_bytes()
             + if replaces.is_none() { name.len() } else { 0 };
-        let would_hold = held.retained_bytes().saturating_sub(released) + taken;
-        if would_hold > MAX_OBJECT_BYTES_PER_BUCKET {
-            return Some(AnnotationWrite::ByteBudgetReached { would_hold });
-        }
         let total_would_hold = self
             .caller_retained_bytes()
             .saturating_sub(released)
             + taken;
-        if total_would_hold > MAX_OBJECT_BYTES_TOTAL {
+        if total_would_hold > MAX_RETAINED_BYTES_TOTAL {
             return Some(AnnotationWrite::TotalByteBudgetReached {
                 would_hold: total_would_hold,
             });
@@ -2163,6 +2265,16 @@ impl ComAmazonawsS3Amazons3State {
         if self.buckets.contains_key(name) {
             return BucketCreation::NameTaken;
         }
+        // A name the SHARED namespace already holds in another account is taken too, and
+        // nothing this account does makes it available: "each bucket name must be unique
+        // across all Amazon Web Services accounts" (`CreateBucket`'s own documentation).
+        // Judged here, the one place a bucket is recorded, so the account's own create, a
+        // service provisioning a bucket for a resource of its own, and every other claimer
+        // are answered alike (see [`shared_namespace`]). The published catalog is recorded
+        // through this path as well and is AWS's own, so it is not held to it.
+        if !aws_published && shared_namespace::held_outside_the_account(name) {
+            return BucketCreation::NameTaken;
+        }
         // The quota is the ACCOUNT's, so it bounds the account's own buckets and is
         // measured over them: a bucket another service provisioned is not one of them (it
         // is not even reported among them, see [`Self::account_buckets`]) and is bounded
@@ -2214,8 +2326,8 @@ impl ComAmazonawsS3Amazons3State {
     /// marker it lays, exactly as a write mints one for the version it stores.
     ///
     /// A marker is a stored version, so it is bounded like one: this refuses to lay it
-    /// once the whole store holds [`MAX_OBJECTS_TOTAL`] versions, and the per-bucket
-    /// ceiling is checked inside. Nothing is written when the answer is a ceiling.
+    /// once the whole store holds [`MAX_STORED_VERSIONS_TOTAL`] versions. Nothing is written
+    /// when the answer is that guard.
     pub fn remove_object(&mut self, bucket: &str, key: &str) -> Option<ObjectDeletion> {
         let held = self.buckets.get(bucket)?;
         let versioned = held.versioning_enabled();
@@ -2227,11 +2339,11 @@ impl ComAmazonawsS3Amazons3State {
             && (versioned || held.null_version_position(key).is_none());
         if adds_version {
             let held_versions: usize = self.caller_stored_versions();
-            if held_versions >= MAX_OBJECTS_TOTAL {
+            if held_versions >= MAX_STORED_VERSIONS_TOTAL {
                 return Some(ObjectDeletion::TotalVersionCountReached);
             }
         }
-        // Minted before the ceilings below are measured, the way a write's id is; a
+        // Minted before the guard below is measured, the way a write's id is; a
         // refusal leaves it unused, which costs nothing but the sequence number.
         let minted = versioned.then(|| {
             self.minted_versions = self.minted_versions.saturating_add(1);

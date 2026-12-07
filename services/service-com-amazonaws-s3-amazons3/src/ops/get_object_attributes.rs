@@ -233,6 +233,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
+        // A `partNumber` asks this read to scope its answer to ONE part of the object, which
+        // this operation has no member for at all: its parts are reported as a PAGE of the
+        // `ObjectParts` container below (`x-amz-max-parts` and `x-amz-part-number-marker`),
+        // and nothing it reports can be narrowed to a single part. So the parameter is refused
+        // rather than ignored — a client probing per-part attributes would otherwise be served
+        // the WHOLE object's size and checksum as if they were that part's
+        // ([`crate::state::PART_NUMBER_NOT_ACCEPTED_MESSAGE`] is the sentence S3 words it
+        // with, naming the parameter as both the argument and its value). Judged on the
+        // request alone, before anything about the object is resolved.
+        if crate::service::wire::unaccepted_part_number(
+            ctx.parts(),
+            super::types::GET_OBJECT_ATTRIBUTES_INPUT_SCHEMA,
+        ) {
+            return Err(crate::scaffolded::Scaffolded::invalid_argument(
+                crate::state::PART_NUMBER_ARGUMENT,
+                Some(crate::state::PART_NUMBER_ARGUMENT),
+                crate::state::PART_NUMBER_NOT_ACCEPTED_MESSAGE,
+            ));
+        }
+
         // The ENCRYPTION HEADERS a WRITE names the configuration of the object it stores in
         // are not this operation's input: so a read that CARRIES one is refused for the
         // header, through the one rule every read of this service is judged by
@@ -252,11 +272,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // status code 403 Forbidden (access denied)"
         // (`GetObjectAttributesRequest$ExpectedBucketOwner`). This emulator serves one
         // account, so that account owns every bucket it holds.
-        if input
-            .expected_bucket_owner
-            .as_deref()
-            .is_some_and(|expected| expected != ::engine::emulator_account_id())
-        {
+        if crate::service::authorization::names_another_bucket_owner(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
+            input.expected_bucket_owner.as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 ACCESS_DENIED_CODE,
                 ACCESS_DENIED_STATUS,

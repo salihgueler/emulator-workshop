@@ -62,6 +62,9 @@ pub mod catalog_views;
 /// The DIALECT one database's engine speaks, as the service that owns it states
 /// it.
 pub mod dialect;
+/// The CONCURRENCY CONTROL of a database whose engine resolves two writers
+/// optimistically: a snapshot per transaction and a conflict settled at commit.
+pub mod optimistic_writers;
 /// What one session on either wire shares: its settings, its transaction and
 /// the server's own commands.
 pub mod session;
@@ -69,6 +72,27 @@ pub mod session;
 pub mod sql_engine;
 
 pub use dialect::{DialectReading, Refusal, SqlDialect};
+pub use optimistic_writers::{OpenTransaction, OptimisticWriters};
+
+/// How a database's engine resolves two sessions writing the same row at the
+/// same time, which is a fact about the PRODUCT behind the endpoint and so the
+/// owning service's to state ([`ServedDatabase::concurrency`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Concurrency {
+    /// The engine HOLDS a row a transaction has written against every other
+    /// session until that transaction ends, which is what the engine behind this
+    /// endpoint does of its own accord: one transaction per database at a time,
+    /// so a second writer waits for the first to end and both commits then
+    /// stand.
+    #[default]
+    SharedTransaction,
+    /// The engine holds NOTHING: each transaction runs on the database as it
+    /// stood when it opened, a second writer's statement answers at once, and
+    /// the commit whose rows another transaction changed first is refused
+    /// `serialization_failure` ([`optimistic_writers`]).
+    Optimistic,
+}
+
 /// The host a MySQL refusal names as the client's own.
 ///
 /// MySQL's `ER_ACCESS_DENIED_ERROR` names the account AND the host the login
@@ -148,8 +172,14 @@ pub struct DatabaseFacts {
     pub serving: ServingState,
     /// The master user, the one account its engine authenticates.
     pub master_username: String,
-    /// That user's CURRENT password.
-    pub master_user_password: String,
+    /// That user's CURRENT password, and `None` for a resource whose master
+    /// password the owning service does NOT hold (one whose control plane keeps
+    /// it elsewhere, as a managed secret).
+    ///
+    /// An absence, never a stand-in value: a resource reporting `None` here
+    /// authenticates no master login at all ([`admit_issued`]), so a store that
+    /// holds no secret can never be mistaken for one holding a blank password.
+    pub master_user_password: Option<String>,
     /// The database created inside the engine, which is the one a session uses.
     pub master_database_name: String,
     /// The engine version the resource publishes, which the greeting and
@@ -213,6 +243,18 @@ pub trait ServedDatabase: Send + Sync + 'static {
     /// engine itself named.
     fn dialect(&self) -> Option<Arc<dyn SqlDialect>> {
         None
+    }
+
+    /// How the engine of this resource resolves two sessions writing the same
+    /// row at the same time ([`Concurrency`]).
+    ///
+    /// A fact about the PRODUCT behind the endpoint, which is what a client sees
+    /// the difference of: a product whose engine holds the row makes the second
+    /// writer wait, and one that resolves writers optimistically answers it at
+    /// once and refuses one of the two commits. A service that states nothing is
+    /// served the engine's own answer ([`Concurrency::SharedTransaction`]).
+    fn concurrency(&self) -> Concurrency {
+        Concurrency::default()
     }
 
     /// Whether the CREDENTIAL this login presented is one the owning service
@@ -341,6 +383,12 @@ pub struct SessionContext {
     /// The connection ids this endpoint has handed out, counted on from the
     /// last one.
     next_connection_id: Arc<AtomicU32>,
+    /// The OPTIMISTIC concurrency control of this database, for a resource whose
+    /// engine resolves two writers that way ([`Concurrency::Optimistic`]), and
+    /// `None` for one served the engine's own shared transaction. Shared by
+    /// every session on the endpoint, because what two writers conflict over is
+    /// the one database behind it.
+    optimistic: Option<Arc<OptimisticWriters>>,
 }
 
 impl SessionContext {
@@ -381,6 +429,13 @@ impl SessionContext {
     #[must_use]
     pub fn dialect(&self) -> Option<Arc<dyn SqlDialect>> {
         self.served.dialect()
+    }
+
+    /// The optimistic concurrency control of this database, where its engine
+    /// resolves two writers that way ([`ServedDatabase::concurrency`]).
+    #[must_use]
+    pub fn optimistic(&self) -> Option<Arc<OptimisticWriters>> {
+        self.optimistic.clone()
     }
 
     /// What the owning service says about the credential this login presented
@@ -527,11 +582,12 @@ pub fn admit_issued(
     //
     // A resource whose master password this service does not HOLD (one whose
     // control plane keeps it elsewhere) authenticates no master login at all,
-    // rather than admitting the empty password as that user's.
-    let default_database = if !facts.master_user_password.is_empty()
-        && user == facts.master_username
-        && proof.proves(&facts.master_user_password)
-    {
+    // rather than admitting the empty password as that user's — and neither does
+    // one whose held secret is blank, which no login may ever prove.
+    let master_login = facts.master_user_password.as_deref().is_some_and(|password| {
+        !password.is_empty() && user == facts.master_username && proof.proves(password)
+    });
+    let default_database = if master_login {
         facts.master_database_name.clone()
     } else {
         issued
@@ -626,9 +682,32 @@ pub struct OpenedSqlPlane {
     database: Arc<DatabaseEngine>,
     /// The listener the core opened. Held, because dropping it closes the port.
     _listener: ResourceListener,
-    /// The record that makes the published address dialable by an IN-PROCESS
-    /// client of this emulator, withdrawn with this plane.
-    _dialable: Option<OpenedPlanes>,
+    /// The addresses an IN-PROCESS client of this emulator reaches this plane at,
+    /// and the records that hold them open. Withdrawn with this plane.
+    published: Published,
+}
+
+/// What makes the addresses this plane answers at reachable by an in-process client
+/// of this emulator, and what it takes to record them again when the resource
+/// publishes another port ([`OpenedSqlPlane::publish_on`]).
+struct Published {
+    /// The register of the shared engine, or `None` for an engine that vends none.
+    planes: Option<dialable_data_planes::DialablePlanes>,
+    /// What a connection to any of those addresses is served by: the listener's own
+    /// protocol handler.
+    plane: Arc<dyn dialable_data_planes::DialablePlane>,
+    /// The signing name of the service that opened the listener.
+    signing_name: String,
+    /// The `host:port` the core bound the listener on, which answers whatever the
+    /// resource publishes.
+    listener_authority: String,
+    /// The host that listener is bound on, which a published port completes.
+    listener_host: String,
+    /// The port the core assigned, which needs no second record of its own.
+    listener_port: u16,
+    /// The records held NOW. Dropping them withdraws their addresses, exactly as
+    /// dropping the listener closes the port.
+    held: std::sync::Mutex<Option<OpenedPlanes>>,
 }
 
 /// Written by hand rather than derived: a listener and a live engine carry no
@@ -644,7 +723,10 @@ impl std::fmt::Debug for OpenedSqlPlane {
 }
 
 impl OpenedSqlPlane {
-    /// Where this plane answers, which is what the control plane publishes.
+    /// Where the core bound this plane's listener: the host a client reaches it at,
+    /// and the port the core assigned. What a control plane publishes as the
+    /// resource's endpoint, unless its resource publishes a port of its OWN
+    /// ([`Self::publish_on`]), in which case the host here is the address half of it.
     #[must_use]
     pub fn endpoint(&self) -> &ServedEndpoint {
         &self.endpoint
@@ -660,6 +742,40 @@ impl OpenedSqlPlane {
     #[must_use]
     pub fn database(&self) -> &Arc<DatabaseEngine> {
         &self.database
+    }
+
+    /// Record the address the resource PUBLISHES now as one this plane answers at:
+    /// the host the core bound its listener on, completed with `published_port`.
+    ///
+    /// Called again by a control plane that CHANGES the port its resource reports
+    /// (a modify that moves the engine's port), so what a client dials is what
+    /// answers: the addresses recorded before are withdrawn, and the one the core
+    /// assigned keeps answering either way. `None` records that address alone, which
+    /// is a resource that publishes the core's own port.
+    pub fn publish_on(&self, published_port: Option<u16>) {
+        let Some(planes) = self.published.planes.as_ref() else {
+            return;
+        };
+        let mut authorities = vec![self.published.listener_authority.clone()];
+        if let Some(port) = published_port.filter(|port| *port != self.published.listener_port) {
+            authorities.push(crate::data_plane_addressing::host_port_authority(
+                &self.published.listener_host,
+                port,
+            ));
+        }
+        // The records this plane holds are swapped under this guard, so recording the new
+        // addresses and withdrawing the ones they replace is ONE step however many callers
+        // publish at once: the newer recording owns an address both name, which is the
+        // register's own withdrawal rule, and the older record is dropped after it.
+        let mut held = match self.published.held.lock() {
+            Ok(held) => held,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *held = Some(planes.opening(
+            authorities,
+            &self.published.signing_name,
+            &self.published.plane,
+        ));
     }
 }
 
@@ -683,6 +799,28 @@ pub async fn open_sql_wire_plane<Eng: Send + Sync + 'static>(
     served: Arc<dyn ServedDatabase>,
     signing_name: &str,
 ) -> Result<OpenedSqlPlane, String> {
+    open_sql_wire_plane_published_on(engine, wire, served, signing_name, None).await
+}
+
+/// [`open_sql_wire_plane`] for a resource that PUBLISHES a port of its own rather
+/// than the one the core assigned: `published_port` is that port, and the address
+/// made of the listener's host and it is recorded as a second address this plane
+/// answers at ([`crate::dialable_data_planes`]).
+///
+/// What needs it is a resource whose endpoint reports the port its engine is
+/// CONFIGURED to listen on — a value its own control plane owns and a client
+/// completes the published host with — while the core owns the port range its
+/// listeners are bound in and assigns one per listener. Both addresses are served
+/// by the SAME handler over the same resource state, and the whole set is withdrawn
+/// together when the plane is dropped. Recording an address another resource has
+/// published there replaces it, which is what one host and one port can hold.
+pub async fn open_sql_wire_plane_published_on<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    wire: EngineWire,
+    served: Arc<dyn ServedDatabase>,
+    signing_name: &str,
+    published_port: Option<u16>,
+) -> Result<OpenedSqlPlane, String> {
     let listeners = shared_engine(engine)
         .ok_or_else(|| "this emulator's engine has no listener surface".to_string())?
         .listeners();
@@ -690,11 +828,16 @@ pub async fn open_sql_wire_plane<Eng: Send + Sync + 'static>(
         DatabaseEngine::open()
             .map_err(|error| format!("the SQL engine could not be started: {}", error.message))?,
     );
+    // How the product behind this endpoint resolves two writers, which the
+    // owning service states ([`ServedDatabase::concurrency`]). Read once here:
+    // it is a fact about the engine the resource runs and not about one session.
+    let optimistic = served.concurrency() == Concurrency::Optimistic;
     let context = SessionContext {
         served,
         database: Arc::clone(&database),
         upgrader: listeners.tls_upgrader().ok(),
         next_connection_id: Arc::new(AtomicU32::new(1)),
+        optimistic: optimistic.then(|| OptimisticWriters::on(Arc::clone(&database))),
     };
     // ONE protocol handler, served at both ends of the endpoint: the listener
     // the core accepts a client's connections on, and the connections an
@@ -725,20 +868,28 @@ pub async fn open_sql_wire_plane<Eng: Send + Sync + 'static>(
             )
         }
     };
-    let dialable = dialable_data_planes::DialablePlanes::of(engine).map(|planes| {
-        let authority = crate::data_plane_addressing::listener_authority(&listener);
-        planes.opening([authority], signing_name, &plane)
-    });
-    Ok(OpenedSqlPlane {
+    let opened = OpenedSqlPlane {
         endpoint: ServedEndpoint {
             address: listener.host(),
             port: i32::from(listener.port()),
         },
         wire,
         database,
+        published: Published {
+            planes: dialable_data_planes::DialablePlanes::of(engine),
+            plane,
+            signing_name: signing_name.to_string(),
+            listener_authority: crate::data_plane_addressing::listener_authority(&listener),
+            listener_host: listener.host(),
+            listener_port: listener.port(),
+            held: std::sync::Mutex::new(None),
+        },
         _listener: listener,
-        _dialable: dialable,
-    })
+    };
+    // The addresses this plane answers at for an in-process client: the one the core
+    // assigned, and the one the resource's control plane publishes.
+    opened.publish_on(published_port);
+    Ok(opened)
 }
 
 /// The SHARED engine the service is mounted on, which owns the listener
@@ -757,7 +908,7 @@ mod tests {
             name: "db".to_string(),
             serving: ServingState::Serving,
             master_username: "dbadmin".to_string(),
-            master_user_password: "Pw9#xZq!shared".to_string(),
+            master_user_password: Some("Pw9#xZq!shared".to_string()),
             master_database_name: "appdb".to_string(),
             server_version: "8.4.11".to_string(),
         }
@@ -780,7 +931,10 @@ mod tests {
     #[test]
     fn only_the_master_credentials_on_a_held_database_are_admitted() {
         let facts = serving_facts();
-        let password = facts.master_user_password.clone();
+        let password = facts
+            .master_user_password
+            .clone()
+            .expect("the serving database holds its master password");
         let nonce = b"a-nonce-of-twenty-ch";
         let proof = native_password_proof(&password, nonce);
         // (case, the user, the proof, the database asked for, what is admitted)
@@ -882,7 +1036,10 @@ mod tests {
                 serving,
                 ..serving_facts()
             };
-            let password = facts.master_user_password.clone();
+            let password = facts
+                .master_user_password
+                .clone()
+                .expect("the serving database holds its master password");
             let answer = admit(
                 &facts,
                 &facts.master_username,
@@ -1025,32 +1182,40 @@ mod tests {
     }
 
     /// RULE: a resource whose master password this service does not HOLD
-    /// authenticates no master login, however the login presents itself — the
-    /// empty password is not that user's.
+    /// authenticates no master login, however the login presents itself — neither
+    /// an absent secret nor a blank one is that user's password.
     #[test]
     fn a_resource_whose_master_password_is_not_held_admits_no_master_login() {
-        let facts = DatabaseFacts {
-            master_user_password: String::new(),
-            ..serving_facts()
-        };
-        for (case, password) in [
-            ("the empty password", ""),
-            ("any password at all", "anything"),
+        // The two ways a store can hold no usable secret: the absence itself, and
+        // a held secret that is blank.
+        for (held_case, held) in [
+            ("a password the service does not hold", None),
+            ("a held password that is blank", Some(String::new())),
         ] {
-            let answer = admit(
-                &facts,
-                &facts.master_username,
-                Some(&facts.master_database_name),
-                &PasswordProof::Cleartext(password),
-            );
-            assert_eq!(
-                answer,
-                Err(LoginRefusal::AuthenticationFailed {
-                    user: facts.master_username.clone(),
-                    password_given: !password.is_empty(),
-                }),
-                "case {case:?}: expected the login to be refused, got {answer:?}"
-            );
+            let facts = DatabaseFacts {
+                master_user_password: held,
+                ..serving_facts()
+            };
+            for (case, password) in [
+                ("the empty password", ""),
+                ("any password at all", "anything"),
+            ] {
+                let answer = admit(
+                    &facts,
+                    &facts.master_username,
+                    Some(&facts.master_database_name),
+                    &PasswordProof::Cleartext(password),
+                );
+                assert_eq!(
+                    answer,
+                    Err(LoginRefusal::AuthenticationFailed {
+                        user: facts.master_username.clone(),
+                        password_given: !password.is_empty(),
+                    }),
+                    "case {held_case:?} / {case:?}: expected the login to be refused, got \
+                     {answer:?}"
+                );
+            }
         }
     }
 }

@@ -34,11 +34,34 @@
 //! cursor into another. Opaque, NOT confidential, exactly as that module
 //! puts it: what a caller cannot do is make a token of its own.
 //!
+//! WHICH ALPHABET the authenticated bytes are written in is the listing's own, because it is
+//! the one AWS writes that listing's token in ([`PagedListing::spelling`]): the listings of
+//! what a bucket or an object version holds hand back a base64 value, and the two listings of
+//! an ACCOUNT's buckets and the four listings of a bucket's id-addressed configurations hand
+//! back a lowercase-hex one. A client round-trips either unread, so WHICH of the two a
+//! listing writes is a fidelity question — which is why it is read off the recordings rather
+//! than chosen.
+//!
+//! The base64 one is base64's STANDARD alphabet with its padding (RFC 4648 §4, `A-Za-z0-9+/`
+//! and `=`), the alphabet AWS writes an object listing's token in and the workspace's one
+//! rendering of an authenticated cursor (`::service_common::page_tokens::page_token`). Three
+//! of its characters are ones a URI QUERY COMPONENT reads otherwise — `+` is the
+//! form-encoded space, `/` a path separator, `=` the parameter separator — and the token
+//! travels BACK on the `continuation-token` query parameter, so a client has two spellings of
+//! such a value to hand back: percent-encoded, as an SDK puts a query value on the wire, or
+//! verbatim. BOTH name the page ([`Spelling::read`]): the one character of the alphabet whose
+//! verbatim spelling the boundary's query decoding does not preserve is `+`, which that
+//! decoding reads as a space, and a space is no base64 character — so reading a space back as
+//! the `+` the client was handed resumes the listing for a verbatim hand-back without making
+//! any other value a token. The hex alphabet is inside RFC 3986's unreserved set end to end,
+//! so a hex token's two hand-backs are the same bytes; that is also why the listing whose
+//! page is addressed on the QUERY STRING of a SIGNED request — the directory-bucket listing,
+//! resumed on the `continuation-token` parameter of a signed `GET /` to the Express control
+//! endpoint — is minted in the hex alphabet, the one the recordings of that listing write.
+//!
 //! No page is kept on the side: the cursor is the position the next page resumes at — a
 //! configuration id, a bucket name, an object key, an annotation name — which is why every
 //! one of these listings walks what it reports in ascending order.
-
-use ::service_common::page_tokens::{page_cursor, page_token};
 
 pub use ::service_common::page_tokens::PageTokenKey;
 
@@ -86,6 +109,95 @@ impl PagedListing {
             Self::Objects => "objects",
         }
     }
+
+    /// The alphabet THIS listing's token is written in, which is the alphabet the recorded
+    /// answers of that listing write it in: a lowercase-hex value for the two listings of an
+    /// ACCOUNT's buckets — the general purpose ones and the directory ones — and for the four
+    /// listings of a bucket's id-addressed configurations, a base64 one — the STANDARD
+    /// alphabet, padded — for the listings of what a bucket or an object version holds.
+    ///
+    /// The token is round-tripped unread either way — "an opaque value that Amazon S3
+    /// understands" — so which of the two it is changes nothing a client can do with the
+    /// value; it is what a client that reads the value's FORM, or a recorded-answer
+    /// comparison, sees.
+    ///
+    /// The hex alphabet is also what a listing resumed on the QUERY STRING needs: every
+    /// character of it is one a query component carries as itself, so the value a client hands
+    /// back is the same bytes whether it percent-encodes the value or not — and therefore the
+    /// same bytes inside the SIGNATURE over the resuming request, whichever of the two
+    /// spellings the client signed. The directory-bucket listing is resumed exactly that way,
+    /// on the `continuation-token` parameter of a signed `GET /` to the Express control
+    /// endpoint (see the module docs).
+    fn spelling(self) -> Spelling {
+        match self {
+            Self::Analytics
+            | Self::Buckets
+            | Self::DirectoryBuckets
+            | Self::IntelligentTiering
+            | Self::Inventory
+            | Self::Metrics => Spelling::Hex,
+            Self::ObjectAnnotations | Self::Objects => Spelling::Base64,
+        }
+    }
+}
+
+/// The alphabet a token's authenticated bytes are written in. See
+/// [`PagedListing::spelling`] for which listing is written in which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spelling {
+    /// Lowercase hexadecimal (RFC 4648 §8's alphabet, lowercased).
+    Hex,
+    /// Base64 in the STANDARD alphabet, padded (RFC 4648 §4, `A-Za-z0-9+/` and `=`): the
+    /// base64 the recorded tokens of these listings are written in, and the one rendering of
+    /// an authenticated cursor this workspace already has
+    /// (`::service_common::page_tokens::page_token`). Three of its characters are ones a
+    /// query component reads otherwise, so a client's two hand-backs of such a token are
+    /// read as the same cursor (see the module docs and [`Spelling::read`]).
+    Base64,
+}
+
+impl Spelling {
+    /// `bytes` as the string a response carries.
+    fn write(self, bytes: &[u8]) -> String {
+        match self {
+            Self::Hex => ::hex::encode(bytes),
+            Self::Base64 => ::aws_smithy_types::base64::encode(bytes),
+        }
+    }
+
+    /// The bytes `token` carries, or `None` for a value that is not written in this
+    /// alphabet at all — which is one of the ways a value this store never minted names no
+    /// page.
+    ///
+    /// Each alphabet is read in ONE spelling, the one this store writes: a hex value is
+    /// lowercase, so a token whose case a caller changed is a value this store did not
+    /// hand out rather than the same bytes spelled differently.
+    ///
+    /// A base64 token is read in the two spellings ONE value has on the query parameter it
+    /// travels back on: the client's percent-encoded hand-back, which arrives as the
+    /// characters this store wrote, and its verbatim one, whose `+` the boundary's query
+    /// decoding reads as a space (`application/x-www-form-urlencoded`). A space is not a
+    /// base64 character, so putting the `+` back names the cursor the client was handed and
+    /// makes no other value a token.
+    fn read(self, token: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Hex => {
+                if !token
+                    .chars()
+                    .all(|character| matches!(character, '0'..='9' | 'a'..='f'))
+                {
+                    return None;
+                }
+                ::hex::decode(token).ok()
+            }
+            Self::Base64 => ::aws_smithy_types::base64::decode(match token.contains(' ') {
+                true => ::std::borrow::Cow::Owned(token.replace(' ', "+")),
+                false => ::std::borrow::Cow::Borrowed(token),
+            }
+            .as_ref())
+            .ok(),
+        }
+    }
 }
 
 /// The separator between the three parts of a cursor — the listing a token was issued for,
@@ -125,14 +237,14 @@ pub fn object_version_scope(bucket: &str, key: &str, version_id: Option<&str>) -
 }
 
 /// The `NextContinuationToken` that resumes a listing at `first_not_returned` (inclusive):
-/// the authenticated bytes of that position, rendered in base64.
+/// the authenticated bytes of that position, written in the alphabet the listing's recorded
+/// tokens are written in ([`PagedListing::spelling`]).
 ///
-/// Base64 is the spelling an AWS continuation token has, in the STANDARD alphabet (RFC 4648
-/// §4) the recorded tokens are written in — through the workspace's one rendering of an
-/// authenticated cursor ([`::service_common::page_tokens::page_token`]), so a token of this
-/// service is spelled the way every other paginated read's is, and a client hands it back on
-/// the `continuation-token` query parameter the way it hands back any other query value.
-/// The authenticator inside is what makes a token this store did not mint detectable, which
+/// The bytes are the workspace's one rendering of an authenticated cursor
+/// ([`::service_common::page_tokens::PageTokenKey::mint`]), so a token of this service names
+/// its position the way every other paginated read's does, and a client hands it back on the
+/// `continuation-token` query parameter the way it hands back any other query value. The
+/// authenticator inside is what makes a token this store did not mint detectable, which
 /// is what lets the next page refuse it instead of serving from a position the caller chose.
 ///
 /// `scope` is the resource the listing was taken OVER — the bucket a configuration listing is
@@ -144,20 +256,18 @@ pub fn encode_continuation_token(
     scope: &str,
     first_not_returned: &str,
 ) -> String {
-    page_token(
-        key,
-        &format!(
-            "{}{CURSOR_SEPARATOR}{}{CURSOR_SEPARATOR}{first_not_returned}",
-            listing.label(),
-            scope_digest(scope)
-        ),
-    )
+    listing.spelling().write(&key.mint(&format!(
+        "{}{CURSOR_SEPARATOR}{}{CURSOR_SEPARATOR}{first_not_returned}",
+        listing.label(),
+        scope_digest(scope)
+    )))
 }
 
 /// The position `token` resumes `listing` over `scope` at (inclusive), or `None` for any
-/// value this store did not mint for that listing and that scope: one that is not base64,
-/// one whose authenticator does not match the cursor it travels with, one issued for another
-/// listing, one issued for another BUCKET, and one carrying no cursor at all.
+/// value this store did not mint for that listing and that scope: one that is not written in
+/// the listing's own alphabet, one whose authenticator does not match the cursor it travels
+/// with, one issued for another listing, one issued for another BUCKET, and one carrying no
+/// cursor at all.
 pub fn decode_continuation_token(
     key: &PageTokenKey,
     listing: PagedListing,
@@ -183,8 +293,9 @@ pub enum ContinuationTokenReading {
     /// A token this store minted for this listing, but over another scope — another bucket's
     /// listing of the same family.
     OtherScope,
-    /// Not a token this store minted for this listing at all: not base64, authenticated
-    /// under another key, issued for another listing, or carrying no cursor.
+    /// Not a token this store minted for this listing at all: not written in the listing's
+    /// own alphabet, authenticated under another key, issued for another listing, or
+    /// carrying no cursor.
     Unknown,
 }
 
@@ -225,7 +336,10 @@ pub fn read_continuation_token(
     scope: &str,
     token: &str,
 ) -> ContinuationTokenReading {
-    let Some(cursor) = page_cursor(key, &handed_back(token)) else {
+    let Some(bytes) = listing.spelling().read(token) else {
+        return ContinuationTokenReading::Unknown;
+    };
+    let Some(cursor) = key.cursor_of(&bytes) else {
         return ContinuationTokenReading::Unknown;
     };
     let Some((label, rest)) = cursor.split_once(CURSOR_SEPARATOR) else {
@@ -241,22 +355,6 @@ pub fn read_continuation_token(
         true => ContinuationTokenReading::Position(resume_at.to_string()),
         false => ContinuationTokenReading::OtherScope,
     }
-}
-
-/// The token a caller handed back, as the value this store MINTED.
-///
-/// A token travels on the `continuation-token` query parameter, and this emulator's query
-/// reader is a form decoder: a `+` a client handed back without percent-encoding it arrives
-/// as a SPACE. Amazon S3 reads the parameter as the opaque value it handed out — "you can use
-/// this ContinuationToken for pagination of the list results" — so a caller that returns that
-/// value verbatim resumes its listing, and the base64 alphabet has no space, which makes a
-/// space in a token that `+` and nothing else.
-///
-/// Every other character of the alphabet survives a query component unchanged, so nothing
-/// else is rewritten here: a value this store did not mint still names no page
-/// ([`ContinuationTokenReading::Unknown`]), because the authenticator is what decides that.
-fn handed_back(token: &str) -> String {
-    token.replace(' ', "+")
 }
 
 #[cfg(test)]
@@ -317,15 +415,28 @@ mod tests {
                 Some(id),
                 "case {listing:?}/{id:?}: a minted token must name its position, got {token:?}"
             );
-            // The same token handed back VERBATIM on a query parameter, where the form
-            // decoder has made a space of every `+` it carried ([`handed_back`]).
-            assert_eq!(
-                decode_continuation_token(&key, listing, scope, &token.replace('+', " "))
-                    .as_deref(),
-                Some(id),
-                "case {listing:?}/{id:?}: a token whose `+` arrived as a space must name the \
-                 same position, got {token:?}"
-            );
+            // The same token handed back on a query parameter. A hex token's characters are
+            // all ones a query component carries unchanged (RFC 3986's unreserved set), so
+            // its verbatim hand-back is the value it was given; a base64 token's `+` is read
+            // as a space by the boundary's query decoding, and that spelling names the same
+            // position (the module docs).
+            match listing.spelling() {
+                Spelling::Hex => assert!(
+                    token
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric()
+                            || matches!(character, '-' | '.' | '_' | '~')),
+                    "case {listing:?}/{id:?}: a hex token is written in the characters a \
+                     query component carries unchanged, got {token:?}"
+                ),
+                Spelling::Base64 => assert_eq!(
+                    decode_continuation_token(&key, listing, scope, &token.replace('+', " "))
+                        .as_deref(),
+                    Some(id),
+                    "case {listing:?}/{id:?}: a verbatim hand-back, whose `+` the query \
+                     decoding reads as a space, must name its position, got {token:?}"
+                ),
+            }
             assert_eq!(
                 decode_continuation_token(&other_store, listing, scope, &token),
                 None,
@@ -345,9 +456,11 @@ mod tests {
                     "case {listing:?}/{id:?}: must name no position in {elsewhere:?}"
                 );
             }
-            // The token is not a RENDERING of the position it resumes at: neither the id
-            // itself nor any value a caller could compute from it without the key.
-            for (spelling, computed) in [
+            // The token is written in the alphabet this listing's recorded tokens are
+            // written in ([`PagedListing::spelling`]), and is not a RENDERING of the
+            // position it resumes at: neither the id itself nor any value a caller could
+            // compute from it without the key.
+            for (rendering, computed) in [
                 ("the id itself", id.to_string()),
                 ("hex of the id", ::hex::encode(id)),
                 (
@@ -357,33 +470,53 @@ mod tests {
             ] {
                 assert_ne!(
                     token, computed,
-                    "case {listing:?}/{id:?}: the token must not be {spelling}, got {token:?}"
+                    "case {listing:?}/{id:?}: the token must not be {rendering}, got {token:?}"
                 );
             }
-            assert!(
-                token.chars().all(|character| character.is_ascii_alphanumeric()
-                    || matches!(character, '+' | '/' | '=')),
-                "case {listing:?}/{id:?}: a token is base64, got {token:?}"
-            );
+            match listing.spelling() {
+                Spelling::Hex => assert!(
+                    !token.is_empty()
+                        && token
+                            .chars()
+                            .all(|character| matches!(character, '0'..='9' | 'a'..='f')),
+                    "case {listing:?}/{id:?}: a token of this listing is lowercase hex, got \
+                     {token:?}"
+                ),
+                Spelling::Base64 => assert!(
+                    !token.is_empty()
+                        && token.len().is_multiple_of(4)
+                        && token.chars().all(|character| character.is_ascii_alphanumeric()
+                            || matches!(character, '+' | '/' | '=')),
+                    "case {listing:?}/{id:?}: a token of this listing is standard base64, got \
+                     {token:?}"
+                ),
+            }
         }
 
         // Values a caller could write rather than round-trip, including one with the SHAPE
-        // of a minted token, which only the authenticator can refuse.
-        let shaped = ::aws_smithy_types::base64::encode(
-            [0_u8; ::service_common::page_tokens::AUTHENTICATOR_BYTES + 1],
-        );
-        for (case, token) in [
-            ("an id", "kept".to_string()),
-            ("empty", String::new()),
-            ("not base64", "not a token".to_string()),
-            ("base64 but too short", "a2VwdA==".to_string()),
-            ("a minted token's shape", shaped),
-        ] {
-            assert_eq!(
-                decode_continuation_token(&key, PagedListing::Metrics, scopes[0], &token),
-                None,
-                "case {case}: expected no position for {token:?}"
-            );
+        // of a minted token, which only the authenticator can refuse. The rows are read
+        // against a hex-spelled listing and a base64-spelled one alike, so neither
+        // alphabet's reading serves a value this store never minted.
+        let shaped_hex =
+            ::hex::encode([0_u8; ::service_common::page_tokens::AUTHENTICATOR_BYTES + 1]);
+        let shaped_base64 =
+            ::aws_smithy_types::base64::encode([0_u8; ::service_common::page_tokens::AUTHENTICATOR_BYTES + 1]);
+        for listing in [PagedListing::Metrics, PagedListing::Objects] {
+            for (case, token) in [
+                ("an id", "kept".to_string()),
+                ("empty", String::new()),
+                ("neither alphabet", "not a token".to_string()),
+                ("hex but too short", "6b657074".to_string()),
+                ("base64 but too short", "a2VwdA==".to_string()),
+                ("a minted token's shape, in hex", shaped_hex.clone()),
+                ("a minted token's shape, in base64", shaped_base64.clone()),
+            ] {
+                assert_eq!(
+                    decode_continuation_token(&key, listing, scopes[0], &token),
+                    None,
+                    "case {listing:?}/{case}: expected no position for {token:?}"
+                );
+            }
         }
     }
 }

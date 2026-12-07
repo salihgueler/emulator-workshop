@@ -10,7 +10,9 @@
 //! outside this account, and the standard registration price of a TLD — lives in the
 //! [`registry`] child module and is re-exported here, so a handler reaches all of it
 //! through `crate::state`. How a SUGGESTED name is derived from a name a caller asked
-//! about lives beside it in [`suggestions`], re-exported the same way.
+//! about lives beside it in [`suggestions`], re-exported the same way, and the fees the
+//! priced operations charge the account — which land on the bill the Billing service
+//! holds — in [`billed_charges`].
 //!
 //! The domain-model helpers live here too — name normalisation, the documented name
 //! syntax, the public-suffix rule that decides what a registry delegates, the delegation
@@ -21,18 +23,25 @@
 
 mod registry;
 pub use registry::{
-    change_ownership_price, price_record, priced_tlds, restoration_price, seeded_registrations,
-    standard_registration_price, standard_registration_rate, standard_renewal_price,
-    standard_transfer_price, unavailable_domain_message, Transferability, AVAILABILITY_AVAILABLE,
-    AVAILABILITY_UNAVAILABLE, CHANGE_OWNERSHIP_RATE, CURRENCY_USD,
-    DEFAULT_STANDARD_REGISTRATION_RATE, PRICE_TYPE_STANDARD, RESTORATION_RATE,
+    consent_shortfall, priced_tlds, restoration_fee, restoration_price, seeded_registrations,
+    standard_registration_price, standard_registration_rate, standard_transfer_price,
+    tld_price_record, unavailable_domain_message, Transferability, AVAILABILITY_AVAILABLE,
+    AVAILABILITY_UNAVAILABLE, CHANGE_OWNERSHIP_RATE, CURRENCY_USD, DEFAULT_RESTORATION_FEE,
+    DEFAULT_STANDARD_REGISTRATION_RATE, PRICE_TYPE_STANDARD, RESTORATION_FEES,
     STANDARD_REGISTRATION_RATES, TRANSFERABLE_DOMAIN_IN_OWN_ACCOUNT, TRANSFERABLE_UNTRANSFERABLE,
 };
 
 mod suggestions;
 pub use suggestions::{
-    suggestion_candidates, suggestion_count_message, wanted_suggestions, MAX_SUGGESTION_COUNT,
-    MIN_SUGGESTION_COUNT,
+    resolve_suggestion_seed, suggestion_candidates, suggestion_count_message, suggestion_tlds,
+    wanted_suggestions, SuggestionSeed, MAX_SUGGESTION_COUNT, MIN_SUGGESTION_COUNT,
+};
+
+/// The fees the priced operations of this registrar put on the account's Amazon
+/// Web Services bill, which the Billing service holds.
+mod billed_charges;
+pub use billed_charges::{
+    charge_to_the_account_bill, registration_fee_minor, restoration_fee_minor, BILLED_SERVICE_NAME,
 };
 
 use crate::ops::types::{ContactDetail, Nameserver};
@@ -61,6 +70,11 @@ pub const TYPE_DISABLE_AUTORENEW: &str = "DISABLE_AUTORENEW";
 /// transfer-lock operations append (`DisableDomainTransferLock` "removes the transfer
 /// lock on the domain").
 pub const TYPE_DOMAIN_LOCK: &str = "DOMAIN_LOCK";
+/// `RESTORE_DOMAIN`, from the model's `OperationType` enum: the type of the record
+/// `RestoreDomain` appends ("[r]estoration is asynchronous. The response includes an
+/// operation ID that you can use with GetOperationDetail to track the progress of the
+/// request").
+pub const TYPE_RESTORE_DOMAIN: &str = "RESTORE_DOMAIN";
 
 /// `PENDING`, from the model's `ReachabilityStatus` enum
 /// (`crate::ops::types::REACHABILITY_STATUS_VALUES`): "We sent the confirmation email
@@ -135,6 +149,20 @@ pub const MAX_OPERATION_RECORDS: usize = 1000;
 /// request that would take a domain past it is refused with the modelled `InvalidInput`
 /// rather than silently dropping a tag the caller asked for.
 pub const MAX_TAGS_PER_DOMAIN: usize = 100;
+/// The most deleted registrations this emulator keeps restorable.
+///
+/// `RestoreDomain` restores "a domain that has expired, or was deleted, before it becomes
+/// available for others to register", so a deleted registration has to be kept somewhere
+/// for a later call to restore. That store is caller-driven — every `DeleteDomain` adds to
+/// it and nothing a client calls empties it — so it needs a ceiling of its own, for the
+/// reason [`MAX_DOMAINS`] has one. Route 53 Domains publishes no quota for it ("the period
+/// during which a domain can be restored varies by TLD"), so this is this emulator's
+/// stated ceiling, and it is the domain store's: a restorable record is a registration
+/// this account held. Past it,
+/// [`record_deletion`](ComAmazonawsRoute53domainsRoute53domainsV20140515State::record_deletion)
+/// drops the registration deleted longest ago — the one whose restoration window a
+/// registry would have let lapse first.
+pub const MAX_RESTORABLE_DOMAINS: usize = MAX_DOMAINS;
 
 // ---------------------------------------------------------------------------
 // Records
@@ -191,6 +219,20 @@ impl Domain {
     }
 }
 
+/// A registration this account deleted, kept for `RestoreDomain` to put back.
+///
+/// `DeleteDomain` takes the name out of
+/// [`ComAmazonawsRoute53domainsRoute53domainsV20140515State::domains`], and `RestoreDomain`
+/// "[r]estores a domain that has expired, or was deleted": the record the account held is
+/// therefore what a restoration brings back, so it is kept here as it stood rather than
+/// rebuilt from a later request. `deleted_millis` is the instant it left the account's
+/// store, which is the order [`MAX_RESTORABLE_DOMAINS`] drops records in.
+#[derive(Debug, Clone)]
+pub struct DeletedDomain {
+    pub domain: Domain,
+    pub deleted_millis: i64,
+}
+
 /// One asynchronous operation record, as `GetOperationDetail` and `ListOperations`
 /// report it.
 #[derive(Debug, Clone)]
@@ -212,6 +254,10 @@ pub struct OperationRecord {
 pub struct ComAmazonawsRoute53domainsRoute53domainsV20140515State {
     /// The account's domains, keyed by the lower-cased domain name.
     pub domains: BTreeMap<String, Domain>,
+    /// The registrations this account deleted, keyed the same way: what `DeleteDomain`
+    /// moves out of [`Self::domains`] and `RestoreDomain` moves back. Bounded by
+    /// [`MAX_RESTORABLE_DOMAINS`].
+    pub deleted: BTreeMap<String, DeletedDomain>,
     /// Every operation record, in submission order — the order `ListOperations` sorts.
     pub operations: Vec<OperationRecord>,
     /// The names this registry holds for somebody else — see [`seeded_registrations`].
@@ -220,12 +266,14 @@ pub struct ComAmazonawsRoute53domainsRoute53domainsV20140515State {
     pub registered_elsewhere: BTreeSet<String>,
 }
 
-/// The store a fresh process starts from: no domains of its own, no operation records,
-/// and the registry's standing third-party registrations.
+/// The store a fresh process starts from: no domains of its own, nothing deleted and so
+/// nothing to restore, no operation records, and the registry's standing third-party
+/// registrations.
 impl Default for ComAmazonawsRoute53domainsRoute53domainsV20140515State {
     fn default() -> Self {
         Self {
             domains: BTreeMap::new(),
+            deleted: BTreeMap::new(),
             operations: Vec::new(),
             registered_elsewhere: seeded_registrations(),
         }
@@ -292,6 +340,55 @@ impl ComAmazonawsRoute53domainsRoute53domainsV20140515State {
         operation_id
     }
 
+    /// Keep `domain` restorable as of `now_millis`: the record `DeleteDomain` took out of
+    /// [`Self::domains`] is what a later `RestoreDomain` puts back.
+    ///
+    /// Deleting a name that is already restorable replaces the earlier record: the
+    /// registration deleted last is the one a restoration brings back.
+    ///
+    /// The store is capped at [`MAX_RESTORABLE_DOMAINS`] by dropping the registration
+    /// deleted longest ago, so however many deletions arrive it cannot grow past that.
+    pub fn record_deletion(&mut self, domain: Domain, now_millis: i64) {
+        self.deleted.insert(
+            domain.name.clone(),
+            DeletedDomain {
+                domain,
+                deleted_millis: now_millis,
+            },
+        );
+        while self.deleted.len() > MAX_RESTORABLE_DOMAINS {
+            let oldest = self
+                .deleted
+                .iter()
+                .min_by(|(left_name, left), (right_name, right)| {
+                    left.deleted_millis
+                        .cmp(&right.deleted_millis)
+                        .then_with(|| left_name.cmp(right_name))
+                })
+                .map(|(name, _)| name.clone());
+            match oldest {
+                Some(name) => {
+                    self.deleted.remove(&name);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Whether an operation of type `op_type` for `domain_name` is still `SUBMITTED` —
+    /// the condition the modelled `DuplicateRequest` names: "The request is already in
+    /// progress for the domain."
+    ///
+    /// Asked AFTER [`Self::settle_operations`], so a record whose completion the clock has
+    /// already made due is not read as a request still in progress.
+    pub fn operation_in_progress(&self, domain_name: &str, op_type: &str) -> bool {
+        self.operations.iter().any(|record| {
+            record.status == STATUS_SUBMITTED
+                && record.op_type == op_type
+                && record.domain_name == domain_name
+        })
+    }
+
     /// Materialise every operation completion the clock has already made due.
     ///
     /// This is the one write a reporting operation may perform: the move was owed at
@@ -333,6 +430,21 @@ pub enum DomainNameError {
 /// registrar could ever hold.
 const MAX_LABEL_LEN: usize = 63;
 
+/// The fewest labels a registrable domain name has: the name itself plus the top-level
+/// domain it sits under. A value of one label carries no top-level domain at all, so it
+/// names no domain any registry delegates.
+const MIN_LABELS: usize = 2;
+
+/// Whether `name` carries fewer than the [`MIN_LABELS`] labels a registrable domain name
+/// has, i.e. no top-level domain.
+///
+/// The ONE place that count is taken, so the refusal
+/// ([`invalid_domain_name_message`]) reports exactly the condition
+/// [`resolve_domain_name`] refuses on.
+fn has_too_few_labels(name: &str) -> bool {
+    name.split('.').count() < MIN_LABELS
+}
+
 /// Whether `candidate` is a suffix that a registry delegates names under.
 ///
 /// Asked of the Public Suffix List, which the `psl` crate carries compiled in: a name is
@@ -350,36 +462,54 @@ fn is_public_suffix(candidate: &str) -> bool {
         .is_some_and(|suffix| suffix.is_known() && suffix.as_bytes() == candidate.as_bytes())
 }
 
-/// Resolve a request's `DomainName` to the key the domain store is indexed by.
+/// The registrable suffix of `name`: the longest tail of its labels that is a suffix a
+/// registry delegates names under ([`is_public_suffix`]), or `None` when no tail of it is
+/// one.
 ///
-/// One rule, applied by every operation that takes a `DomainName`:
+/// This is the boundary a registration sits at: `example.com` answers `com`,
+/// `a.b.example.co.uk` answers `co.uk`, and a name under a suffix no registry delegates —
+/// an unassigned label, `invalid`, `localhost` — answers `None`. A value that IS a public
+/// suffix and nothing more (`co.uk`) answers itself, so a caller that needs a label in
+/// front of the suffix checks the lengths.
+///
+/// `psl::suffix` answers the public suffix OF its argument, and `is_known` is what
+/// separates a suffix the list actually carries from its implicit "any unknown single
+/// label" rule.
+pub fn registrable_suffix_of(name: &str) -> Option<&str> {
+    let suffix = psl::suffix(name.as_bytes()).filter(|suffix| suffix.is_known())?;
+    let start = name.len().checked_sub(suffix.as_bytes().len())?;
+    name.get(start..)
+        .filter(|tail| tail.as_bytes().eq_ignore_ascii_case(suffix.as_bytes()))
+}
+
+/// Lower-case `raw` and check it against the NAME SYNTAX the `DomainName` member
+/// documents, without asking whether anybody registers under its suffix.
+///
+/// The syntax half of [`resolve_domain_name`], split out because an operation that takes a
+/// name as the BASIS for names it derives needs the syntax rule without the registrability
+/// rule:
 ///
 /// * domain names are not case sensitive, so the name is lower-cased;
-/// * the name must be non-empty and contain only the characters the `DomainName`
-///   member's documentation allows — letters `a`-`z`, digits `0`-`9`, hyphens that are
-///   neither the first nor the last character of a label, and `.` separating the labels
-///   — otherwise [`DomainNameError::Invalid`];
+/// * the name must be non-empty, carry at least the [`MIN_LABELS`] labels a domain name
+///   has, and contain only the characters the member's documentation allows — letters
+///   `a`-`z`, digits `0`-`9`, hyphens that are neither the first nor the last character of
+///   a label, and `.` separating the labels;
 /// * no label may exceed the 63 octets DNS allows one (RFC 1035 §2.3.4), which every
 ///   registry enforces, and the whole name may not exceed the 255 characters the
-///   `DomainName` member's `@length` allows: either is [`DomainNameError::Invalid`];
-/// * what follows the first label must be a public suffix — see [`is_public_suffix`] —
-///   because that is precisely the level at which a registry accepts a registration. The
-///   `DomainName` member's documentation requires the TLD to be "a TLD that Route 53
-///   supports"; anything that is not a registrable name at all is refused here with
-///   [`DomainNameError::UnsupportedTld`], which is the error the model declares for a
-///   top-level domain Route 53 cannot register under. This also refuses a third-level
-///   name such as `a.b.example.com`, which no registrar sells.
-pub fn resolve_domain_name(raw: &str) -> Result<String, DomainNameError> {
+///   `DomainName` member's `@length` allows.
+///
+/// Anything else is [`DomainNameError::Invalid`]; this never answers
+/// [`DomainNameError::UnsupportedTld`].
+pub fn validate_domain_syntax(raw: &str) -> Result<String, DomainNameError> {
     let name = raw.to_ascii_lowercase();
     if name.is_empty() || name.len() > 255 {
         return Err(DomainNameError::Invalid);
     }
 
-    let labels: Vec<&str> = name.split('.').collect();
-    if labels.len() < 2 {
+    if has_too_few_labels(&name) {
         return Err(DomainNameError::Invalid);
     }
-    for label in &labels {
+    for label in name.split('.') {
         let ok = !label.is_empty()
             && label.len() <= MAX_LABEL_LEN
             && !label.starts_with('-')
@@ -391,8 +521,31 @@ pub fn resolve_domain_name(raw: &str) -> Result<String, DomainNameError> {
             return Err(DomainNameError::Invalid);
         }
     }
+    Ok(name)
+}
 
-    if !is_public_suffix(&labels[1..].join(".")) {
+/// Resolve a request's `DomainName` to the key the domain store is indexed by.
+///
+/// One rule, applied by every operation that takes a `DomainName` as THE DOMAIN it acts
+/// on:
+///
+/// * the value has to be a syntactically well-formed name — see
+///   [`validate_domain_syntax`], which states that half of the rule and reports
+///   [`DomainNameError::Invalid`];
+/// * what follows the first label must be a public suffix — see [`is_public_suffix`] —
+///   because that is precisely the level at which a registry accepts a registration. The
+///   `DomainName` member's documentation requires the TLD to be "a TLD that Route 53
+///   supports"; anything that is not a registrable name at all is refused here with
+///   [`DomainNameError::UnsupportedTld`], which is the error the model declares for a
+///   top-level domain Route 53 cannot register under. This also refuses a third-level
+///   name such as `a.b.example.com`, which no registrar sells.
+///
+/// An operation whose `DomainName` is only the BASIS for names the service derives does
+/// NOT resolve it this way: see [`resolve_suggestion_seed`].
+pub fn resolve_domain_name(raw: &str) -> Result<String, DomainNameError> {
+    let name = validate_domain_syntax(raw)?;
+    let suffix = name.split_once('.').map_or("", |(_, suffix)| suffix);
+    if !is_public_suffix(suffix) {
         return Err(DomainNameError::UnsupportedTld);
     }
     Ok(name)
@@ -431,10 +584,11 @@ pub fn request_problem(problem: &str) -> String {
 ///
 /// A problem the real service has its own sentence for is stated in the request-problem
 /// envelope ([`request_problem`]), naming the part of the name the caller has to change:
-/// a member carrying no name at all, and a LABEL over the longest one DNS gives
-/// ([`MAX_LABEL_LEN`]). Anything else names the member and the rule the value failed, the
-/// way the framework's boundary validator words a refusal, so a caller can fix the request
-/// from the message alone.
+/// a member carrying no name at all, a LABEL over the longest one DNS gives
+/// ([`MAX_LABEL_LEN`]), and a name of fewer labels than a registrable one has
+/// ([`has_too_few_labels`]). Anything else names the member and the rule the value failed,
+/// the way the framework's boundary validator words a refusal, so a caller can fix the
+/// request from the message alone.
 pub fn invalid_domain_name_message(raw: &str) -> String {
     // A value with nothing in it is not a name that broke one of the syntax rules: the
     // member carries no name at all.
@@ -446,6 +600,14 @@ pub fn invalid_domain_name_message(raw: &str) -> String {
     // not what was wrong.
     if let Some(label) = raw.split('.').find(|label| label.len() > MAX_LABEL_LEN) {
         return request_problem(&format!("Domain label too long: [{label}]"));
+    }
+    // A name of a single label is not a name that broke a character rule either: nothing
+    // in it is wrong, it is the top-level domain that is MISSING, which the service says
+    // in its own words rather than in the member-constraint clause. Checked after the
+    // label length, because an over-long label is a part of the value the caller must
+    // change, while the label count asks for a part that is not there at all.
+    if has_too_few_labels(raw) {
+        return request_problem("Give domain name must contain more than 1 label");
     }
     format!(
         "Value '{raw}' at 'domainName' failed to satisfy constraint: Member must be a \

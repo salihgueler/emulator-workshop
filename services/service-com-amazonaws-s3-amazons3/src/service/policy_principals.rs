@@ -17,7 +17,10 @@
 //!
 //! * an IAM USER or ROLE of this account that the account does not hold — the two IAM
 //!   entities a resource policy grants to by name, each read under its own entity type
-//!   ([`::service_common::iam_role::user_name`], [`::service_common::iam_role::role_name`]);
+//!   ([`::service_common::iam_role::user_name`], [`::service_common::iam_role::role_name`])
+//!   and resolved the way IAM's own role report resolves it, so a role the owning SERVICE
+//!   keeps provisioned (a service-linked role) is an identity that exists even though no
+//!   caller created it;
 //! * an IAM GROUP, whatever the account holds under that name: "you cannot identify a user
 //!   group as a `Principal` in a policy (such as a resource-based policy) because groups
 //!   relate to permissions, not authentication" (IAM User Guide, *IAM identities*), so a group
@@ -41,12 +44,30 @@
 //! to be grounded in what that store holds.
 //!
 //! WHICH values a document names is the document reading
-//! ([`crate::state::policy_principals`]); this module is only where those values meet the
-//! records that resolve them.
+//! ([`crate::state::policy_principals`]); the FORM those values have to be written in is the
+//! policy language's ([`crate::state::unreadable_principal`], the shared reading); this
+//! module is where both meet the records that resolve them
+//! ([`ungrantable_principal`], the one question `PutBucketPolicy` asks).
 
 #[cfg(not(target_family = "wasm"))] // WASM SPIKE
 use ::service_com_amazonaws_cloudfront_cloudfront2020_05_31::state as cloudfront_store;
 use ::service_com_amazonaws_sts_awssecuritytokenservicev20110615::state as sts_store;
+
+/// The first principal of `policy` the account cannot GRANT TO: one written in no form that
+/// names a principal, or one whose form names an identity the account does not hold.
+///
+/// Both are the same refusal on the wire (`MalformedPolicy` with `Invalid principal in
+/// policy`) and both are questions about the document's `Principal` elements, so the two
+/// readings are composed here rather than in the handler: the FORM first
+/// ([`crate::state::unreadable_principal`]), because it needs no store, and then the
+/// resolution below.
+#[must_use]
+pub fn ungrantable_principal<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    policy: &str,
+) -> Option<String> {
+    crate::state::unreadable_principal(policy).or_else(|| unresolvable_principal(engine, policy))
+}
 
 /// The first principal of `policy` the account cannot resolve as a grantee, or `None` when
 /// every value it names resolves (see the module docs).
@@ -103,6 +124,12 @@ fn unresolvable<Eng: Send + Sync + 'static>(engine: &Eng, principal: &str) -> bo
 /// Every answer here rests on IAM's own records, so an engine carrying NO IAM store resolves
 /// every value — the group clause included: with nothing to ask, there is nothing to ground a
 /// refusal in, which is the order the module docs state.
+///
+/// A ROLE is resolved through IAM's own reading of which roles the account has
+/// (`holds_role_arn`): the records it created AND the record the owning service keeps
+/// provisioned under a published service-linked role name — the same role IAM's role report
+/// answers. A grant to such a role is a grant to an identity that exists, so refusing it
+/// would refuse the documents AWS's own services publish for their report and log delivery.
 fn unresolvable_iam_identity<Eng: Send + Sync + 'static>(engine: &Eng, principal: &str) -> bool {
     let names_a_group = ::service_common::iam_role::group_name(principal).is_some();
     let names_a_user = ::service_common::iam_role::user_name(principal).is_some();
@@ -120,5 +147,5 @@ fn unresolvable_iam_identity<Eng: Send + Sync + 'static>(engine: &Eng, principal
     if names_a_user {
         return !store.users.values().any(|user| user.arn == principal);
     }
-    !store.roles.values().any(|role| role.arn == principal)
+    !store.holds_role_arn(principal)
 }

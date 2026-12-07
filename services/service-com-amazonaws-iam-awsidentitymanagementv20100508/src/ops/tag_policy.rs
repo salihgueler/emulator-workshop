@@ -225,9 +225,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // every operation taking a `Tags` list shares with `CreatePolicy` — a key carrying
         // the prefix AWS reserves and a list naming one key twice are both an "invalid …
         // value … supplied for an input parameter".
-        if let Some(refusal) =
-            crate::state::supplied_tag_refusal(input.tags.iter().map(|tag| tag.key.as_str()))
-        {
+        if let Some(refusal) = crate::state::supplied_tag_refusal(
+            crate::state::TagListTarget::Resource,
+            input.tags.iter().map(|tag| tag.key.as_str()),
+        ) {
             return Err(TagPolicyErrorModeled::InvalidInputException(
                 InvalidInputException {
                     message: Some(refusal.to_string()),
@@ -295,7 +296,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // it is taken against, are the one shared rule in `crate::state`. Nothing is
         // stored when the bound is passed: "if you exceed the allowed maximum number
         // of tags, then the entire request fails".
-        let Some(merged) = crate::state::merge_tags(held.policy.tags.as_ref(), input.tags) else {
+        let Some(merged) = crate::state::merge_tags(
+            crate::state::TagListTarget::Resource,
+            held.policy.tags.as_ref(),
+            input.tags,
+        ) else {
             return Err(TagPolicyErrorModeled::LimitExceededException(
                 LimitExceededException {
                     message: Some(crate::state::TAG_LIMIT_EXCEEDED_MESSAGE.to_string()),

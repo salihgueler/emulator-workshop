@@ -24,9 +24,12 @@
 //! The write the resolver asked for carries the version the caller believes is current (the
 //! request object's own [`VERSION_ATTRIBUTE`]). Where the resolver's `syncConfig` asks for
 //! version-based detection ("`VERSION`: Detect conflicts based on object versions",
-//! `SyncConfig$conflictDetection`), that value has to equal the stored one for the write to be
-//! applied; where it does not, the write is a CONFLICT and what becomes of it is the
-//! `conflictHandler` the resolver names (`SyncConfig$conflictHandler`):
+//! `SyncConfig$conflictDetection`), the row the write was built from has to still be the row the
+//! key holds for the write to be applied ([`conflicts`]): a put CREATES the item, so a key that
+//! already holds a row is a conflict unless the request stated grounds of its own to be refused
+//! on, and an update and a delete change the row the caller read, so the version that row carried
+//! has to be the stored one. Where it is not, the write is a CONFLICT and what becomes of it is
+//! the `conflictHandler` the resolver names (`SyncConfig$conflictHandler`):
 //!
 //! * `OPTIMISTIC_CONCURRENCY` — "Resolve conflicts by rejecting mutations when versions don't
 //!   match the latest version at the server", and so does a resolver naming `NONE` or naming no
@@ -35,7 +38,8 @@
 //!   caller needs to build the write it retries with;
 //! * `AUTOMERGE` — "Resolve conflicts with the Automerge conflict resolution strategy": the
 //!   write is merged into the stored row without asking anyone ([`automerged`]) and the merged
-//!   row is written as the item's next version;
+//!   row is written as the item's next version — except a conflicting DELETE, which has no
+//!   change to compose into that row and is rejected like any unresolved conflict;
 //! * `LAMBDA` — "Resolve conflicts with an Lambda function supplied in the
 //!   `LambdaConflictHandlerConfig`": that function is INVOKED with the row as it stands and the
 //!   row the write would make, and its answer decides — a resolved item is written as the next
@@ -61,7 +65,7 @@ pub const LAST_CHANGED_AT_ATTRIBUTE: &str = "_lastChangedAt";
 /// The attribute marking the row a versioned delete left behind, and the one saying when that
 /// row may be reaped.
 const DELETED_ATTRIBUTE: &str = "_deleted";
-const TTL_ATTRIBUTE: &str = "_ttl";
+pub(super) const TTL_ATTRIBUTE: &str = "_ttl";
 
 /// The version the write that CREATES an item stamps, and how much each accepted write after it
 /// advances the version by.
@@ -113,13 +117,16 @@ const REMOVE_ACTION: &str = "REMOVE";
 
 /// The prefix the placeholders of this module's own update expressions carry, so no name or
 /// value a request object states can collide with them.
-const PLACEHOLDER_PREFIX: &str = "appsyncSystem";
+///
+/// `pub(super)`: the term a delta sync adds to the selection it reads the changed rows with
+/// names the same attribute under a placeholder of the same family.
+pub(super) const PLACEHOLDER_PREFIX: &str = "appsyncSystem";
 
 /// How many seconds a minute of a retention window is, and how many milliseconds a second is:
 /// the window is stated in minutes and the reaping marker is an epoch-SECOND stamp, while the
 /// write's own stamp is in milliseconds.
-const SECONDS_PER_MINUTE: i64 = 60;
-const MILLIS_PER_SECOND: i64 = 1_000;
+pub(super) const SECONDS_PER_MINUTE: i64 = 60;
+pub(super) const MILLIS_PER_SECOND: i64 = 1_000;
 
 /// How deep into a row a merge composes: "attribute values can be nested up to 32 levels deep"
 /// (Amazon DynamoDB's item limits), so a value nested deeper than an item may be is one no merge
@@ -197,13 +204,58 @@ impl Syncing<'_> {
     /// Whether this resolver asks for the version comparison: only the value naming it does, so
     /// a resolver carrying no sync configuration compares nothing and its writes are applied as
     /// they stand.
-    ///
-    /// What is compared is the version the REQUEST OBJECT states against the stored one, so a
-    /// request that states none makes no claim about the version it read: there is nothing to
-    /// detect a conflict against, and such a write is applied and advances the version like any
-    /// other accepted one.
     fn detects_versions(&self) -> bool {
         self.detection == Some(VERSION_DETECTION)
+    }
+}
+
+/// Whether `attribute` is one of the attributes AppSync itself owns on the rows of a versioned
+/// data source, rather than a value the caller wrote.
+///
+/// What a row carries for one of these is stamped by the write that left the row
+/// ([`stamped`]), so it is not part of the item a caller compares its own write against
+/// ([`super::conditional`]).
+pub(super) fn system_attribute(attribute: &str) -> bool {
+    matches!(
+        attribute,
+        VERSION_ATTRIBUTE | LAST_CHANGED_AT_ATTRIBUTE | DELETED_ATTRIBUTE | TTL_ATTRIBUTE
+    )
+}
+
+/// Whether `item` is the TOMBSTONE a versioned delete left rather than a row that is there: a
+/// client reads such a row as an item that has been removed.
+pub(super) fn tombstoned(item: &Json) -> bool {
+    item.get(DELETED_ATTRIBUTE)
+        .and_then(|marked| marked.get(BOOLEAN))
+        .and_then(Json::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether the write `asked` for CONFLICTS with the row `held` the key already holds.
+///
+/// What a conflict is follows from what each write does to that row:
+///
+/// * a `PutItem` CREATES the item — it carries the whole row to write rather than a change to
+///   one — so a key that already holds a row is a conflict whatever version the request states:
+///   the row that is there is not one this write was built from, and the caller has to be shown
+///   it before it can write again. A request that states a CONDITION of its own has named the
+///   grounds its write is to be refused on, and those grounds are weighed by the service whose
+///   expression language they are written in ([`carry_condition`]), so the call is made and its
+///   refusal is reported as that service worded it — but the version such a request states is
+///   still a claim about the row that is there, and it is compared like any other;
+/// * an `UpdateItem` and a `DeleteItem` CHANGE the row the caller read, and the version that
+///   row carried is what the request states ([`stated_version`]): the write is applied where
+///   that version is the stored one and conflicts where it is not. A request stating no version
+///   makes no claim about the row it read, so there is nothing to compare and the write is
+///   applied like any other.
+fn conflicts(asked: &Asked<'_>, held: &Json) -> bool {
+    let states_another_version = || {
+        stated_version(asked.requested)
+            .is_some_and(|stated| stated != version_held(held).unwrap_or_default())
+    };
+    match asked.write {
+        Write::Put if asked.body.get(CONDITION_EXPRESSION_INPUT).is_none() => true,
+        Write::Put | Write::Update | Write::Delete => states_another_version(),
     }
 }
 
@@ -247,6 +299,18 @@ pub async fn written(
     asked: &Asked<'_>,
 ) -> Result<Json, Refused> {
     let key = wire_values(&object(asked.requested, KEY_MEMBER).map_err(Refused::request)?);
+    // The write TAKES A TURN on the item it addresses, held for the whole read-compare-write:
+    // the version this write stamps is the one after the version it reads, so a write that read
+    // the same version as another would stamp the same one and discard it
+    // ([`crate::state::versioned_writes`]). Every write of one item is therefore compared
+    // against what the write before it left and advances the version exactly once.
+    let turn = {
+        let mut store = context.state.lock();
+        store
+            .versioned_writes
+            .turn(asked.region, asked.table, &key)
+    };
+    let _writing = turn.lock().await;
     let held = stored(context, asked, &key).await?;
     // A delete of a row that is not there removes nothing and leaves no tombstone: there is no
     // version to advance and nothing for a client to sync, so the call is made as it stands.
@@ -263,10 +327,8 @@ pub async fn written(
         }
         return applied(context, source, asked, &key, None).await;
     };
-    let stated = stated_version(asked.requested);
-    let mismatched = sync.detects_versions()
-        && stated.is_some_and(|stated| stated != version_held(&held).unwrap_or_default());
-    if !mismatched {
+    let conflicted = sync.detects_versions() && conflicts(asked, &held);
+    if !conflicted {
         return applied(context, source, asked, &key, Some(&held)).await;
     }
     let handler = sync.handler.unwrap_or_default();
@@ -291,11 +353,26 @@ pub async fn written(
                 deleted: tombstone,
                 retained: retention(source),
             };
+            // A removal whose retention window is none leaves no tombstone in the base table
+            // either: the row is removed outright, as every versioned delete of such a data
+            // source is ([`removed`]).
+            if tombstone && stamp.retained.is_none() {
+                let removal = json!({
+                    TABLE_NAME_INPUT: asked.table,
+                    KEY_INPUT: key.clone(),
+                    RETURN_VALUES_INPUT: ALL_OLD,
+                });
+                let asked = Asked {
+                    body: &removal,
+                    ..*asked
+                };
+                return removed(context, source, &asked, &key, &stamp, Some(&held)).await;
+            }
             // The row a STRATEGY composed is written under no condition of the request's own:
             // the condition the caller stated is the one its own write was to be refused on
             // (`attribute_not_exists` of a row it believed absent, say), and the conflict it is
             // being resolved from is proof that write is not the one being made.
-            put(context, asked, row, &key, &stamp, None).await
+            put(context, source, asked, row, &key, &stamp, None).await
         }
     }
 }
@@ -349,7 +426,7 @@ async fn applied(
                 .and_then(Json::as_object)
                 .cloned()
                 .unwrap_or_default();
-            put(context, asked, item, key, &stamp, Some(asked.body)).await
+            put(context, source, asked, item, key, &stamp, Some(asked.body)).await
         }
         // The update is the resolver's own — its expression, its condition and its values — so
         // DynamoDB applies it, and the system attributes are stamped once it has: a write that
@@ -365,18 +442,100 @@ async fn applied(
             let stamped = system_update(asked.table, key, &stamp, None);
             let answered =
                 called(context, asked.region, Call::UpdateItem.target(), &stamped).await?;
-            Ok(plain_member(&answered, ATTRIBUTES_OUTPUT))
+            let row = answered.get(ATTRIBUTES_OUTPUT).cloned().unwrap_or(Json::Null);
+            logged(context, source, asked, key, &row, &stamp).await?;
+            Ok(plain_value(&row))
         }
-        // A versioned delete leaves the row behind as a tombstone, so what it makes is an
-        // update: the deletion marker, the advanced version and the reaping marker, under the
-        // condition the request stated for the delete it asked for.
+        // A versioned delete leaves the row behind as a tombstone for as long as the data
+        // source's retention window keeps it, so what it makes is an update: the deletion
+        // marker, the advanced version and the reaping marker, under the condition the request
+        // stated for the delete it asked for. A window of NO minutes keeps the row for no time
+        // at all, so there is no tombstone to write and the row is removed from the base table
+        // outright ([`removed`]).
         Write::Delete => {
+            if stamp.retained.is_none() {
+                return removed(context, source, asked, key, &stamp, held).await;
+            }
             let tombstone = system_update(asked.table, key, &stamp, Some(asked.body));
             let answered =
                 called(context, asked.region, Call::UpdateItem.target(), &tombstone).await?;
-            Ok(plain_member(&answered, ATTRIBUTES_OUTPUT))
+            let row = answered.get(ATTRIBUTES_OUTPUT).cloned().unwrap_or(Json::Null);
+            logged(context, source, asked, key, &row, &stamp).await?;
+            Ok(plain_value(&row))
         }
     }
+}
+
+/// Remove the row a versioned delete addresses from the BASE table and answer what the removal
+/// came to: the row as it stood, carrying the markers the change stamped — the version it
+/// advanced to, when it happened and that the item is deleted.
+///
+/// The row is removed rather than kept because "the number of minutes that an Item is stored in
+/// the data source" (`DeltaSyncConfig$baseTableTTL`) is none: a client that syncs changes reads
+/// the removal from the delta table, so nothing of it has to stay in the base table.
+///
+/// The removal is made under the CONDITION the request stated, as the write it asked for was.
+async fn removed(
+    context: &PlaneContext,
+    source: &Configured<'_>,
+    asked: &Asked<'_>,
+    key: &Json,
+    stamp: &Stamp,
+    held: Option<&Json>,
+) -> Result<Json, Refused> {
+    let answered = called(
+        context,
+        asked.region,
+        Call::DeleteItem.target(),
+        asked.body,
+    )
+    .await?;
+    let mut row = answered
+        .get(ATTRIBUTES_OUTPUT)
+        .and_then(Json::as_object)
+        .cloned()
+        .or_else(|| held.and_then(Json::as_object).cloned())
+        .unwrap_or_default();
+    for (attribute, value) in stamped(stamp) {
+        row.insert(attribute.to_string(), value);
+    }
+    let row = Json::Object(row);
+    logged(context, source, asked, key, &row, stamp).await?;
+    Ok(plain_value(&row))
+}
+
+/// Log the change `row` is the result of to the data source's delta sync table, where it
+/// configures one ([`super::delta_sync`]).
+///
+/// Every accepted write of a versioned data source is logged, whatever call made it: a client
+/// that syncs its copy of the data reads the changes from that log, so a change missing from it
+/// is a change no such client ever sees.
+///
+/// The log is appended AFTER the base table has taken the change, because what is logged is the
+/// row that write left. A log that could not be appended to — a delta table that is not there,
+/// or one the data source may not write — is therefore reported to the field as the refusal that
+/// service answered, with the base row already written: the change IS in the table and is not in
+/// the log, and a client told the mutation succeeded would sync past a change it never sees. The
+/// refusal names the table that could not be written, so what is wrong is the configuration the
+/// data source carries rather than the write the caller made.
+async fn logged(
+    context: &PlaneContext,
+    source: &Configured<'_>,
+    asked: &Asked<'_>,
+    key: &Json,
+    row: &Json,
+    stamp: &Stamp,
+) -> Result<(), Refused> {
+    super::delta_sync::appended(
+        context,
+        source,
+        asked,
+        key,
+        row,
+        stamp.changed_at,
+        stamp.version,
+    )
+    .await
 }
 
 /// How long the row a versioned delete leaves behind is retained, in minutes, or `None` where
@@ -399,6 +558,7 @@ fn retention(source: &Configured<'_>) -> Option<i64> {
 /// `carried` is the call whose CONDITION travels with this write ([`carry_condition`]).
 async fn put(
     context: &PlaneContext,
+    source: &Configured<'_>,
     asked: &Asked<'_>,
     item: JsonMap<String, Json>,
     key: &Json,
@@ -431,6 +591,7 @@ async fn put(
         &Json::Object(input),
     )
     .await?;
+    logged(context, source, asked, key, &item, stamp).await?;
     Ok(plain_value(&item))
 }
 
@@ -572,20 +733,27 @@ fn restoring_put(table: &str, held: &Json) -> Json {
 
 /// What AUTOMERGE makes of this conflict.
 ///
-/// The strategy merges the two rows rather than asking anyone, so it never rejects a write it has
-/// a row for: the merged row is written as the item's next version. The row a conflicting DELETE
-/// would make is the stored row MARKED deleted ([`intended`]), so merging it in adds that marker
-/// and the removal goes through as the next version, which is the same reading as for every other
-/// write — what the server holds for an attribute both rows carry stands, and what the write adds
-/// is added.
+/// The strategy MERGES the two rows rather than asking anyone, so it never rejects a write whose
+/// change it can compose into the row at the server: the merged row is written as the item's next
+/// version — what the server holds for an attribute both rows carry stands, and what the write
+/// adds is added.
+///
+/// A conflicting DELETE is the one write it cannot resolve: a removal is no change to an
+/// attribute of the row, so there is nothing to compose into the row at the server, and the row
+/// the caller believed it was removing is not the row that is there. Nothing is written — no
+/// tombstone either — and the conflict is reported unresolved, which is what lets the caller
+/// decide the removal again against the row as it now stands.
 fn automerge(write: Write, held: &Json, intended: &Json) -> Decided {
+    if write == Write::Delete {
+        return Decided::Reject;
+    }
     let held = held.as_object().cloned().unwrap_or_default();
     let Some(incoming) = intended.as_object() else {
         return Decided::Reject;
     };
     Decided::Write {
         row: automerged(&held, incoming, 0),
-        tombstone: write == Write::Delete,
+        tombstone: false,
     }
 }
 
@@ -848,14 +1016,18 @@ fn whole_attribute(count: i64) -> Json {
 
 /// When the tombstone written at `changed_at` may be reaped: DynamoDB's own expiry stamp is in
 /// epoch SECONDS, and the window is stated in minutes.
-fn reaped_at(changed_at: i64, minutes: i64) -> i64 {
+pub(super) fn reaped_at(changed_at: i64, minutes: i64) -> i64 {
     changed_at
         .saturating_div(MILLIS_PER_SECOND)
         .saturating_add(minutes.saturating_mul(SECONDS_PER_MINUTE))
 }
 
 /// This write's own time, in epoch milliseconds.
-fn now_millis() -> i64 {
+///
+/// `pub(super)`: the moment a delta sync STARTED is read in the same units, because that is the
+/// moment a client carries into its next sync as `lastSync` and compares against this very
+/// attribute ([`LAST_CHANGED_AT_ATTRIBUTE`]).
+pub(super) fn now_millis() -> i64 {
     ::std::time::SystemTime::now()
         .duration_since(::std::time::UNIX_EPOCH)
         .ok()
@@ -886,6 +1058,7 @@ mod tests {
             ("a read", Call::GetItem, None),
             ("a query", Call::Query, None),
             ("a scan", Call::Scan, None),
+            ("a delta sync", Call::Sync, None),
             ("a read batch", Call::BatchGetItem, None),
             ("a write batch", Call::BatchPutItem, None),
             ("a delete batch", Call::BatchDeleteItem, None),

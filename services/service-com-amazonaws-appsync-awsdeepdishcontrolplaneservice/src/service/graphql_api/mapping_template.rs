@@ -19,12 +19,14 @@
 //! * REFERENCES (`$context.identity`, `${ctx.args.id}`, `$!{ctx.result}`), which name a
 //!   value of the template's own context, walk into it by member and index, and call the
 //!   `Map`, `List` and `String` methods of the language on it ([`values`]);
-//! * the `$util` HELPERS the resolver reference publishes ([`utilities`]), `$util.toJson`
-//!   and the `$util.error` that refuses a field among them;
+//! * the `$util` HELPERS the resolver reference publishes ([`utilities`]), `$util.toJson`,
+//!   the `$util.log` lines a run reports and the `$util.error` that refuses a field among
+//!   them;
 //! * the DIRECTIVES that make it a template rather than a document: `#set`, `#if` /
-//!   `#elseif` / `#else` / `#end`, `#foreach` / `#end` with `$foreach` and `$velocityCount`,
-//!   `#break`, `#stop`, the `##` and `#* … *#` comments and the `#[[ … ]]#` block that is
-//!   written out unparsed.
+//!   `#elseif` / `#else` / `#end`, `#foreach` / `#end` with `$foreach` and `$velocityCount`
+//!   — over a list, a map, or the `[from..to]` RANGE a loop counts through — `#break`,
+//!   `#stop`, the `#return` that ends an evaluation where it stands, the `##` and
+//!   `#* … *#` comments and the `#[[ … ]]#` block that is written out unparsed.
 //!
 //! Every run is bounded in host code the template cannot reach — how long it may run (the
 //! budget its caller hands it, [`MAX_RUN`] at most), how many steps it may take
@@ -41,10 +43,25 @@
 //!
 //! A template that asks for something this does not implement — a method, a helper — is a
 //! FAULT naming it, so the field is reported as one that did not resolve rather than
-//! answered with a value nothing computed.
+//! answered with a value nothing computed. So is text that does not PARSE, which is reported
+//! as the diagnostic the Velocity parser states for it ([`parse_diagnostic`]).
+//!
+//! AppSync's own PROCESSING LIMIT on an evaluation is not one of those host guards: how many
+//! `#foreach` passes one evaluation performs ([`MAX_ITERATIONS`]) is a service limit, so the
+//! pass that would exceed it is not run and the evaluation states the service's own sentence
+//! for a limit it exceeded ([`PROCESSING_LIMIT`]).
 
 pub mod utilities;
 pub mod values;
+
+/// The `$util.list` and `$util.map` helper families: the collection half of the `$util`
+/// library the registry in [`utilities`] dispatches to.
+pub mod collections;
+/// The `$util.str` and `$util.math` helper families: the scalar half of that library.
+pub mod strings_math;
+/// The `$util.transform` helper family, which builds the DynamoDB expression document a
+/// filter a caller stated comes to.
+pub mod transform;
 
 #[cfg(test)]
 mod tests;
@@ -55,6 +72,15 @@ use ::serde_json::{Map as JsonMap, Value as Json};
 
 pub use utilities::Raised;
 
+// The two names ONE value of a resolver context is read under, and how many lines a run may
+// log and how long one line may be: stated once for this service
+// (`crate::ops::evaluate_code::appsync_js`), so the two languages this sandbox evaluates read
+// one context and bound one log list the same way.
+use crate::ops::evaluate_code::appsync_js::{
+    boundary_at_or_below, ARGUMENTS_MEMBER, ARGUMENTS_SHORT_MEMBER, MAX_LOG_ENTRIES,
+    MAX_LOG_ENTRY_BYTES,
+};
+
 /// How much TEMPLATE this evaluates: the longest a stored one can be — `MappingTemplate` is
 /// `@length 1..65536` (`smithy_query(query="shape",shape="MappingTemplate")`), which is what
 /// the write path refuses a longer one against. Stated here too, because what parses
@@ -64,6 +90,14 @@ const MAX_TEMPLATE_BYTES: usize = 65_536;
 /// How many steps one evaluation may take: a reference resolved, an expression evaluated or
 /// one pass of a loop body. An emulator resource guard, not an AWS quota.
 const MAX_STEPS: usize = 100_000;
+
+/// How many `#foreach` passes one evaluation may perform. AppSync's own PROCESSING LIMIT on a
+/// mapping template, published with its resolver mapping-template quotas as the maximum number
+/// of iterations of a `#foreach` an evaluation performs — a service limit rather than one of
+/// the host guards beside it, so the pass that would exceed it is not run and the evaluation is
+/// reported as one that exceeded a processing limit ([`PROCESSING_LIMIT`]) rather than as a
+/// template this endpoint could not read.
+const MAX_ITERATIONS: usize = 1_000;
 
 /// How long one evaluation may run, whatever it spends its steps on, and the longest budget
 /// a caller may give one. The evaluation is synchronous host work, so nothing outside it can
@@ -96,15 +130,32 @@ const BYTES_PER_STEP: usize = 64;
 const MAX_OUTPUT_BYTES: usize = 1 << 20;
 
 /// What evaluating one template came to.
+///
+/// A template that RAISED is one of these too, not a fault: `$util.error` and
+/// `$util.unauthorized` are what a template refuses with, and the run that reached one still
+/// left a stash behind, still wrote whatever lines it logged and still appended whatever
+/// errors it appended before it — so every caller reads what the run left whichever way it
+/// ended. Only text this cannot evaluate at all is a [`Fault`].
 #[derive(Debug, Clone)]
 pub struct Evaluation {
-    /// The rendered text.
+    /// The rendered text — or, for a run an early `#return` ended with a value of its own,
+    /// that value as the text it renders to.
     pub text: String,
     /// The context as the template left it, which is what carries the `stash` on to the
     /// next step of the resolution.
     pub context: Json,
     /// The errors `$util.appendError` appended, which do not stop an evaluation.
     pub appended: Vec<Raised>,
+    /// The lines `$util.log.info` and `$util.log.error` wrote, in the order the run wrote
+    /// them.
+    pub logs: Vec<String>,
+    /// The error the template RAISED, for a run one ended: `$util.error`, or the refusal
+    /// `$util.unauthorized` states. Boxed, because what a raise carries is far larger than
+    /// the rest of this answer.
+    pub raised: Option<Box<Raised>>,
+    /// Whether an early `#return` ended the run rather than the end of the template — a run
+    /// that was CUT SHORT, which is reported differently from one that ran through.
+    pub returned_early: bool,
 }
 
 /// Why an evaluation produced no text.
@@ -131,7 +182,8 @@ impl Fault {
 }
 
 /// Evaluate `template` over `context` — the `$context` (`$ctx`) a resolver reads — and
-/// answer the text it rendered.
+/// answer the text it rendered, the state the run left behind, and the error it raised where
+/// it raised one.
 ///
 /// `budget` is how long this run may take, capped at [`MAX_RUN`]: the caller holds the
 /// request's own remaining time, so the templates of one request cannot add up past it.
@@ -141,26 +193,43 @@ pub fn evaluate(template: &str, context: &Json, budget: ::std::time::Duration) -
             "{TOO_LONG_A_TEMPLATE} {MAX_TEMPLATE_BYTES} bytes."
         )));
     }
-    let nodes = parse(template).map_err(Fault::Fault)?;
+    let nodes = parse_with_diagnosis(template)
+        .map_err(|failure| Fault::Fault(parse_diagnostic(template, &failure)))?;
     let mut env = JsonMap::new();
     env.insert(CONTEXT_KEY.to_string(), context.clone());
     let mut run = Run {
         env,
         out: String::new(),
         steps: 0,
+        iterations: 0,
         started: ::std::time::Instant::now(),
         budget: budget.min(MAX_RUN),
         appended: Vec::new(),
+        logs: Vec::new(),
+        returned: None,
     };
-    run.block(&nodes)?;
+    // A RAISE is an answer about the template, so the run it ended is reported with
+    // everything it left behind; anything else that stopped the run is text this cannot
+    // evaluate at all.
+    let (raised, flow) = match run.block(&nodes) {
+        Ok(flow) => (None, flow),
+        Err(Fault::Raised(raised)) => (Some(raised), Flow::Stop),
+        Err(fault) => return Err(fault),
+    };
+    let returned_early = flow == Flow::Return;
     Ok(Evaluation {
         context: run
             .env
             .get(CONTEXT_KEY)
             .cloned()
             .unwrap_or(Json::Object(JsonMap::new())),
-        text: run.out,
+        // "#return(data)" ends the evaluation with the value it names as the template's own
+        // result; one naming no value ends it with the text rendered up to that point.
+        text: run.returned.unwrap_or(run.out),
         appended: run.appended,
+        logs: run.logs,
+        raised,
+        returned_early,
     })
 }
 
@@ -198,6 +267,39 @@ enum Flow {
     Continue,
     Break,
     Stop,
+    /// An early `#return` ended the whole evaluation, which is a run CUT SHORT rather than
+    /// one that reached the end of its template.
+    Return,
+}
+
+/// What one `#foreach` iterates: the elements of a value, or a RANGE counted through.
+enum Iterated {
+    /// The elements the value the loop is written over came to, which this evaluation holds.
+    Values(Vec<Json>),
+    /// The whole numbers a literal range counts through, in the order its ends were written:
+    /// held as the two ENDS rather than as the list of them, so the passes a loop never
+    /// performs cost nothing and the elements it never reaches are never computed.
+    Counted { first: i64, last: i64 },
+}
+
+impl Iterated {
+    /// How many passes a loop over this performs.
+    fn len(&self) -> usize {
+        match self {
+            Self::Values(values) => values.len(),
+            Self::Counted { first, last } => values::range_length(*first, *last),
+        }
+    }
+
+    /// The element one pass binds the loop's variable to.
+    fn element(&self, index: usize) -> Json {
+        match self {
+            Self::Values(values) => values.get(index).cloned().unwrap_or(Json::Null),
+            Self::Counted { first, last } => {
+                values::range_element(*first, *last, index).unwrap_or(Json::Null)
+            }
+        }
+    }
 }
 
 /// One evaluation: the variables it holds, the text it has produced, and the bounds it is
@@ -206,17 +308,41 @@ struct Run {
     env: JsonMap<String, Json>,
     out: String,
     steps: usize,
+    /// How many `#foreach` passes this evaluation has performed, which
+    /// [`MAX_ITERATIONS`] bounds.
+    iterations: usize,
     /// When this evaluation began, which is what its budget is measured from.
     started: ::std::time::Instant,
     /// How long this evaluation may run, at most [`MAX_RUN`].
     budget: ::std::time::Duration,
     appended: Vec<Raised>,
+    /// The lines `$util.log.info` / `$util.log.error` wrote, under [`MAX_LOG_ENTRIES`].
+    logs: Vec<String>,
+    /// The value an early `#return` named, as the text it renders to, which is the whole
+    /// result of a run that reached one.
+    returned: Option<String>,
 }
 
 impl Run {
     /// Charge one step against this run's budget, and against its clock.
     fn charge(&mut self) -> Result<(), Fault> {
         self.charge_steps(1)
+    }
+
+    /// Charge one `#foreach` pass against the ITERATIONS one evaluation performs
+    /// ([`MAX_ITERATIONS`]), and refuse the pass that would take it past them.
+    ///
+    /// This is AppSync's own processing limit rather than one of the host guards beside it, so
+    /// what it states is the service's sentence for a limit an evaluation exceeded
+    /// ([`PROCESSING_LIMIT`]) — reported to the caller the way every other answer about the
+    /// template is, through the response's `error` member
+    /// (`crate::ops::evaluate_mapping_template`).
+    fn iteration(&mut self) -> Result<(), Fault> {
+        self.iterations = self.iterations.saturating_add(1);
+        if self.iterations > MAX_ITERATIONS {
+            return Err(Fault::Fault(PROCESSING_LIMIT.to_string()));
+        }
+        Ok(())
     }
 
     /// Charge `steps` of them at once — what copying a value costs, by the byte
@@ -322,11 +448,21 @@ impl Run {
                     }
                 }
                 Node::ForEach { name, over, body } => match self.iterate(name, over, body)? {
-                    Flow::Stop => return Ok(Flow::Stop),
+                    ended @ (Flow::Stop | Flow::Return) => return Ok(ended),
                     _ => continue,
                 },
                 Node::Break => return Ok(Flow::Break),
                 Node::Stop => return Ok(Flow::Stop),
+                // `#return(data)` ends the evaluation AT this point and makes the value it
+                // names the template's own result; `#return` with no value ends it with what
+                // the template has rendered so far. Either way nothing after it runs.
+                Node::Return(value) => {
+                    if let Some(expression) = value {
+                        let produced = self.expr(expression)?;
+                        self.returned = Some(values::rendered(&produced));
+                    }
+                    return Ok(Flow::Return);
+                }
             }
         }
         Ok(Flow::Continue)
@@ -335,26 +471,23 @@ impl Run {
     /// One `#foreach`: each element of the value, under the loop's own variable and beside
     /// the `$foreach` and `$velocityCount` the body reads.
     fn iterate(&mut self, name: &str, over: &Expr, body: &[Node]) -> Result<Flow, Fault> {
-        let elements = match self.expr(over)? {
-            Json::Array(list) => list,
-            Json::Object(map) => map.values().cloned().collect(),
-            Json::Null => Vec::new(),
-            single => vec![single],
-        };
+        let iterated = self.iterated(over)?;
+        let total = iterated.len();
         let held = self.env.get(name).cloned();
         let held_loop = self.env.get(FOREACH_VARIABLE).cloned();
         let held_count = self.env.get(COUNT_VARIABLE).cloned();
         let mut flow = Flow::Continue;
-        for (index, element) in elements.iter().enumerate() {
+        for index in 0..total {
+            self.iteration()?;
             self.charge()?;
-            self.env.insert(name.to_string(), element.clone());
+            self.env.insert(name.to_string(), iterated.element(index));
             let count = index.saturating_add(1);
             self.env.insert(
                 FOREACH_VARIABLE.to_string(),
                 ::serde_json::json!({
                     "index": index,
                     "count": count,
-                    "hasNext": count < elements.len(),
+                    "hasNext": count < total,
                 }),
             );
             self.env
@@ -362,8 +495,8 @@ impl Run {
             match self.block(body)? {
                 Flow::Continue => {}
                 Flow::Break => break,
-                Flow::Stop => {
-                    flow = Flow::Stop;
+                ended @ (Flow::Stop | Flow::Return) => {
+                    flow = ended;
                     break;
                 }
             }
@@ -381,6 +514,33 @@ impl Run {
             };
         }
         Ok(flow)
+    }
+
+    /// What one `#foreach` iterates: the elements the value it is written over came to, or the
+    /// whole numbers a literal RANGE counts through.
+    ///
+    /// A range is COUNTED THROUGH rather than built, because the passes of a loop are charged
+    /// against the service's processing limit as they run ([`Run::iteration`]): a loop written
+    /// over a range longer than that limit allows performs the passes up to it and is then
+    /// reported as the evaluation that exceeded it, so the elements past the pass that stops it
+    /// are never computed and the list of them is never held.
+    fn iterated(&mut self, over: &Expr) -> Result<Iterated, Fault> {
+        if let Expr::Range(from, to) = over {
+            let from = self.expr(from)?;
+            let to = self.expr(to)?;
+            // A range is a list of WHOLE numbers, so a range written over ends that are not
+            // whole numbers names no list at all — and a loop over it iterates nothing.
+            return Ok(match values::range_endpoints(&from, &to) {
+                Some((first, last)) => Iterated::Counted { first, last },
+                None => Iterated::Values(Vec::new()),
+            });
+        }
+        Ok(match self.expr(over)? {
+            Json::Array(list) => Iterated::Values(list),
+            Json::Object(map) => Iterated::Values(map.values().cloned().collect()),
+            Json::Null => Iterated::Values(Vec::new()),
+            single => Iterated::Values(vec![single]),
+        })
     }
 
     /// What one expression comes to. An absent value is `null`, which is what a condition
@@ -417,6 +577,23 @@ impl Run {
                     values.push(self.expr(element)?);
                 }
                 Ok(Json::Array(values))
+            }
+            Expr::Range(from, to) => {
+                let from = self.expr(from)?;
+                let to = self.expr(to)?;
+                // A range is a list of WHOLE numbers, so a range written over ends that are not
+                // whole numbers names no list at all — and a loop over it iterates nothing.
+                let Some((first, last)) = values::range_endpoints(&from, &to) else {
+                    return Ok(Json::Null);
+                };
+                // Asked BEFORE the elements are built, so the range a run may not hold is never
+                // allocated: the same ceiling every other value of a run is held to.
+                within_value_bytes(
+                    values::range_length(first, last)
+                        .saturating_mul(::std::mem::size_of::<Json>()),
+                )
+                .map_err(Fault::Fault)?;
+                Ok(Json::Array(values::range_elements(first, last)))
             }
             Expr::Map(entries) => {
                 let mut map = JsonMap::new();
@@ -517,10 +694,17 @@ impl Run {
             .iter()
             .any(|access| matches!(access, Access::Call(..)));
         let key = root_key(&reference.root).to_string();
+        let context = key == CONTEXT_KEY;
         let Some(root) = self.env.get_mut(&key) else {
             return Ok(Resolved::Missing);
         };
-        let walked = walk(root, &reference.accesses, &args)
+        // The arguments map is read under either of the two names a resolver context gives
+        // it, so a context stating one answers a reference written with the other.
+        let aliased = context
+            .then(|| argument_alias(root, &reference.accesses))
+            .flatten();
+        let accesses: &[Access] = aliased.as_deref().unwrap_or(&reference.accesses);
+        let walked = walk(root, accesses, &args)
             .map(Resolved::of)
             .map_err(Fault::Fault)?;
         // A method may have CHANGED the value it was called on — `put`, `add`, `addAll` are
@@ -560,8 +744,7 @@ impl Run {
                 path.join(".")
             )));
         };
-        let context = self.env.get(CONTEXT_KEY).cloned().unwrap_or(Json::Null);
-        let answered = utilities::call(&path, given, &context).map_err(Fault::Fault)?;
+        let answered = utilities::call(&path, given).map_err(Fault::Fault)?;
         match answered {
             utilities::Answer::Value(mut value) => walk(&mut value, rest, rest_args)
                 .map(Resolved::of)
@@ -572,6 +755,18 @@ impl Run {
             utilities::Answer::Raised(raised) => Err(Fault::Raised(Box::new(raised))),
             utilities::Answer::Appended(appended) => {
                 self.appended.push(appended);
+                Ok(Resolved::Nothing)
+            }
+            // "A list of logs that were generated by calls to util.log.info and
+            // util.log.error in the evaluated code": the line is kept for the answer, and the
+            // call itself writes nothing into the rendered text.
+            utilities::Answer::Logged(mut line) => {
+                if self.logs.len() < MAX_LOG_ENTRIES {
+                    if line.len() > MAX_LOG_ENTRY_BYTES {
+                        line.truncate(boundary_at_or_below(&line, MAX_LOG_ENTRY_BYTES));
+                    }
+                    self.logs.push(line);
+                }
                 Ok(Resolved::Nothing)
             }
         }
@@ -595,13 +790,53 @@ impl Run {
             self.env.insert(key, value);
             return Ok(());
         }
+        let context = key == CONTEXT_KEY;
         let slot = self
             .env
             .entry(key)
             .or_insert_with(|| Json::Object(JsonMap::new()));
-        place(slot, &target.accesses, &args, value).map_err(Fault::Fault)
+        // A `#set` into the arguments map reaches it under either of its two names too, for
+        // the same reason a read of one does.
+        let aliased = context
+            .then(|| argument_alias(slot, &target.accesses))
+            .flatten();
+        let accesses: &[Access] = aliased.as_deref().unwrap_or(&target.accesses);
+        place(slot, accesses, &args, value).map_err(Fault::Fault)
     }
 }
+
+/// `accesses` with the name this context states the ARGUMENTS map under in place of the one
+/// the reference wrote, or `None` where no substitution applies.
+///
+/// `arguments` and `args` name ONE value of a resolver context — "the map that holds all of
+/// the contextual information for your resolver invocation" states the field's arguments
+/// under both, which is why the context a resolver step is run over carries both names — so a
+/// context stating only one of them answers a reference written with the other, and a context
+/// stating the name the reference wrote is walked as it stands.
+fn argument_alias(root: &Json, accesses: &[Access]) -> Option<Vec<Access>> {
+    let Some(Access::Prop(first)) = accesses.first() else {
+        return None;
+    };
+    let Json::Object(members) = root else {
+        return None;
+    };
+    let alias = *ARGUMENT_ALIASES
+        .iter()
+        .find_map(|(name, alias)| (*name == first.as_str()).then_some(alias))?;
+    if members.contains_key(first.as_str()) || !members.contains_key(alias) {
+        return None;
+    }
+    let mut rewritten = accesses.to_vec();
+    *rewritten.first_mut()? = Access::Prop(alias.to_string());
+    Some(rewritten)
+}
+
+/// Each name the arguments map is read under, paired with the other one
+/// ([`argument_alias`]).
+const ARGUMENT_ALIASES: [(&str, &str); 2] = [
+    (ARGUMENTS_MEMBER, ARGUMENTS_SHORT_MEMBER),
+    (ARGUMENTS_SHORT_MEMBER, ARGUMENTS_MEMBER),
+];
 
 /// The variables a `#foreach` body reads its position from.
 const FOREACH_VARIABLE: &str = "foreach";
@@ -812,6 +1047,178 @@ pub(crate) fn weigh(value: &Json, depth: usize) -> Result<usize, String> {
     }
     Ok(weight)
 }
+
+/// Whether a value this evaluation is ABOUT TO build may be held at all, by the size it will
+/// take: the same ceiling [`weigh`] holds a built value to ([`MAX_VALUE_BYTES`]), asked BEFORE
+/// the allocation rather than after it.
+///
+/// A helper whose answer can be far larger than the arguments it was given — a replacement
+/// that rewrites every occurrence of a short pattern as a long one — computes the size of its
+/// result first and asks this, so the allocation a run is refused for is never made; `weigh`
+/// stays the backstop over the value that was built.
+pub(crate) fn within_value_bytes(projected: usize) -> Result<(), String> {
+    if projected > MAX_VALUE_BYTES {
+        return Err(format!("{TOO_LARGE_A_VALUE} {MAX_VALUE_BYTES} bytes."));
+    }
+    Ok(())
+}
+
+/// How a template that does not PARSE is reported: the diagnostic the Velocity parser states
+/// for text that stopped being a template — the exception class it raises, the token the parse
+/// stopped at, the line and column that token sits at in the template the caller submitted,
+/// and the tokens the grammar would have accepted there.
+///
+/// `failure` is what the parse reported about where it stopped
+/// (`::service_common::velocity_template::parse_with_diagnosis`): the index, in characters, and
+/// the accepted-token set of that position. A parse that reached the end of the text stopped at
+/// the end-of-file token, which is what Velocity names it by, and which the parser states at
+/// the last character it read rather than after it.
+///
+/// The accepted tokens are headed the way the parser heads them — `Was expecting one of:` over
+/// a set, `Was expecting:` over a single token — and then listed one four-space-indented
+/// `<TOKEN> ...` line each, the last of them followed by that same indent. A parse that stopped
+/// against one of this endpoint's own bounds rather than against the grammar has no accepted
+/// set, and so is stated as the position alone.
+fn parse_diagnostic(template: &str, failure: &ParseFailure) -> String {
+    let characters: Vec<char> = template.chars().collect();
+    let at = failure.at.min(characters.len());
+    let (line, column) = position_of(&characters, at);
+    let token = offending_token(&characters, at);
+    let mut diagnostic = format!(
+        "{PARSE_ERROR}: Encountered \"{token}\" at {TEMPLATE_NAME}[line {line}, column {column}]"
+    );
+    let accepted = failure.expected.tokens();
+    if accepted.is_empty() {
+        return diagnostic;
+    }
+    diagnostic.push('\n');
+    diagnostic.push_str(if accepted.len() == 1 {
+        WAS_EXPECTING
+    } else {
+        WAS_EXPECTING_ONE_OF
+    });
+    for token in accepted {
+        diagnostic.push_str(ACCEPTED_INDENT);
+        diagnostic.push_str(token);
+        diagnostic.push_str(ACCEPTED_MORE);
+    }
+    diagnostic.push_str(ACCEPTED_INDENT);
+    diagnostic
+}
+
+/// The token the parse stopped at, as the language's own reader takes it off the text: the
+/// run of characters that spell ONE token and nothing of what follows it.
+///
+/// The reader is the one this service reads a template with
+/// (`::service_common::velocity_template`), driven from that one position, so the diagnostic
+/// quotes the token the parse itself read rather than a second reading of the text: a
+/// reference, a directive, a name, a number or a quoted string is however much of the text
+/// that reader takes. Anything else is the operator it spells. Text that ran out stopped at the
+/// end-of-input token, which Velocity names [`END_OF_TEMPLATE`], and however long a token is,
+/// only [`MAX_TOKEN_CHARACTERS`] of it are quoted.
+fn offending_token(characters: &[char], at: usize) -> String {
+    let rest = characters.get(at..).unwrap_or_default();
+    let Some(&first) = rest.first() else {
+        return END_OF_TEMPLATE.to_string();
+    };
+    let mut reader = Parse::at(characters, at);
+    let read = match first {
+        '$' => reader.reference().is_some(),
+        '#' => reader.directive_name().is_some(),
+        '"' | '\'' => reader.quoted(first).is_ok(),
+        character if character.is_ascii_digit() => reader.number().is_ok(),
+        character if character.is_alphabetic() || character == '_' => {
+            reader.identifier().is_some()
+        }
+        _ => false,
+    };
+    if read && reader.at > at {
+        let end = reader.at.min(at.saturating_add(MAX_TOKEN_CHARACTERS));
+        return characters
+            .get(at..end)
+            .unwrap_or_default()
+            .iter()
+            .collect();
+    }
+    // Everything else is the operator the text spells: two characters where the language
+    // spells one that way, and the character itself otherwise.
+    let pair: String = rest.iter().take(2).collect();
+    if TWO_CHARACTER_OPERATORS.contains(&pair.as_str()) {
+        return pair;
+    }
+    first.to_string()
+}
+
+/// Where the offending token sits in `characters`, as a parse diagnostic states a position.
+///
+/// A token of the text is stated where it BEGINS. The end-of-input token has no text of its
+/// own: the parser states it at the last character it read, so a template that simply stopped
+/// mid-construct is reported at its final character and not at the place after it.
+fn position_of(characters: &[char], at: usize) -> (usize, usize) {
+    if at < characters.len() {
+        return place_of(characters, at);
+    }
+    match characters.len() {
+        // Nothing was read at all, so there is no character the position can point at.
+        0 => (1, 0),
+        length => place_of(characters, length - 1),
+    }
+}
+
+/// Which line and column of `characters` the index `at` sits at, both counted from one, as a
+/// parse diagnostic states a position.
+fn place_of(characters: &[char], at: usize) -> (usize, usize) {
+    let mut line = 1;
+    let mut column = 1;
+    for character in characters.iter().take(at) {
+        if *character == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
+}
+
+/// The class a Velocity parse failure is raised under, which the diagnostic names, and how it
+/// names the end of the template.
+const PARSE_ERROR: &str = "org.apache.velocity.exception.ParseErrorException";
+/// See [`PARSE_ERROR`].
+const END_OF_TEMPLATE: &str = "<EOF>";
+
+/// The name the parser reads a template under, which it states a position INSIDE: a call to
+/// this endpoint carries a template and no name for it, so the position reads
+/// `velocity[line L, column C]` under the parser's own name for the text it was handed.
+const TEMPLATE_NAME: &str = "velocity";
+
+/// How the diagnostic heads the tokens the grammar would have accepted where the parse
+/// stopped, and how it writes each of them: one indented line per token, each stated as one way
+/// the text could have gone on.
+const WAS_EXPECTING_ONE_OF: &str = "Was expecting one of:";
+/// See [`WAS_EXPECTING_ONE_OF`]: a position that accepts exactly one token is headed in the
+/// singular.
+const WAS_EXPECTING: &str = "Was expecting:";
+/// See [`WAS_EXPECTING_ONE_OF`].
+const ACCEPTED_INDENT: &str = "\n    ";
+/// See [`WAS_EXPECTING_ONE_OF`].
+const ACCEPTED_MORE: &str = " ...";
+
+/// How much of the token a parse stopped at the diagnostic quotes.
+const MAX_TOKEN_CHARACTERS: usize = 32;
+
+/// The operators of the language that are spelled with TWO characters, which is how much of
+/// the text one of them takes as the token a parse stopped at ([`offending_token`]). Source:
+/// the operator spellings the one reader of this language takes
+/// (`::service_common::velocity_template`).
+const TWO_CHARACTER_OPERATORS: [&str; 6] = ["==", "!=", "<=", ">=", "&&", "||"];
+
+/// AppSync's own sentence for an evaluation that exceeded one of its PROCESSING LIMITS, which
+/// is wholly fixed text: the limits are the service's, so what one of them states is the
+/// service's wording rather than a diagnostic of the template. Stated through the response's
+/// `error` member, like every other answer about the template
+/// (`crate::ops::evaluate_mapping_template`).
+const PROCESSING_LIMIT: &str = "A processing limit has been exceeded";
 
 /// The sentences a template fault states. The ones the SYNTAX states are the language's own
 /// ([`::service_common::velocity_template`]); these are what a RUN of a parsed template

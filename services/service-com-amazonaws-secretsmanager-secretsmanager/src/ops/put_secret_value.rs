@@ -7,7 +7,10 @@
 //!
 //! `RotationToken` identifies the caller of a cross-account managed rotation to
 //! IAM; it does not take part in choosing or storing the value, and this emulator
-//! does not evaluate IAM, so it is accepted and has no effect on what is stored.
+//! does not evaluate IAM, so one of the width this service mints its identifiers at
+//! has no effect on what is stored — while one of another width identifies no
+//! rotation at all and the write is refused before any version is staked
+//! ([`crate::state::is_valid_rotation_token`]).
 //!
 //! The new value is stored under the secret's own KMS key, so storing it means
 //! encrypting it under that key ([`crate::state::envelope`]): a key KMS will not
@@ -254,6 +257,51 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 input.version_stages.as_deref().unwrap_or_default(),
             ),
         )?;
+        // "A unique identifier that indicates the source of the request."
+        // (`PutSecretValueRequest$RotationToken`, this service's Smithy model.) The
+        // identifier is one this service mints for a rotation, and the identifier it mints
+        // is one width wide, so a token of another width identifies no rotation and the
+        // request cannot be served at all: it is refused for the parameter it carries,
+        // before any version is staked, encrypted or stored. The token's length bounds and
+        // character set are the model's and were checked at the request boundary; what is
+        // read here is the width ([`crate::state::is_valid_rotation_token`]), and a token OF
+        // that width is served whatever the admitted characters put in it.
+        if let Some(rotation_token) = input.rotation_token.as_deref() {
+            if !crate::state::is_valid_rotation_token(rotation_token) {
+                return Err(invalid_parameter(
+                    crate::state::INVALID_ROTATION_TOKEN_MESSAGE,
+                ));
+            }
+        }
+        // This operation "creates a new version of your secret", so it always
+        // stakes a version — and the version's id is the token the CALLER
+        // generates: "If you generate a raw HTTP request to the Secrets Manager
+        // service endpoint, then you must generate a ClientRequestToken and
+        // include it in the request."
+        // (`PutSecretValueRequest$ClientRequestToken`, this service's Smithy
+        // model.) A request that carries none is refused before anything is
+        // encrypted or stored, rather than staking a version under an id the
+        // caller never chose, cannot retry with, and which would take AWSCURRENT
+        // off the version the caller does know. The member is missing on its own
+        // terms, which the request alone decides, so this precedes the store.
+        let Some(version_id) = input.client_request_token.clone() else {
+            return Err(missing_client_request_token());
+        };
+
+        let state = crate::state::service_state(&*self.engine).ok_or_else(state_unavailable)?;
+        let region = crate::state::request_region(ctx.parts());
+        // The secret this write is addressed to, resolved BEFORE the rule over
+        // which value member it stores: this operation writes a version OF the
+        // secret `SecretId` names, so a `SecretId` this Region holds no secret
+        // for is answered `ResourceNotFoundException` whichever value members the
+        // request carries (see
+        // [`crate::state::ComAmazonawsSecretsmanagerSecretsmanagerState::holds_addressed`]).
+        if !state
+            .lock()
+            .holds_addressed(&region, &input.secret_id, ::std::time::SystemTime::now())
+        {
+            return Err(no_such_secret());
+        }
         // "Either SecretString or SecretBinary must have a value, but not both."
         if input.secret_string.is_some() && input.secret_binary.is_some() {
             return Err(invalid_parameter(
@@ -272,23 +320,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // single parameter the caller can correct.
             return Err(invalid_request(crate::state::NO_SECRET_VALUE_MESSAGE));
         };
+        // The documented ceiling on a secret value is on its SIZE in bytes rather
+        // than on the characters it spells (see
+        // `crate::state::SECRET_VALUE_BYTES`), so a value past it is refused with
+        // the modelled quota error and no version is created.
+        if value.size() > crate::state::SECRET_VALUE_BYTES {
+            return Err(PutSecretValueErrorModeled::LimitExceededException(
+                LimitExceededException {
+                    message: Some(crate::state::secret_value_too_large_message()),
+                },
+            )
+            .into());
+        }
 
-        // This operation "creates a new version of your secret", so it always
-        // stakes a version — and the version's id is the token the CALLER
-        // generates: "If you generate a raw HTTP request to the Secrets Manager
-        // service endpoint, then you must generate a ClientRequestToken and
-        // include it in the request."
-        // (`PutSecretValueRequest$ClientRequestToken`, this service's Smithy
-        // model.) A request that carries none is refused before anything is
-        // encrypted or stored, rather than staking a version under an id the
-        // caller never chose, cannot retry with, and which would take AWSCURRENT
-        // off the version the caller does know.
-        let Some(version_id) = input.client_request_token.clone() else {
-            return Err(missing_client_request_token());
-        };
-
-        let state = crate::state::service_state(&*self.engine).ok_or_else(state_unavailable)?;
-        let region = crate::state::request_region(ctx.parts());
         // Which service, if any, is making this write as its OWN service principal: a
         // secret another service manages is that service's to write
         // ([`crate::state::service_owned`]).

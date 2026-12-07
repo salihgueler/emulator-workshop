@@ -474,6 +474,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // "... Tags Stream settings Time to Live (TTL) settings" — none of them
             // carries over from the source table either.
             tags: crate::state::ResourceTags::default(),
+            stream_tags: crate::state::ResourceTags::default(),
             stream: None,
             resource_policy: crate::state::ResourcePolicySlot::default(),
             // "Resource-based policies are not copied to the restored table" — nor to
@@ -482,6 +483,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             creation_date_time: now,
             active_at,
             updated_at: None,
+            capacity_moving_until: None,
             // A table restored on-demand has `PAY_PER_REQUEST` set as its capacity mode
             // by this call, which is the instant the table was created at — the same
             // rule a create follows.
@@ -492,7 +494,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // data from its first instant.
             reported_counters: crate::state::MeteredCounters::new(now),
             stored_bytes: item_bytes,
-            // A new table has consumed none of the capacity it is provisioned for.
+            // A new table has consumed none of the capacity it is provisioned for, so the
+            // whole burst allowance stands behind its first request
+            // ([`crate::state::CapacityBudget::new`]).
             write_budget: crate::state::CapacityBudget::new(now),
             read_budget: crate::state::CapacityBudget::new(now),
             key_write_budgets: crate::state::KeyWriteBudgets::default(),
@@ -519,6 +523,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // source table's data, not its replication group, so the restored table has no
             // replica until `UpdateTable` adds one.
             replicas: Vec::new(),
+            // ...and no multi-Region consistency configuration either, which is a
+            // configuration of the group it is not yet part of.
+            multi_region_consistency: None,
+            witnesses: Vec::new(),
             // "The new server-side encryption settings for the restored table"
             // (`$SSESpecificationOverride`): the restored table is encrypted with the key
             // the override names, in force from its first instant, and a restore that
@@ -536,8 +544,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // created, and this one was created holding the restored items.
         table.meter_counters(now);
         let description = table.describe(now);
+        let restored_encryption = table.encryption.clone();
         store.insert_table(table);
-
+        // The restored table is encrypted exactly as a created one is, so it holds the same
+        // permission on its KMS key: the grant for this service, constrained to that table
+        // ([`crate::state::encryption_grant`]). Recorded with this store released, because
+        // the grant lives in the KMS service's own.
+        drop(store);
+        crate::state::encryption_grant::settle_table_grant(
+            &*self.engine,
+            &region,
+            &target,
+            restored_encryption.as_ref(),
+        );
         // The audit record for a state-changing call: who asked, what was created and
         // that it succeeded. Never a credential — only the access key id the caller
         // presented.
@@ -987,6 +1006,10 @@ fn restored_indexes(
             key_schema: existing.key_schema.clone(),
             projection: existing.projection.clone(),
             provisioned_throughput: throughput.clone(),
+            // The restored index carries the on-demand ceiling the source index carries,
+            // which this restore cannot move: an override naming one is refused before this
+            // runs ([`crate::state::OnDemandCeilings`]).
+            on_demand_throughput: existing.on_demand_throughput,
             // An index restored with the table is `CREATING` and becomes `ACTIVE` on the
             // same clock-owed transition as the table, exactly as one created with it.
             transient_status: crate::state::IndexStatus::Creating,
@@ -1023,10 +1046,19 @@ fn restored_vector_indexes(
     source
         .vector_indexes
         .iter()
+        // An index whose delete the source table has accepted is on its way out
+        // ([`crate::state::VectorIndex::being_deleted`]), so the restored table is given
+        // the index set the source is left with.
+        .filter(|index| !index.being_deleted())
         .map(|index| crate::state::VectorIndex {
             arn: crate::state::index_arn(region, table, &index.name),
             transient_status: crate::state::IndexStatus::Creating,
             active_at: now + crate::state::STATUS_TRANSITION,
+            // The restored index is being built from now, so its resources are being
+            // allocated for the restore's own span
+            // ([`crate::state::VectorIndex::in_resource_allocation`]).
+            allocated_at: now + crate::state::STATUS_TRANSITION,
+            deleting_at: None,
             reported_counters: crate::state::MeteredCounters::new(now),
             // Restored WITH the table, whatever the SOURCE index was reporting, so it
             // reports no `Backfilling` ([`crate::state::IndexBackfill`]).

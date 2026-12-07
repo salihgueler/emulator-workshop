@@ -500,6 +500,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             crate::state::catalog_refusal(&state.lock(), &catalog_id, &region, Self::NAME);
         match catalog_refusal {
             None => {}
+            Some(crate::state::CatalogRefusal::Invalid(message)) => {
+                return Err(GetTablesErrorModeled::InvalidInputException(
+                    InvalidInputException {
+                        message: Some(message),
+                        from_federation_source: None,
+                    },
+                )
+                .into())
+            }
             Some(crate::state::CatalogRefusal::NotFound(message)) => {
                 return Err(GetTablesErrorModeled::EntityNotFoundException(
                     EntityNotFoundException {
@@ -517,6 +526,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 )
                 .into())
             }
+        }
+        // ... and whether IAM lets the CALLER list the tables of this database is decided here.
+        // A listing addresses every table under the database it names, which is the resource a
+        // statement about it is written over (`crate::state::identity_authorization`).
+        if let Some(message) = crate::state::identity_refusal(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            &crate::state::table_arn(&region, &catalog_id, &input.database_name, "*"),
+        ) {
+            return Err(GetTablesErrorModeled::AccessDeniedException(
+                AccessDeniedException {
+                    message: Some(message),
+                },
+            )
+            .into());
         }
 
         // The scope every continuation token of THIS listing is bound to, built once from

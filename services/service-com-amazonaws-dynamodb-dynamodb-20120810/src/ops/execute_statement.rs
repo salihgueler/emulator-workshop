@@ -229,6 +229,39 @@ impl From<ExecuteStatementErrorModeled> for ExecuteStatementError {
     }
 }
 
+/// How a read that asks for an ORDER and states no predicate at all is refused.
+///
+/// An order is served over ONE partition of the source — inside a partition the entries
+/// already stand in sort-key order, so the order asked for is that order or its reverse —
+/// and the predicate is what names the partition, so a statement with no `WHERE` clause
+/// asks for an order over the whole source. The sentence is fixed and names neither the
+/// attribute nor the source.
+const ORDER_BY_WITHOUT_WHERE_MESSAGE: &str =
+    "Must have WHERE clause in the statement when using ORDER BY clause.";
+
+/// How a read that asks for an ORDER over a predicate that pins no PARTITION of the source
+/// it reads is refused.
+///
+/// An order is served over one partition — inside it the entries already stand in sort-key
+/// order — so the predicate has to state the equality that names that partition: the
+/// partition key of the SOURCE the `FROM` clause names, which for an index-qualified read is
+/// that index's own hash key. A predicate that states only non-key conditions names no
+/// partition, and the sentence is fixed text naming neither the attribute nor the source.
+const ORDER_BY_WITHOUT_HASH_KEY_MESSAGE: &str = "Must have at least one non-optional hash key \
+                                                condition in WHERE clause when using ORDER BY \
+                                                clause.";
+
+/// How a read that asks to be ordered by an attribute that is no KEY of the source it
+/// reads is refused, naming the attribute the statement ordered by.
+///
+/// "ORDER BY clause can only be used on a key attribute" (the `ExecuteStatement` doc):
+/// the entries of a partition stand in the order of the key, so the only order a read can
+/// be served in is that one or its reverse — any other order would have to be computed
+/// over the whole source. The attribute named is the one the statement wrote.
+fn order_by_not_a_key_message(attribute: &str) -> String {
+    format!("Attribute {attribute} in ORDER BY clause must be part of the primary key")
+}
+
 /// The `ExecuteStatement` operation.
 ///
 /// Owns the shared engine (the constructor seam) and implements
@@ -404,11 +437,11 @@ fn select_items(
     let table = store.active_table(region, name, now).map_err(lift)?;
     // A statement whose source qualifier names an index this table does not declare is
     // a bad STATEMENT rather than a resource that could not be found: the table was
-    // resolved, and nothing it carries answers to that name.
+    // resolved, and nothing it carries answers to that name. An index the table DOES
+    // carry, of a kind no statement is served from, is refused as that index type instead
+    // ([`crate::state::check_statement_source_index`]).
     if let Some(index) = select.index.as_deref() {
-        if !crate::state::declares_index(table, index) {
-            return Err(lift(crate::state::unknown_index()));
-        }
+        crate::state::check_statement_source_index(table, index).map_err(lift)?;
         // "Global secondary indexes support eventually consistent reads only, so do not
         // specify ConsistentRead when querying a global secondary index"
         // (`Query$ConsistentRead`). A LOCAL secondary index shares the table's
@@ -464,7 +497,11 @@ fn select_items(
         select.filter.as_ref(),
         crate::state::source_sort_key_name(table, select.index.as_deref()),
     ) {
-        if crate::state::overlapping_range_key_conditions(filter, &sort_key) {
+        if crate::state::overlapping_range_key_conditions(
+            filter,
+            &sort_key,
+            crate::state::source_partition_key_name(table, select.index.as_deref()).as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::validation(
                 crate::state::OVERLAPPING_RANGE_KEY_MESSAGE,
             ));
@@ -519,17 +556,25 @@ fn select_items(
     // pinning the partition key of the source it reads is refused instead of answered in
     // another order.
     if let Some((attribute, _)) = select.order_by.as_ref() {
+        // "Must have WHERE clause in the statement when using ORDER BY clause": the order
+        // is served over ONE partition of the source, and the predicate is what names that
+        // partition — so a statement stating no predicate at all is refused for the clause
+        // it does not state, before the attribute it orders by is judged.
+        if select.filter.is_none() {
+            return Err(crate::scaffolded::Scaffolded::validation(
+                ORDER_BY_WITHOUT_WHERE_MESSAGE,
+            ));
+        }
         if !crate::state::orderable_attributes(table, select.index.as_deref())
             .contains(attribute.as_str())
         {
             return Err(crate::scaffolded::Scaffolded::validation(
-                "ORDER BY is supported only on a key attribute of the source",
+                order_by_not_a_key_message(attribute),
             ));
         }
         if keyed.is_none() {
             return Err(crate::scaffolded::Scaffolded::validation(
-                "ORDER BY is supported only for a statement whose WHERE clause states an \
-                 equality on the partition key of the source it reads",
+                ORDER_BY_WITHOUT_HASH_KEY_MESSAGE,
             ));
         }
     }
@@ -874,14 +919,17 @@ fn insert_item(
         )
         .into());
     }
-    store
-        .put_item(region, name, now, key, item.clone())
-        .map_err(lift)?;
-
+    // The write is ADMITTED against the capacity the table is provisioned for before
+    // anything is stored, the same as the item API's writes ([`admit_write`]).
     let capacity = store
         .active_table(region, name, now)
         .map_err(lift)?
         .write_capacity(None, Some(&item));
+    admit_write(store, region, name, now, &key, &capacity)?;
+    store
+        .put_item(region, name, now, key, item.clone())
+        .map_err(lift)?;
+
     // What the statement consumed is also what this service publishes as the table's
     // throughput metric ([`crate::state::charge_reported_capacity`]): the figure reported
     // below is the figure counted, so the series cannot drift from the response.
@@ -968,7 +1016,9 @@ fn update_item(
     }
 
     let mut item = before.clone().unwrap_or_default();
-    let touched = clauses.apply(&mut item).map_err(lift)?;
+    let touched = clauses
+        .apply(&mut item, crate::state::UpdateTarget::of(before.as_ref()))
+        .map_err(lift)?;
     for attribute in touched.attributes() {
         if attribute.as_str() == partition_key.as_str()
             || Some(attribute.as_str()) == sort_key.as_deref()
@@ -991,25 +1041,32 @@ fn update_item(
     }
     crate::state::canonicalize_item(&mut item).map_err(lift)?;
     // A statement states its change without an expression, so nothing is charged on top of
-    // the item it leaves ([`crate::state::update_size_exceeded`]) beyond what its key portion
-    // is charged.
+    // the item it leaves ([`crate::state::update_size_exceeded`]): no clause frame and no
+    // floor under any part of it.
     {
         let table = store.active_table(region, name, now).map_err(lift)?;
-        if crate::state::update_size_exceeded(table, &item, 0) {
+        if crate::state::update_size_exceeded(
+            table,
+            &item,
+            &crate::state::UpdateRequestShape::StatedWithoutAnExpression,
+        ) {
             return Err(crate::scaffolded::Scaffolded::validation(
                 crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
             ));
         }
         table.check_index_keys_of_update(&item).map_err(lift)?;
     }
-    store
-        .put_item(region, name, now, key, item.clone())
-        .map_err(lift)?;
-
+    // The write is ADMITTED against the capacity the table is provisioned for before
+    // anything is stored ([`admit_write`]).
     let capacity = store
         .active_table(region, name, now)
         .map_err(lift)?
         .write_capacity(before.as_ref(), Some(&item));
+    admit_write(store, region, name, now, &key, &capacity)?;
+    store
+        .put_item(region, name, now, key, item.clone())
+        .map_err(lift)?;
+
     // See [`insert_item`]: the units the response reports are the units the table's series
     // carries ([`crate::state::charge_reported_capacity`]).
     crate::state::charge_reported_capacity(
@@ -1091,12 +1148,15 @@ fn delete_item(
             None
         }));
     }
-    let removed = store.delete_item(region, name, now, &key).map_err(lift)?;
-
+    // The write is ADMITTED against the capacity the table is provisioned for before the
+    // item is removed ([`admit_write`]).
     let capacity = store
         .active_table(region, name, now)
         .map_err(lift)?
-        .write_capacity(removed.as_ref(), None);
+        .write_capacity(before.as_ref(), None);
+    admit_write(store, region, name, now, &key, &capacity)?;
+    let removed = store.delete_item(region, name, now, &key).map_err(lift)?;
+
     // See [`insert_item`]: the units the response reports are the units the table's series
     // carries ([`crate::state::charge_reported_capacity`]).
     crate::state::charge_reported_capacity(
@@ -1150,6 +1210,41 @@ fn store_unavailable() -> ExecuteStatementError {
         message: Some("the DynamoDB table store is unavailable".to_string()),
     })
     .into()
+}
+
+/// Hold ONE statement's write to the two ceilings a write of this table is admitted from —
+/// the capacity the table is provisioned for and the per-partition-key ceiling beneath it —
+/// refusing it with `ProvisionedThroughputExceededException` when neither can serve it.
+///
+/// A statement that WRITES consumes the table's write capacity exactly as the item API's
+/// writes do, so it is admitted from the same budgets
+/// ([`crate::state::Table::admit_item_write_counted_elsewhere`]): capacity is a property of
+/// the TABLE and not of the surface a request arrived on, and a surface that was not
+/// metered would accept writes the service turns down while the item API refuses them. The
+/// units are counted into the table's series where this surface reports them
+/// (`crate::state::charge_reported_capacity`), which is why the admission here counts
+/// nothing itself.
+fn admit_write(
+    store: &mut Store,
+    region: &str,
+    name: &str,
+    now: ::std::time::SystemTime,
+    key: &crate::state::ItemKey,
+    capacity: &crate::state::WriteCapacity,
+) -> Result<(), ExecuteStatementError> {
+    store
+        .active_table_mut(region, name, now)
+        .map_err(lift)?
+        .admit_item_write_counted_elsewhere(&key.partition, capacity, now)
+        .map_err(|throttle| {
+            ExecuteStatementErrorModeled::ProvisionedThroughputExceededException(
+                crate::state::throughput_exceeded(
+                    &crate::state::table_arn(region, name),
+                    throttle,
+                ),
+            )
+            .into()
+        })
 }
 
 /// Lift a store refusal into this operation's error channel.

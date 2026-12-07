@@ -13,12 +13,16 @@
 //! first ([`KeyCondition::resolve`]). The expression grammar is parsed here — it is
 //! DynamoDB's own, so there is no third-party parser for it — by
 //! [`parse_key_condition_expression`], which takes a comparison with the operand on
-//! either side of the operator. An expression defect the REQUEST alone settles (its
-//! syntax, a substitution token it uses but does not define) is refused there, before
-//! any table is looked up; an operand is held to the types the operator it was written
-//! with compares ([`check_operand_type`]) where it BINDS to the key attribute its
-//! comparison names, so a query addressing a table this account does not hold is
-//! refused as the absent table it names whatever its operands are.
+//! either side of the operator. The defects the OPERANDS of one condition carry are
+//! answered in the order the expression WROTE them ([`operand_defects`]), so an expression
+//! carrying two of them earns the one its text states first; the ones the REQUEST settles
+//! (its syntax, a substitution token it uses but does not define, two literal `BETWEEN`
+//! bounds that draw no range, and an operand outside the vocabulary of the operator or
+//! function it was written with) are refused there, before any table is looked up, while
+//! what EQUALITY's operand may be is a fact of the key SCHEMA and is refused where the
+//! condition binds to it, so a query addressing a table this account does not hold is
+//! refused as the absent table it names whenever that is the only thing wrong with its
+//! operands.
 //!
 //! `FilterExpression` is applied AFTER the key conditions have selected the page —
 //! "a filter expression is applied after a Query finishes, but before the results are
@@ -485,34 +489,61 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // Every token the request DEFINES must be one an expression uses: an unused
         // entry of either substitution table makes the whole request invalid, however
         // well-formed the expressions that ignore it are.
+        //
+        // The key condition answers the undefined tokens of its OWN text, in the order that
+        // text states its operands' defects ([`parse_key_condition_expression`]): a token it
+        // writes first was already refused above, and one it writes after an operand its
+        // comparison cannot take is held behind that operand, which binds to the key schema.
+        // So this pass reads that member for the tokens it REFERENCES and leaves its
+        // undefined ones to it ([`crate::state::Substitutions::check_all_referenced_outside`]).
         crate::state::Substitutions::new(
             input.expression_attribute_names.as_ref(),
             input.expression_attribute_values.as_ref(),
         )
-        .check_all_referenced(&[
-            (
-                "KeyConditionExpression",
-                input.key_condition_expression.as_deref(),
-            ),
-            ("FilterExpression", input.filter_expression.as_deref()),
-            (
-                PROJECTION_EXPRESSION,
-                input.projection_expression.as_deref(),
-            ),
-        ])
+        .check_all_referenced_outside(
+            &[
+                (
+                    "KeyConditionExpression",
+                    input.key_condition_expression.as_deref(),
+                ),
+                ("FilterExpression", input.filter_expression.as_deref()),
+                (
+                    PROJECTION_EXPRESSION,
+                    input.projection_expression.as_deref(),
+                ),
+            ],
+            &["KeyConditionExpression"],
+        )
         .map_err(lift)?;
         // A value a key condition or a filter compares against is held to the documented
         // rules for its type, exactly as a value a write stores is: the rules belong to
-        // the value, not to the surface it arrived through.
+        // the value, not to the surface it arrived through. A value a READ only compares
+        // becomes no item bytes at all, so the item ceiling is no bound on it
+        // ([`crate::state::check_bare_substituted_value`]); the substitution table's own
+        // total cap is.
         for (placeholder, value) in input.expression_attribute_values.iter().flatten() {
-            crate::state::check_bare_attribute_value(placeholder, value).map_err(lift)?;
+            crate::state::check_bare_substituted_value(placeholder, value).map_err(lift)?;
         }
+        crate::state::check_substitution_total(input.expression_attribute_values.as_ref())
+            .map_err(crate::state::unenveloped)
+            .map_err(lift)?;
         // WHO this request speaks for, resolved before this service's store is locked
         // ([`crate::state::authorization`]).
         let caller = crate::state::request_caller(&*self.engine, ctx);
         let mut store = state.lock();
         store.apply_due_transitions(now);
-        let table = store.active_table(&region, &name, now).map_err(lift)?;
+        // A refusal is reported only where the service can judge it, so a condition whose
+        // first defect is one only the KEY SCHEMA settles ([`first_operand_defect`]) and that
+        // addresses a table this account does not hold earns the defect the REQUEST settles
+        // after it, if its text states one ([`first_request_settled_defect`]) — and the absent
+        // resource otherwise.
+        let table = store
+            .active_table(&region, &name, now)
+            .map_err(|absent| {
+                first_request_settled_defect(&comparisons)
+                    .map_or(absent, |defect| defect.refusal)
+            })
+            .map_err(lift)?;
         // The one rule about the paths this query names that the table settles: a key
         // attribute is declared as a scalar, so a path that reaches inside one addresses
         // no location this table can hold ([`crate::state::check_scalar_key_paths`]).
@@ -564,6 +595,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             input.index_name.as_deref(),
             consistent_read,
             &selection,
+            now,
         )
         .map_err(lift)?;
         // The key schema the condition is read against is the one the query was pointed
@@ -575,26 +607,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .map_or(table.key_schema.as_slice(), |index| index.key_schema);
         let condition = KeyCondition::resolve(table, schema, comparisons).map_err(lift)?;
         // "A FilterExpression does not allow key attributes. You cannot define a
-        // filter expression based on a partition key or a sort key": which attributes
-        // the filter reads comes from the filter this request stated — in either
-        // generation of the member that states it — judged against EVERY key schema the
-        // read is addressed through: the table's own, and the index's when the request
-        // named one. An index query reads items of the table, so the table's key
-        // attributes are primary key attributes there too.
+        // filter expression based on a partition key or a sort key": the key attributes
+        // in force are the ones of the key schema this read is ADDRESSED THROUGH — the
+        // index's when the request names one, the table's own otherwise — because that
+        // is the schema whose keys select what the read walks. An attribute that is only
+        // a key of a schema this read does not go through (a base-table key attribute on
+        // an index query) is an ordinary attribute of that walk, so a filter may narrow
+        // on it.
+        //
+        // Read in the order the key schema DECLARES its elements, so a filter naming
+        // more than one of them is refused for the partition key it named before the
+        // sort key, whatever the attributes are called.
         //
         // The sentence names the member the REQUEST filtered through
         // ([`crate::state::ReadFilter::stated_member`]), so a request that stated its
         // filter the legacy way is told about the map it sent rather than about an
         // expression member it never sent.
         let filter_attributes: ::std::collections::BTreeSet<String> = filter.attributes();
-        if let Some(key) = filter_attributes
-            .iter()
-            .find(|attribute| table.is_table_key(attribute) || condition.is_key(attribute))
-        {
-            return Err(crate::scaffolded::Scaffolded::validation(format!(
-                "{} can only contain non-primary key attributes: Primary key attribute: {key}",
-                filter.stated_member()
-            )));
+        if let Some(key) = condition.key_named_among(&filter_attributes) {
+            return Err(lift(filter.key_attribute_refusal(key)));
         }
         // What is left of the filter's paths is then held to the key schema this query
         // ADDRESSES: the table's own and, where the request named one, the index's — which
@@ -707,6 +738,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 index.as_ref(),
                 Some(start),
                 crate::state::EmptyStartKeyElement::NamesTheKey,
+                // And a token element stated in another type than the schema declares for
+                // it is no key of the schema being paged either, so it earns that same
+                // invalid-token sentence from this reader — the table walk is the reader
+                // that details such an element
+                // ([`crate::state::MistypedStartKeyElement`]).
+                crate::state::MistypedStartKeyElement::InvalidToken,
             )
             .map_err(lift)?;
             // A page resumes at a key the condition SELECTS — "The primary key of the
@@ -1058,10 +1095,9 @@ impl Operator {
     }
 
     /// Whether this comparison or function can be made against a value of `datatype` at
-    /// all — the part of what an operand may BE that the REQUEST settles, before any
-    /// schema is known.
+    /// all — which is a fact of the comparison's own text and not of the item.
     ///
-    /// Three rules, each a fact of the comparison's own text:
+    /// Three rules:
     ///
     /// * a key condition compares ONE value against a key attribute, so a collection —
     ///   a set, a list or a map — is no operand for any of them;
@@ -1074,10 +1110,16 @@ impl Operator {
     ///   `BEGINS_WITH`).
     ///
     /// What EQUALITY's operand may be beyond being a single value is the type the schema
-    /// declares for the key attribute it is compared with, which is known only once the
-    /// condition BINDS to a schema — so an operand of another type is refused there, as
-    /// the condition parameter whose type does not match the schema's
-    /// ([`crate::state::Table::key_condition_value`]), and not here.
+    /// declares for the key attribute it is compared with, so an operand of another
+    /// SCALAR type is refused as the condition parameter whose type does not match the
+    /// schema's ([`crate::state::Table::key_condition_value`]) rather than here.
+    ///
+    /// Asked WHEN the rule it states can be settled ([`Self::vocabulary_is_its_own`]): an
+    /// operator with a vocabulary of its own holds its operand to it where the expression is
+    /// read, like every other member of this service that compares a literal, while what
+    /// EQUALITY's operand may be is asked where the condition BINDS to a key schema
+    /// ([`KeyCondition::resolve`]) — so a `Query` naming a table that is not there is told the
+    /// resource is not there when that is the only thing wrong with its operands.
     fn compares(self, datatype: &str) -> bool {
         match self {
             Self::BeginsWith => matches!(datatype, "S" | "B"),
@@ -1085,12 +1127,36 @@ impl Operator {
             _ => matches!(datatype, "S" | "N" | "B"),
         }
     }
+
+    /// Whether the types this comparison or function can be made against at all are the
+    /// OPERATOR's OWN vocabulary — settled by the request — rather than the key schema's
+    /// business.
+    ///
+    /// The comparisons that ORDER their two sides order the three types DynamoDB orders and
+    /// nothing else, and `begins_with` takes a prefix, which only String and Binary have:
+    /// neither rule mentions a schema, so an operand outside them is the request's own mistake
+    /// and is refused where the expression is read — exactly as the condition and filter
+    /// grammar of this service refuses the same operand
+    /// ([`crate::state::check_orderable_operand`]), which needs no table either.
+    ///
+    /// EQUALITY compares ONE value, of whatever type the key attribute it is stated about is
+    /// declared as, so what its operand may be is the SCHEMA's to settle: both the refusal for
+    /// a type no key can be ([`Self::compares`]) and the one for a type that schema does not
+    /// declare ([`crate::state::Table::key_condition_value`]) are reported where the condition
+    /// binds to it.
+    fn vocabulary_is_its_own(self) -> bool {
+        self != Self::Equal
+    }
 }
 
 /// One resolved key condition: an attribute, the comparison stated about it, and its
 /// operand values.
+///
+/// What [`parse_key_condition_expression`] answers with, so it is named by every surface
+/// that reads that member — the query here and the filtered export beside it
+/// ([`crate::state::ExportSelection`]) — while what one carries stays this module's.
 #[derive(Debug, Clone)]
-struct Comparison {
+pub(crate) struct Comparison {
     attribute: String,
     /// The comparison this states ABOUT the attribute, which is the mirror image of the
     /// operator the expression wrote where it wrote the operand first
@@ -1139,10 +1205,11 @@ impl Operand {
 #[derive(Debug, Clone)]
 enum OperandDefect {
     /// A `:placeholder` `ExpressionAttributeValues` does not define — a defect the REQUEST
-    /// alone settles.
+    /// alone settles, read where the expression is PARSED.
     Undefined(String),
     /// An operand of a type the operator or function it was written with does not compare —
-    /// a fact of the key the comparison binds to.
+    /// the operator's own vocabulary where it has one, and the key schema's business for
+    /// equality ([`Operator::vocabulary_is_its_own`]).
     Type { written: Operator, datatype: String },
 }
 
@@ -1159,24 +1226,48 @@ impl OperandDefect {
     }
 }
 
-/// The defect the FIRST defective operand of `comparisons` carries, read in the order the
-/// expression wrote the operands, or `None` where every operand is one its comparison can
-/// be made with.
+/// One defect a key condition's OPERANDS carry: how it is refused, and WHEN.
+struct KeyConditionDefect {
+    refusal: crate::state::RequestError,
+    /// Whether the REQUEST alone settles it, which is what decides whether it is answered
+    /// before the addressed table is resolved: a placeholder nothing defines stands for no
+    /// value at all, two literal `BETWEEN` bounds draw their range (or fail to) without any
+    /// schema, and the types a comparison ORDERS or a function takes a PREFIX of are that
+    /// operator's own vocabulary ([`Operator::vocabulary_is_its_own`]) — while what EQUALITY's
+    /// operand may be is a fact of the key SCHEMA, so a table that is not there answers ahead
+    /// of it.
+    settled_by_the_request: bool,
+}
+
+/// The defects `comparisons`' operands carry, in the order the expression wrote the operands
+/// and the clauses — empty where every operand is one its comparison can be made with.
 ///
-/// Both defects an operand can carry are read in this one walk, so a key condition carrying
-/// two of them is refused for the one its TEXT states first rather than for whichever check
-/// happened to run: a placeholder the request never defined stands for no value, and an
-/// operand its comparison or function cannot be made against at all is no operand for it
-/// ([`Operator::compares`]). What EQUALITY's operand may be beyond being a single value is
-/// the type the schema declares for the key it binds to, so that is settled where it binds
-/// and not here.
-fn first_operand_defect(comparisons: &[Comparison]) -> Option<OperandDefect> {
+/// Every defect an operand can carry is read in this ONE walk, so an expression carrying
+/// two of them earns the one its text states first, whichever kinds they are: a placeholder
+/// the request never defined stands for no value; an operand its comparison or function
+/// cannot be made against at all is no operand for it ([`Operator::compares`]); and the two
+/// bounds of a `BETWEEN` draw a range only when they are of one type and the right way round
+/// ([`crate::state::check_between_bounds`]). The per-operand rule is asked ahead of the two
+/// rules relating one `BETWEEN`'s bounds to EACH OTHER, exactly as the condition and filter
+/// grammar of this service asks them ([`crate::state::ParsedCondition`]): a bound of a type
+/// the comparator orders nothing in is no bound of a range to begin with.
+///
+/// The whole ordered list rather than its head alone, because WHICH of them can be answered
+/// depends on what is in hand: a defect only the key schema settles cannot be reported for a
+/// table that is not there, and then the request-settled defect the expression states after it
+/// is what the request earns ([`first_request_settled_defect`]).
+///
+/// What EQUALITY's operand may be beyond being a single value is the type the schema declares
+/// for the key it binds to, so that is settled where it binds and not here.
+fn operand_defects(comparisons: &[Comparison]) -> Vec<KeyConditionDefect> {
+    let mut defects = Vec::new();
     for comparison in comparisons {
         for operand in &comparison.operands {
             match operand {
-                Operand::Undefined(placeholder) => {
-                    return Some(OperandDefect::Undefined(placeholder.clone()))
-                }
+                Operand::Undefined(placeholder) => defects.push(KeyConditionDefect {
+                    refusal: OperandDefect::Undefined(placeholder.clone()).refusal(),
+                    settled_by_the_request: true,
+                }),
                 Operand::Defined(value) => {
                     // A legacy `KeyConditions` entry states its comparison as a
                     // `ComparisonOperator` value rather than as expression text, and its
@@ -1187,28 +1278,73 @@ fn first_operand_defect(comparisons: &[Comparison]) -> Option<OperandDefect> {
                     };
                     let datatype = crate::state::attribute_value_type(value);
                     if !written.compares(datatype) {
-                        return Some(OperandDefect::Type {
-                            written,
-                            datatype: datatype.to_string(),
+                        defects.push(KeyConditionDefect {
+                            refusal: OperandDefect::Type {
+                                written,
+                                datatype: datatype.to_string(),
+                            }
+                            .refusal(),
+                            settled_by_the_request: written.vocabulary_is_its_own(),
                         });
                     }
                 }
             }
         }
+        if comparison.operator != Operator::Between {
+            continue;
+        }
+        let (Some(low), Some(high)) = (
+            comparison.operands.first().and_then(Operand::defined),
+            comparison.operands.get(1).and_then(Operand::defined),
+        ) else {
+            continue;
+        };
+        if let Err(refusal) = crate::state::check_between_bounds(KEY_CONDITION_MEMBER, low, high) {
+            defects.push(KeyConditionDefect {
+                refusal,
+                settled_by_the_request: true,
+            });
+        }
     }
-    None
+    defects
+}
+
+/// The defect the first defective operand of `comparisons` carries — the one the expression's
+/// text states first ([`operand_defects`]).
+fn first_operand_defect(comparisons: &[Comparison]) -> Option<KeyConditionDefect> {
+    operand_defects(comparisons).into_iter().next()
+}
+
+/// The first defect of `comparisons`' operands the REQUEST alone settles, whichever position
+/// the expression wrote it in.
+///
+/// What a condition carrying a defect only the KEY SCHEMA can settle earns when there is no
+/// schema to settle it against: a refusal is reported only where the service can judge it, so
+/// the defect the expression states first is passed over and the request-settled defect after
+/// it is the answer. A condition carrying none at all is answered as the absent resource it
+/// addressed.
+fn first_request_settled_defect(comparisons: &[Comparison]) -> Option<KeyConditionDefect> {
+    operand_defects(comparisons)
+        .into_iter()
+        .find(|defect| defect.settled_by_the_request)
 }
 
 /// The key conditions a `Query` runs, encoded against the key schema the query was
 /// pointed at — the table's own, or a secondary index's.
-struct KeyCondition {
+///
+/// Reached by the FILTERED EXPORT surface as well: "this parameter uses the same syntax as
+/// `KeyConditionExpression` in `Query`" (`FilterSpecification$KeyConditionExpression`), so
+/// the export's own criteria are bound and read by this one resolution rather than by a
+/// second reading of the same member ([`crate::state::ExportSelection`]).
+#[derive(Debug)]
+pub(crate) struct KeyCondition {
     /// The attribute the partition key value below belongs to, which is how a STORED
     /// item's own value for it is found when the query reads an index.
     partition_name: String,
     /// Every key attribute that schema declares, in the order it declares them. Kept
     /// whether or not the condition constrains each of them, because they are key
     /// attributes of the schema being read either way — which is what a
-    /// `FilterExpression` may not name ([`Self::is_key`]).
+    /// `FilterExpression` may not name ([`Self::key_named_among`]).
     key_names: Vec<String>,
     partition: crate::state::AttributeValueKey,
     /// The equality conditions on the key attributes the comparison below does not
@@ -1220,6 +1356,7 @@ struct KeyCondition {
 }
 
 /// The comparison a key condition states on the sort key of the schema it reads.
+#[derive(Debug)]
 struct SortCondition {
     name: String,
     operator: Operator,
@@ -1252,18 +1389,18 @@ impl KeyCondition {
     /// ([`crate::state::Table::key_condition_value`]), whichever schema names it — both
     /// where the operand BINDS to that key attribute, so both only once the table the
     /// condition is read against has been resolved.
-    fn resolve(
+    pub(crate) fn resolve(
         table: &crate::state::Table,
         schema: &[KeySchemaElement],
         comparisons: Vec<Comparison>,
     ) -> Result<Self, crate::state::RequestError> {
-        // Every operand of an expression-stated condition was held to what an operand may BE
-        // when the expression was read ([`parse_key_condition_expression`]); a legacy
-        // `KeyConditions` entry states its operands directly and is held to that member's own
-        // rules. The walk stays here so this binding is total whichever reader produced the
-        // comparisons.
+        // The defects this condition's operands carry, read in the order the expression
+        // wrote them ([`operand_defects`]). The ones the REQUEST alone settles were already
+        // answered where the expression was parsed, so what reaches here is an operand
+        // EQUALITY cannot compare — a fact of the key schema, which is why it is asked only
+        // once the table the condition is read against has been resolved.
         if let Some(defect) = first_operand_defect(&comparisons) {
-            return Err(defect.refusal());
+            return Err(defect.refusal);
         }
         // ONE attribute carries ONE clause, whichever half of the key it is and however
         // many clauses the condition states in all ([`one_condition_per_key`]): a
@@ -1367,6 +1504,22 @@ impl KeyCondition {
                     operator: comparison.operator,
                     operands: encoded,
                 });
+            }
+        }
+        // A schema keyed on SEVERAL partition key attributes is read only when EVERY one of
+        // them carries an equality, and AWS states that rule over the attributes that carry
+        // none ([`hash_keys_need_equality`]) — the rule a condition over such a schema broke
+        // is that rule, whatever else the condition named, which is why it is stated ahead of
+        // the single element a one-attribute schema reports as missed.
+        if hash_names.len() > 1 {
+            let missing: Vec<String> = hash_names
+                .iter()
+                .zip(hashes.iter())
+                .filter(|(_, constrained)| constrained.is_none())
+                .map(|(name, _)| name.clone())
+                .collect();
+            if !missing.is_empty() {
+                return Err(hash_keys_need_equality(&missing));
             }
         }
         if non_key {
@@ -1491,7 +1644,7 @@ impl KeyCondition {
     ///
     /// That is how an entry of a secondary index is judged: the key values that order it
     /// are the item's own attributes, not the primary key the item is stored under.
-    fn matches_entry(
+    pub(crate) fn matches_entry(
         &self,
         table: &crate::state::Table,
         item: &crate::state::Item,
@@ -1595,11 +1748,21 @@ impl KeyCondition {
         })
     }
 
-    /// Whether `attribute` is a key attribute of the schema this query reads, which is
-    /// what a `FilterExpression` may not name — whether or not the condition constrains
-    /// it.
-    fn is_key(&self, attribute: &str) -> bool {
-        self.key_names.iter().any(|name| name == attribute)
+    /// The first key attribute of the schema this query reads that `filtered` names, or
+    /// `None` when it names none of them: what a `FilterExpression` may not speak of —
+    /// whether or not the condition constrains it.
+    ///
+    /// Answered in the order the SCHEMA declares its elements rather than in the order the
+    /// filter's attributes happen to be collected, so a filter naming both of a schema's
+    /// key attributes is refused for the partition key it named.
+    pub(crate) fn key_named_among<'n>(
+        &'n self,
+        filtered: &::std::collections::BTreeSet<String>,
+    ) -> Option<&'n str> {
+        self.key_names
+            .iter()
+            .map(String::as_str)
+            .find(|name| filtered.contains(*name))
     }
 }
 
@@ -1764,6 +1927,22 @@ fn not_an_indexable_operation() -> crate::state::RequestError {
     crate::state::RequestError::Validation(format!(
         "{}: Attempted conditional constraint is not an indexable operation",
         crate::state::INVALID_PARAMETER_CLAUSE
+    ))
+}
+
+/// The refusal for a key condition over a schema keyed on SEVERAL partition key attributes
+/// that leaves one of them without an equality condition.
+///
+/// A schema declaring more than one `HASH` element — "each global secondary index supports up
+/// to 4 partition keys" (`CreateTable$GlobalSecondaryIndexes`) — selects its entries by ALL of
+/// them together, so a read of it needs every one pinned to a single value. AWS names the
+/// partition key attributes that carry no equality, in the order the schema declares them,
+/// around fixed text: the same sentence its range-key counterpart states
+/// ([`range_keys_need_equality`]), over the half of the key schema this rule is about.
+fn hash_keys_need_equality(missing: &[String]) -> crate::state::RequestError {
+    crate::state::RequestError::Validation(format!(
+        "HASH key attributes {} must have equality conditions specified in the query",
+        missing.join(", ")
     ))
 }
 
@@ -2134,14 +2313,14 @@ fn multiple_attribute_names_in_one_condition() -> crate::state::RequestError {
 /// `ExpressionAttributeValues`.
 ///
 /// Every defect the PARSE reads is reported where it sits, so an expression carrying two
-/// of them earns the one its text states first: a syntax error, a substitution token the
-/// request uses but never defined, and an operand of a type the operator or function it was
-/// written with does not compare — the last two in the order the expression wrote the
-/// operands ([`first_operand_defect`]). All three are settled by the REQUEST alone, so all
-/// three are answered before any table is resolved; what the parse does NOT judge is how the
-/// condition BINDS to a key schema, which is read against the table the query is pointed at
+/// of them earns the one its text states first: a syntax error, and a substitution token the
+/// request uses but never defined ([`first_operand_defect`]). Both are settled by the
+/// REQUEST alone — an expression that dereferences a token nothing defines cannot be read as
+/// a condition at all — so both are answered before any table is resolved. What the parse
+/// does NOT judge is the condition ITSELF: the types its operands can be compared with, and
+/// how it BINDS to a key schema, are read against the table the query is pointed at
 /// ([`KeyCondition::resolve`]).
-fn parse_key_condition_expression(
+pub(crate) fn parse_key_condition_expression(
     expression: &str,
     names: Option<&std::collections::HashMap<String, String>>,
     values: Option<&std::collections::HashMap<String, AttributeValue>>,
@@ -2177,19 +2356,22 @@ fn parse_key_condition_expression(
         let error = parser.syntax();
         return Err(syntax(&parser, error));
     }
-    // A placeholder `ExpressionAttributeValues` does not define stands for no value, and an
-    // operand of a type the operator or function it was written with does not compare is no
-    // operand for it: both are settled by the REQUEST alone, so both are answered here,
-    // whatever table the request addressed — in the order the expression wrote the operands,
-    // so a condition carrying two defects earns the one its text states first.
+    // The defects the condition's OPERANDS carry are read in one walk, in the order the
+    // expression wrote them ([`operand_defects`]), and the FIRST of them is the one this
+    // request earns. Where that one is settled by the REQUEST — a placeholder
+    // `ExpressionAttributeValues` does not define, which stands for no value at all; two
+    // literal `BETWEEN` bounds that draw no range; an operand outside the vocabulary of the
+    // operator or function it was written with ([`Operator::vocabulary_is_its_own`]) — it is
+    // answered here, whatever table the request addressed and whatever else its text states.
+    // Where it is a fact of the key SCHEMA — what EQUALITY's operand may be — it is answered
+    // where the condition binds to that schema ([`KeyCondition::resolve`]), which is only once
+    // the addressed table has been resolved; a defect stated AFTER it is not reported in its
+    // place.
     if let Some(defect) = first_operand_defect(&comparisons) {
-        return Err(defect.refusal());
+        if defect.settled_by_the_request {
+            return Err(defect.refusal);
+        }
     }
-    // A `BETWEEN` whose bounds the request stated the wrong way round selects nothing
-    // whatever the table holds, which is the request's own mistake: held to the one
-    // statement of that rule every member a `BETWEEN` can be written in shares
-    // ([`crate::state::check_between_bounds`]).
-    check_between_bounds(&comparisons)?;
     // A reserved word written out as a name is refused once the expression has PARSED:
     // in an expression the grammar cannot read, a keyword is not yet an attribute name
     // at all, so the parse defect is what such a request earns. The rule itself is the
@@ -2211,38 +2393,28 @@ fn parse_key_condition_expression(
     Ok(comparisons)
 }
 
-/// This grammar's tokens as the redundant-parenthesis rule reads them: what opens a group,
-/// what closes one, and everything else ([`crate::state::GroupToken`]).
+/// This grammar's tokens as the rules about GROUPING read them: what opens a group, what
+/// closes one, what carries this grammar's one CALL's arguments, what it compares with, and
+/// everything else ([`crate::state::GroupToken`]).
 fn grouping_of(tokens: &[Token]) -> Vec<crate::state::GroupToken> {
     tokens
         .iter()
-        .map(|token| match token {
+        .enumerate()
+        .map(|(at, token)| match token {
+            Token::Open
+                if matches!(
+                    at.checked_sub(1).and_then(|before| tokens.get(before)),
+                    Some(Token::BeginsWith)
+                ) =>
+            {
+                crate::state::GroupToken::Call
+            }
             Token::Open => crate::state::GroupToken::Open,
             Token::Close => crate::state::GroupToken::Close,
+            Token::Compare(_) | Token::Between => crate::state::GroupToken::Comparator,
             _ => crate::state::GroupToken::Other,
         })
         .collect()
-}
-
-/// Hold every `BETWEEN` of a key condition to the order its two bounds have to be in.
-///
-/// Both bounds are operands the request stated, so the rule is settled before any table is
-/// resolved, in the one wording this service states it in
-/// ([`crate::state::check_between_bounds`]).
-fn check_between_bounds(comparisons: &[Comparison]) -> Result<(), crate::state::RequestError> {
-    for comparison in comparisons {
-        if comparison.operator != Operator::Between {
-            continue;
-        }
-        let (Some(low), Some(high)) = (
-            comparison.operands.first().and_then(Operand::defined),
-            comparison.operands.get(1).and_then(Operand::defined),
-        ) else {
-            continue;
-        };
-        crate::state::check_between_bounds(KEY_CONDITION_MEMBER, low, high)?;
-    }
-    Ok(())
 }
 
 /// Recursive-descent parser over the tokens of one key condition expression.
@@ -2265,6 +2437,19 @@ struct Parser<'a> {
     /// STOPS later still answers the defect the expression's text states first
     /// ([`parse_key_condition_expression`]).
     undefined: Option<String>,
+}
+
+/// Which of a key condition's two operand kinds the comparison's FIRST operand turned out
+/// to be, once whatever parentheses group that position have been read through.
+///
+/// A key condition compares one key attribute against one value, and the member's grammar
+/// writes that either way round, so the side the attribute stands on is a fact of the
+/// operand rather than of the token the comparison opens with.
+enum ComparisonSide {
+    /// The key attribute, resolved through `ExpressionAttributeNames`.
+    Attribute(String),
+    /// The value the attribute is compared against.
+    Value(Operand),
 }
 
 impl Parser<'_> {
@@ -2323,21 +2508,32 @@ impl Parser<'_> {
         Ok(comparisons)
     }
 
+    /// Enter one more level of parentheses, or refuse the expression for nesting deeper
+    /// than this member reads ([`MAX_EXPRESSION_DEPTH`]): the nesting is caller-chosen, so
+    /// without the cap the number of stack frames one request drives would be too.
+    fn descend(&mut self) -> Result<(), crate::state::RequestError> {
+        if self.depth >= MAX_EXPRESSION_DEPTH {
+            return Err(crate::state::RequestError::Validation(format!(
+                "Invalid KeyConditionExpression: an expression may nest at most \
+                 {MAX_EXPRESSION_DEPTH} levels of parentheses"
+            )));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
     /// `primary := '(' conjunction ')' | comparison`
     ///
-    /// The one recursive rule, bounded by [`MAX_EXPRESSION_DEPTH`] so the number of
-    /// frames a request can drive is a constant rather than the number of `(`
-    /// characters it sends.
+    /// The one recursive rule, bounded by [`Self::descend`] so the number of frames a
+    /// request can drive is a constant rather than the number of `(` characters it sends.
+    ///
+    /// A group whose closing `)` one of this member's comparators follows groups an
+    /// OPERAND of that comparison rather than a condition
+    /// ([`Self::group_states_an_operand`]), so it is left to the comparison below.
     fn primary(&mut self) -> Result<Vec<Comparison>, crate::state::RequestError> {
-        if self.peek() == Some(&Token::Open) {
-            if self.depth >= MAX_EXPRESSION_DEPTH {
-                return Err(crate::state::RequestError::Validation(format!(
-                    "Invalid KeyConditionExpression: an expression may nest at most \
-                     {MAX_EXPRESSION_DEPTH} levels of parentheses"
-                )));
-            }
+        if self.peek() == Some(&Token::Open) && !self.group_states_an_operand() {
             self.at += 1;
-            self.depth += 1;
+            self.descend()?;
             let inner = self.conjunction();
             self.depth -= 1;
             let inner = inner?;
@@ -2347,37 +2543,75 @@ impl Parser<'_> {
         Ok(vec![self.comparison()?])
     }
 
-    /// `comparison := name <op> :value | :value <op> name
-    ///              | name BETWEEN :low AND :high
-    ///              | begins_with '(' name ',' :prefix ')'`
+    /// Whether the group that starts here states an OPERAND of a comparison rather than a
+    /// condition, in the one reading of that rule every grammar of this service that groups
+    /// with parentheses is held to ([`crate::state::group_states_an_operand`]); this is
+    /// where this grammar's own tokens are read as grouping and as comparing
+    /// ([`grouping_of`]).
+    fn group_states_an_operand(&self) -> bool {
+        crate::state::group_states_an_operand(&grouping_of(self.tokens), self.at)
+    }
+
+    /// One OPERAND position of a key condition, read through the parentheses that group it.
+    ///
+    /// Parentheses group what the grammar reads at the position they stand in, and an
+    /// operand position reads an operand, so a pair written around one states that operand.
+    /// A pair that groups what is already grouped is refused once the whole expression has
+    /// parsed ([`crate::state::states_redundant_parentheses`]), and the nesting one operand
+    /// can state is bounded like every other ([`Self::descend`]).
+    fn grouped<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, crate::state::RequestError>,
+    ) -> Result<T, crate::state::RequestError> {
+        let mut groups = 0usize;
+        while self.peek() == Some(&Token::Open) {
+            self.at += 1;
+            self.descend()?;
+            groups += 1;
+        }
+        // The nesting this position entered is left behind whichever way the operand reads,
+        // so the level is given back before the read's own refusal is raised.
+        let read = read(self);
+        self.depth -= groups;
+        let read = read?;
+        for _ in 0..groups {
+            self.expect(&Token::Close)?;
+        }
+        Ok(read)
+    }
+
+    /// `comparison := operand <op> operand
+    ///              | operand BETWEEN operand AND operand
+    ///              | begins_with '(' operand ',' operand ')'`,
+    /// where `operand := '(' operand ')' | name | :value`.
     ///
     /// Either side of a comparison may carry the operand: a comparison written operand
     /// first states the MIRROR image of the operator it reads about the attribute
     /// ([`Operator::mirrored`]), while a refusal about the operand names the operator as
-    /// written.
+    /// written. Each operand position is read through whatever parentheses group it
+    /// ([`Self::grouped`]), so which side carries the attribute is read from the operand
+    /// itself rather than from the token the comparison opens with.
     fn comparison(&mut self) -> Result<Comparison, crate::state::RequestError> {
-        match self.peek().cloned() {
-            Some(Token::BeginsWith) => {
-                self.at += 1;
-                self.expect(&Token::Open)?;
-                let attribute = self.attribute()?;
-                self.expect(&Token::Comma)?;
-                let prefix = self.value()?;
-                self.expect(&Token::Close)?;
-                Ok(Comparison {
-                    attribute,
-                    operator: Operator::BeginsWith,
-                    written: Some(Operator::BeginsWith),
-                    operands: vec![prefix],
-                })
-            }
-            Some(Token::Value(placeholder)) => {
-                self.at += 1;
+        if self.peek() == Some(&Token::BeginsWith) {
+            self.at += 1;
+            self.expect(&Token::Open)?;
+            let attribute = self.attribute()?;
+            self.expect(&Token::Comma)?;
+            let prefix = self.value()?;
+            self.expect(&Token::Close)?;
+            return Ok(Comparison {
+                attribute,
+                operator: Operator::BeginsWith,
+                written: Some(Operator::BeginsWith),
+                operands: vec![prefix],
+            });
+        }
+        match self.grouped(Self::comparison_side)? {
+            ComparisonSide::Value(operand) => {
                 let Some(Token::Compare(written)) = self.peek().cloned() else {
                     return Err(self.syntax());
                 };
                 self.at += 1;
-                let operand = self.placeholder_value(&placeholder);
                 let attribute = self.attribute()?;
                 Ok(Comparison {
                     attribute,
@@ -2386,48 +2620,62 @@ impl Parser<'_> {
                     operands: vec![operand],
                 })
             }
+            ComparisonSide::Attribute(attribute) => match self.peek().cloned() {
+                Some(Token::Compare(operator)) => {
+                    self.at += 1;
+                    let operand = self.value()?;
+                    Ok(Comparison {
+                        attribute,
+                        operator,
+                        written: Some(operator),
+                        operands: vec![operand],
+                    })
+                }
+                Some(Token::Between) => {
+                    self.at += 1;
+                    let low = self.value()?;
+                    self.expect(&Token::And)?;
+                    let high = self.value()?;
+                    Ok(Comparison {
+                        attribute,
+                        operator: Operator::Between,
+                        written: Some(Operator::Between),
+                        operands: vec![low, high],
+                    })
+                }
+                _ => Err(self.syntax()),
+            },
+        }
+    }
+
+    /// The operand a comparison opens with: the key ATTRIBUTE, or the `:value` a condition
+    /// written operand-first compares it against.
+    fn comparison_side(&mut self) -> Result<ComparisonSide, crate::state::RequestError> {
+        match self.peek().cloned() {
+            Some(Token::Value(placeholder)) => {
+                self.at += 1;
+                Ok(ComparisonSide::Value(
+                    self.placeholder_value(&placeholder),
+                ))
+            }
             Some(Token::Name(name)) => {
                 self.at += 1;
-                let attribute = self.resolve_name(&name)?;
-                match self.peek().cloned() {
-                    Some(Token::Compare(operator)) => {
-                        self.at += 1;
-                        let operand = self.value()?;
-                        Ok(Comparison {
-                            attribute,
-                            operator,
-                            written: Some(operator),
-                            operands: vec![operand],
-                        })
-                    }
-                    Some(Token::Between) => {
-                        self.at += 1;
-                        let low = self.value()?;
-                        self.expect(&Token::And)?;
-                        let high = self.value()?;
-                        Ok(Comparison {
-                            attribute,
-                            operator: Operator::Between,
-                            written: Some(Operator::Between),
-                            operands: vec![low, high],
-                        })
-                    }
-                    _ => Err(self.syntax()),
-                }
+                Ok(ComparisonSide::Attribute(self.resolve_name(&name)?))
             }
             _ => Err(self.syntax()),
         }
     }
 
-    /// An attribute name token, resolved through `ExpressionAttributeNames`.
+    /// An attribute name token, resolved through `ExpressionAttributeNames` and read
+    /// through whatever parentheses group that operand position ([`Self::grouped`]).
     fn attribute(&mut self) -> Result<String, crate::state::RequestError> {
-        match self.peek().cloned() {
+        self.grouped(|parser| match parser.peek().cloned() {
             Some(Token::Name(name)) => {
-                self.at += 1;
-                self.resolve_name(&name)
+                parser.at += 1;
+                parser.resolve_name(&name)
             }
-            _ => Err(self.syntax()),
-        }
+            _ => Err(parser.syntax()),
+        })
     }
 
     /// A `:placeholder` token, read through `ExpressionAttributeValues`. Neither what the
@@ -2441,16 +2689,17 @@ impl Parser<'_> {
     /// `begins_with` reads as an operand that is itself an OPERATION, which is the member's
     /// other named defect ([`nested_operation_key_condition`] — a function written as a NAME
     /// applied to arguments never reaches here, because the lexer answers it there).
+    /// Read through whatever parentheses group that operand position ([`Self::grouped`]).
     fn value(&mut self) -> Result<Operand, crate::state::RequestError> {
-        match self.peek().cloned() {
+        self.grouped(|parser| match parser.peek().cloned() {
             Some(Token::Value(placeholder)) => {
-                self.at += 1;
-                Ok(self.placeholder_value(&placeholder))
+                parser.at += 1;
+                Ok(parser.placeholder_value(&placeholder))
             }
             Some(Token::Name(_)) => Err(multiple_attribute_names_in_one_condition()),
             Some(Token::BeginsWith) => Err(nested_operation_key_condition()),
-            _ => Err(self.syntax()),
-        }
+            _ => Err(parser.syntax()),
+        })
     }
 
     /// What a `:placeholder` stands for, or the placeholder itself where the request never

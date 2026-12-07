@@ -26,10 +26,11 @@
 use std::collections::BTreeMap;
 
 use super::{
-    ComAmazonawsEc2Amazonec2State, MAX_STORED_BYTES, MAX_STORED_RECORDS_PER_STORE,
-    PROPAGATION_STATE_ENABLED, ROUTE_LIMIT_EXCEEDED, STORED_RECORD_OVERHEAD_BYTES,
-    TRANSIT_GATEWAY_ATTACHMENT_STATE_AVAILABLE, TransitGatewayAttachmentView,
-    canonical_cidr_block, held_ipv4_cidr_blocks, held_ipv6_cidr_blocks,
+    ComAmazonawsEc2Amazonec2State, INVALID_ROUTE_NOT_FOUND, MAX_STORED_BYTES,
+    MAX_STORED_RECORDS_PER_STORE, PROPAGATION_STATE_ENABLED, ROUTE_LIMIT_EXCEEDED,
+    STORED_RECORD_OVERHEAD_BYTES, TRANSIT_GATEWAY_ATTACHMENT_STATE_AVAILABLE,
+    TransitGatewayAttachmentView, canonical_cidr_block, held_ipv4_cidr_blocks,
+    held_ipv6_cidr_blocks,
 };
 use crate::ops::types::{TransitGatewayRoute, TransitGatewayRouteAttachment};
 use crate::scaffolded::Scaffolded;
@@ -52,6 +53,15 @@ pub const TRANSIT_GATEWAY_ROUTE_STATE_ACTIVE: &str = "active";
 /// (`CreateTransitGatewayRouteRequest$Blackhole`): a blackhole route forwards to nothing, so
 /// its state says so rather than reporting it `active` beside an attachment it does not have.
 pub const TRANSIT_GATEWAY_ROUTE_STATE_BLACKHOLE: &str = "blackhole";
+
+/// A route that is no longer in its table: that same catalog's `deleted`, and the state AWS's
+/// own `delete-transit-gateway-route` example answers the route it just removed in.
+///
+/// TERMINAL, and reported by the delete alone: the record LEAVES the store, so nothing a later
+/// read of the table reports is ever in this state — the catalog's `deleting` is the transient
+/// a route of this emulator never occupies, because the delete takes the route out under the
+/// same lock that resolved it.
+pub const TRANSIT_GATEWAY_ROUTE_STATE_DELETED: &str = "deleted";
 
 /// A route a caller created: the `static` member of `TransitGatewayRouteType`
 /// ([`crate::ops::types::TRANSIT_GATEWAY_ROUTE_TYPE_VALUES`] — `propagated`, `static`).
@@ -121,6 +131,61 @@ pub fn transit_gateway_route_limit_exceeded<E>(route_table_id: &str) -> Scaffold
     )
 }
 
+/// Refuse a route the named transit gateway route table already holds for that destination:
+/// HTTP 400 [`super::ROUTE_ALREADY_EXISTS`], in the sentence the transit gateway surface words
+/// that code with — `Route <destination> already exists in Transit Gateway Route Table
+/// <table id>.` — naming BOTH sides of the conflict.
+///
+/// NOT [`super::route_already_exists`]'s destination-only sentence, which is what the routes of
+/// a VPC route table answer: a route is named by the pair (table, destination) here, so the
+/// refusal names the table the request addressed as well, the way the Client VPN surface's own
+/// duplicate-route sentence does ([`super::client_vpn_duplicate_route`]). Which sentence
+/// an operation answers one code with is a fact of that operation, read off its own refusal.
+///
+/// Both variable parts come from the REQUEST — the destination it named and the table it named
+/// it in — each bounded the way every refusal of this crate bounds a value the caller chose.
+pub fn transit_gateway_route_already_exists<E>(
+    destination: &str,
+    route_table_id: &str,
+) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        super::ROUTE_ALREADY_EXISTS,
+        400,
+        format!(
+            "Route {destination} already exists in Transit Gateway Route Table {table}.",
+            destination = crate::ops::delete_coip_cidr::echoed_cidr(destination),
+            table = super::echoed_resource_id(route_table_id),
+        ),
+    )
+}
+
+/// Refuse a destination the named transit gateway route table holds no route for: HTTP 400
+/// [`INVALID_ROUTE_NOT_FOUND`] ("The specified route does not exist"), the code this crate
+/// already answers a route it cannot resolve in a route table that DOES exist with
+/// ([`super::local_gateway_route_not_found`],
+/// [`super::transit_gateway_prefix_list_reference_not_found`]) — a different answer from the
+/// route table's own `.NotFound`, so a client can tell "no such route table" from "no route for
+/// that destination in it".
+///
+/// The counterpart of [`transit_gateway_route_already_exists`], in the sentence the transit
+/// gateway surface words a route of a PAIR with — `Route <destination> does not exists in
+/// Transit Gateway Route Table <table id>.`, the fixed text EC2 answers this pair with, odd
+/// grammar and all: a route of a transit gateway is named by (table, destination), so the
+/// refusal names both sides. Both variable parts come from the REQUEST — the destination it
+/// named and the table it named it in — each bounded the way every refusal of this crate bounds
+/// a value the caller chose.
+pub fn transit_gateway_route_not_found<E>(destination: &str, route_table_id: &str) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_ROUTE_NOT_FOUND,
+        400,
+        format!(
+            "Route {destination} does not exists in Transit Gateway Route Table {table}.",
+            destination = crate::ops::delete_coip_cidr::echoed_cidr(destination),
+            table = super::echoed_resource_id(route_table_id),
+        ),
+    )
+}
+
 /// What one transit gateway route is written with: the table it goes in, the destination that
 /// names it there, and the attachment it forwards to — `None` for a route that drops the
 /// traffic matching it.
@@ -138,6 +203,108 @@ pub struct TransitGatewayRouteSpec {
     /// The attachment the route forwards matching traffic to, as a report of the route names
     /// it; `None` for a blackhole route, which forwards to nothing.
     pub attachment: Option<TransitGatewayRouteAttachment>,
+}
+
+/// The values the EC2 filter `name` compares against the transit gateway route `route`, for the
+/// filters that compare an ATTRIBUTE of the route — or of one of its attachments — as text.
+///
+/// The ONE such reader for this crate: every operation that narrows the routes of a transit
+/// gateway route table (`SearchTransitGatewayRoutes` and `ExportTransitGatewayRoutes`) publishes
+/// the same attribute names out of one union, so what a name compares against belongs here
+/// rather than once per operation, where two copies could answer one name differently. What
+/// stays with the operation is which of these names it DOCUMENTS at all: a name its own
+/// `Filters` doc does not list is refused by that operation before anything is compared.
+///
+/// A filter naming an attribute this route does not carry compares against NO values, so it
+/// selects nothing — the same answer AWS gives for any attribute a resource holds no value for.
+/// The `attachment.*` names compare against EVERY attachment of the route, because one filter
+/// value matching any of them is what "the id of the transit gateway attachment" asks. The
+/// `route-search.*` names are not here: they relate CIDR BLOCKS rather than text, and are
+/// answered by the crate's shared [`super::RouteSearch`].
+pub fn transit_gateway_route_filter_values<'a>(
+    route: &'a TransitGatewayRoute,
+    name: &str,
+) -> Vec<::std::borrow::Cow<'a, str>> {
+    use ::std::borrow::Cow;
+
+    let text = |value: Option<&'a str>| -> Vec<Cow<'a, str>> {
+        value.map(Cow::Borrowed).into_iter().collect()
+    };
+    let attachments = || {
+        route
+            .transit_gateway_attachments
+            .as_deref()
+            .unwrap_or_default()
+    };
+    let of_each = |member: fn(&'a TransitGatewayRouteAttachment) -> Option<&'a str>| {
+        attachments()
+            .iter()
+            .filter_map(member)
+            .map(Cow::Borrowed)
+            .collect()
+    };
+    match name {
+        // "attachment.transit-gateway-attachment-id - The id of the transit gateway attachment."
+        "attachment.transit-gateway-attachment-id" => {
+            of_each(|attachment| attachment.transit_gateway_attachment_id.as_deref())
+        }
+        // "attachment.resource-id - The resource id of the transit gateway attachment."
+        "attachment.resource-id" => of_each(|attachment| attachment.resource_id.as_deref()),
+        // "attachment.resource-type - The attachment resource type."
+        "attachment.resource-type" => of_each(|attachment| attachment.resource_type.as_deref()),
+        // "prefix-list-id - The ID of the prefix list": the prefix list a route that came from
+        // a prefix list reference names (`TransitGatewayRoute$PrefixListId`).
+        "prefix-list-id" => text(route.prefix_list_id.as_deref()),
+        // "state - The state of the route (active | blackhole)."
+        "state" => text(route.state.as_deref()),
+        // "transit-gateway-route-destination-cidr-block - The CIDR range": the destination the
+        // route matches, which is also what names it inside its table.
+        "transit-gateway-route-destination-cidr-block" => {
+            text(route.destination_cidr_block.as_deref())
+        }
+        // "type - The type of route (propagated | static)."
+        "type" => text(route.r#type.as_deref()),
+        // A name no operation documents compares against nothing, so it can never widen a
+        // result: each caller has already refused it before reaching here.
+        _ => Vec::new(),
+    }
+}
+
+/// One static transit gateway route, as every writer of one stores it.
+///
+/// The ONE place a transit gateway route is built, so a create
+/// ([`ComAmazonawsEc2Amazonec2State::insert_transit_gateway_route`]), a replacement
+/// ([`ComAmazonawsEc2Amazonec2State::replace_transit_gateway_route`]) and every later reader of
+/// one report the same member set. What the request does not decide is decided here:
+///
+/// * the type, which "Creates a static route for the specified transit gateway route table"
+///   (`CreateTransitGatewayRoute`) fixes at [`TRANSIT_GATEWAY_ROUTE_TYPE_STATIC`];
+/// * the state, which is [`TRANSIT_GATEWAY_ROUTE_STATE_BLACKHOLE`] for a route that drops the
+///   traffic it matches and [`TRANSIT_GATEWAY_ROUTE_STATE_ACTIVE`] for one that forwards it —
+///   both terminal, so the clock owes such a route no later move;
+/// * `PrefixListId` and `TransitGatewayRouteTableAnnouncementId`, which name the OTHER two ways
+///   a route reaches a table (a prefix list reference and a route table announcement) and so
+///   are left unset on a route a caller named a CIDR range for.
+fn static_transit_gateway_route(spec: TransitGatewayRouteSpec) -> TransitGatewayRoute {
+    let blackhole = spec.attachment.is_none();
+    TransitGatewayRoute {
+        destination_cidr_block: Some(spec.destination_cidr_block),
+        prefix_list_id: None,
+        transit_gateway_route_table_announcement_id: None,
+        // "The attachments" (`TransitGatewayRoute$TransitGatewayAttachments`): the one the
+        // route forwards to, and nothing at all for a blackhole route — a dropped packet
+        // reaches no attachment.
+        transit_gateway_attachments: spec.attachment.map(|attachment| vec![attachment]),
+        r#type: Some(TRANSIT_GATEWAY_ROUTE_TYPE_STATIC.to_string()),
+        state: Some(
+            if blackhole {
+                TRANSIT_GATEWAY_ROUTE_STATE_BLACKHOLE
+            } else {
+                TRANSIT_GATEWAY_ROUTE_STATE_ACTIVE
+            }
+            .to_string(),
+        ),
+    }
 }
 
 impl ComAmazonawsEc2Amazonec2State {
@@ -166,17 +333,9 @@ impl ComAmazonawsEc2Amazonec2State {
     /// such table, that table already holds a route for the destination, or the route does not
     /// fit inside the store's bounds.
     ///
-    /// The ONE place a transit gateway route is built, so the create and every later reader of
-    /// one report the same member set. What the request does not decide is decided here:
-    ///
-    /// * the type, which "Creates a static route for the specified transit gateway route table"
-    ///   (`CreateTransitGatewayRoute`) fixes at [`TRANSIT_GATEWAY_ROUTE_TYPE_STATIC`];
-    /// * the state, which is [`TRANSIT_GATEWAY_ROUTE_STATE_BLACKHOLE`] for a route that drops
-    ///   the traffic it matches and [`TRANSIT_GATEWAY_ROUTE_STATE_ACTIVE`] for one that
-    ///   forwards it — both terminal, so the clock owes a created route no later move;
-    /// * `PrefixListId` and `TransitGatewayRouteTableAnnouncementId`, which name the OTHER two
-    ///   ways a route reaches a table (a prefix list reference and a route table announcement)
-    ///   and so are left unset on a route a caller named a CIDR range for.
+    /// The route itself is built the one way every writer of one builds it
+    /// ([`static_transit_gateway_route`]), so the create and every later reader of one report
+    /// the same member set.
     ///
     /// Like every other insert of this crate, the caller-chosen bytes of the record are charged
     /// against the store's byte budget here, so no path can store a route uncharged.
@@ -206,25 +365,7 @@ impl ComAmazonawsEc2Amazonec2State {
         {
             return None;
         }
-        let blackhole = spec.attachment.is_none();
-        let route = TransitGatewayRoute {
-            destination_cidr_block: Some(spec.destination_cidr_block),
-            prefix_list_id: None,
-            transit_gateway_route_table_announcement_id: None,
-            // "The attachments" (`TransitGatewayRoute$TransitGatewayAttachments`): the one the
-            // route forwards to, and nothing at all for a blackhole route — a dropped packet
-            // reaches no attachment.
-            transit_gateway_attachments: spec.attachment.map(|attachment| vec![attachment]),
-            r#type: Some(TRANSIT_GATEWAY_ROUTE_TYPE_STATIC.to_string()),
-            state: Some(
-                if blackhole {
-                    TRANSIT_GATEWAY_ROUTE_STATE_BLACKHOLE
-                } else {
-                    TRANSIT_GATEWAY_ROUTE_STATE_ACTIVE
-                }
-                .to_string(),
-            ),
-        };
+        let route = static_transit_gateway_route(spec);
         let payload_bytes = transit_gateway_route_payload_bytes(&route);
         if self.would_exceed_stored_bytes(payload_bytes) {
             return None;
@@ -233,6 +374,54 @@ impl ComAmazonawsEc2Amazonec2State {
         // route that was not stored.
         self.transit_gateway_routes.insert(key, route.clone());
         self.add_stored_bytes(payload_bytes);
+        Some(route)
+    }
+
+    /// Point the static route the transit gateway route table its spec names holds for that
+    /// spec's destination at what the spec names instead — storing it when the table holds no
+    /// static route for that destination yet — and answer the route as the store now holds it.
+    ///
+    /// "Replaces the specified route in the specified transit gateway route table"
+    /// (`ReplaceTransitGatewayRoute`): a route of a transit gateway is named by the destination
+    /// it matches inside one table, so the replacement is the route THAT PAIR names, built the
+    /// one way [`Self::insert_transit_gateway_route`] builds one
+    /// ([`static_transit_gateway_route`]) — a re-pointed route therefore carries no member of
+    /// the target it used to have, and a route pointed at a blackhole reports no attachment at
+    /// all.
+    ///
+    /// The bytes of the record it replaces are given back and the new record's charged, so the
+    /// store's byte budget holds exactly what it holds now; a replacement that would take the
+    /// store past that budget is declined with NOTHING written, like every other write here.
+    ///
+    /// `None`, with nothing written, for a table the store does not hold or a route that does
+    /// not fit inside the store's bounds.
+    pub fn replace_transit_gateway_route(
+        &mut self,
+        spec: TransitGatewayRouteSpec,
+    ) -> Option<TransitGatewayRoute> {
+        let key = (
+            spec.transit_gateway_route_table_id.clone(),
+            spec.destination_cidr_block.clone(),
+        );
+        // A destination the table holds no static route for is one this call PUTS there, which
+        // is the writer that admits a new route — every bound a create is held against, the
+        // table it names included, is therefore asked by it rather than restated here.
+        let Some(held) = self.transit_gateway_routes.get(&key) else {
+            return self.insert_transit_gateway_route(spec);
+        };
+        let released = transit_gateway_route_payload_bytes(held);
+        let route = static_transit_gateway_route(spec);
+        let charged = transit_gateway_route_payload_bytes(&route);
+        // Only what the replacement ADDS is asked of the budget: the record being replaced is
+        // already charged, and its bytes are given back below.
+        if self.would_exceed_stored_bytes(charged.saturating_sub(released)) {
+            return None;
+        }
+        // The write FIRST and the charge after it, so the budget can never be charged for a
+        // route that was not stored.
+        self.transit_gateway_routes.insert(key, route.clone());
+        self.release_stored_bytes(released);
+        self.add_stored_bytes(charged);
         Some(route)
     }
 
@@ -278,6 +467,35 @@ impl ComAmazonawsEc2Amazonec2State {
                 self.release_stored_bytes(transit_gateway_route_payload_bytes(&route));
             }
         }
+    }
+
+    /// Take the route the transit gateway route table `route_table_id` holds for `destination`
+    /// out of that table, and answer it in the terminal [`TRANSIT_GATEWAY_ROUTE_STATE_DELETED`]
+    /// state EC2 reports a deleted transit gateway route in — or `None` when that table holds
+    /// no route for the destination.
+    ///
+    /// `destination` is the CANONICAL form of the prefix
+    /// ([`super::canonical_cidr_block`]), which is what names a route inside its table, so every
+    /// spelling of one address prefix reaches the one route it names.
+    ///
+    /// The record LEAVES the store rather than lingering in a `deleted` state: a deleted route
+    /// is not in the route table any more, so neither `SearchTransitGatewayRoutes` nor
+    /// `ExportTransitGatewayRoutes` may report it and a second delete of the same destination
+    /// has nothing to remove. The caller-chosen bytes it held go back to the budget — exactly
+    /// what [`Self::insert_transit_gateway_route`] charged for it, through the one definition of
+    /// that charge ([`transit_gateway_route_payload_bytes`]), the same pairing
+    /// [`Self::remove_transit_gateway_routes_of`] keeps when a whole table goes.
+    pub fn remove_transit_gateway_route(
+        &mut self,
+        route_table_id: &str,
+        destination: &str,
+    ) -> Option<TransitGatewayRoute> {
+        let mut route = self
+            .transit_gateway_routes
+            .remove(&(route_table_id.to_string(), destination.to_string()))?;
+        self.release_stored_bytes(transit_gateway_route_payload_bytes(&route));
+        route.state = Some(TRANSIT_GATEWAY_ROUTE_STATE_DELETED.to_string());
+        Some(route)
     }
 
     /// The address prefixes the resource of the transit gateway attachment `attachment_id`

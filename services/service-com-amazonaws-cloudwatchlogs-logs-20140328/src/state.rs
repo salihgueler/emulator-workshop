@@ -265,6 +265,9 @@ pub mod log_alarm_queries;
 mod scheduled_query_rules;
 pub use scheduled_query_rules::*;
 
+/// The magnitude a scheduled query's epoch instants are stated in.
+pub mod scheduled_query_epoch;
+
 /// The EXECUTIONS of a scheduled query — the runs its own schedule makes due — as they are
 /// recorded, run and reported.
 pub mod scheduled_query_executions;
@@ -292,6 +295,11 @@ pub use integration_records::*;
 /// index policy, a subscription-filter policy and a data-protection policy.
 mod policy_documents;
 pub use policy_documents::*;
+
+/// The account-level RETENTION policies: what one states, which log groups it applies to,
+/// and the retention a log group is left with once they are resolved against its own.
+mod account_retention;
+pub use account_retention::*;
 
 /// The refusal a data protection policy document that is not JSON at all is answered with,
 /// which reports the service's own JSON parser rather than any rule about the policy.
@@ -347,6 +355,10 @@ pub mod log_stream_creation;
 /// carries, and what one answers. The seam that serves them is
 /// `crate::service::http_ingestion`.
 pub mod http_ingestion;
+
+/// The OpenTelemetry protocol's own wire encoding, which the OTLP logs endpoint of that
+/// ingestion surface reads a request body in and answers in.
+pub mod open_telemetry;
 
 /// Per-service state for com-amazonaws-cloudwatchlogs-logs-20140328. A handler reaches it through [`service_state`].
 #[derive(Debug, Default)]
@@ -1178,6 +1190,22 @@ pub struct AccountPolicyRecord {
     /// `AccountPolicy$lastUpdatedTime` — "The date and time that this policy was most
     /// recently updated."
     pub last_updated_time_ms: i64,
+    /// The instant this policy was CREATED, which a later put under the same type and name
+    /// updates rather than restamps.
+    ///
+    /// No member reports it, and two rules of the retention policies are stated over it:
+    /// which log groups a `NEW_ONLY` enforcement mode reaches ("log groups that are created
+    /// after you create the policy") and which of two policies stating the same retention
+    /// is reported for a log group ("the policy that was created first").
+    pub created_time_ms: i64,
+    /// The retention this policy puts on the log groups it selects, and the instant that
+    /// retention takes effect ([`RetentionEffect`]).
+    ///
+    /// `Some` only for a [`POLICY_TYPE_RETENTION`] policy: it is what that type's
+    /// `policyDocument` states, read when the put accepted the document
+    /// ([`check_retention_policy_document`]), and no other type's document states a
+    /// retention.
+    pub retention: Option<RetentionEffect>,
 }
 
 impl AccountPolicyRecord {
@@ -1313,6 +1341,21 @@ impl ImportTaskRecord {
         }
     }
 
+    /// Cancel this import: the task reaches [`IMPORT_STATUS_CANCELLED`] at `now_ms` and owes
+    /// the clock no further transition, so the completion it was armed for is DISCARDED rather
+    /// than materialised later over the cancellation. The import stops moving data at that
+    /// instant, so the batches it is grouped into settle with it
+    /// ([`Self::materialize_due_batch_transitions`]): one whose own instant had already passed
+    /// is `COMPLETED`, and one the import never got to takes the status the task stopped in.
+    /// Only a task that is not [`Self::is_terminal`] has an import left to cancel —
+    /// `CancelImportTask` "cancels an ACTIVE import task".
+    pub fn cancel(&mut self, now_ms: i64) {
+        self.import_status = IMPORT_STATUS_CANCELLED.to_string();
+        self.last_updated_time_ms = now_ms;
+        self.completion_due_ms = None;
+        self.materialize_due_batch_transitions(now_ms);
+    }
+
     /// Materialise the status changes the clock owes this task: a running import whose
     /// completion instant has passed is `COMPLETED`, updated AT that instant and not at
     /// the time something happened to look — and the batches it is grouped into move with it
@@ -1359,6 +1402,18 @@ pub struct QueryRecord {
     /// Every log group this query reads, resolved to log group NAMES from whichever member
     /// the start named them by. Empty for a query whose `SOURCE` command selects its own.
     pub log_group_names: Vec<String>,
+    /// The same log groups as the start IDENTIFIED them: the identifier each one was submitted
+    /// under — a bare log-group name, or either ARN form of one — one per group in
+    /// [`Self::log_group_names`].
+    ///
+    /// `ListLogGroupsForQuery` reports "the names and ARNs of the log groups that were
+    /// processed in the query" from this list, so a caller reads back the identifiers it
+    /// passed rather than a form this service re-rendered them in.
+    ///
+    /// Defaults to [`Self::log_group_names`], which is the identifier form of a query whose
+    /// groups were SELECTED rather than named one by one: a selection names no identifier for
+    /// the groups it matches, so each is identified by its own name.
+    pub log_group_identifiers: Vec<String>,
     /// `StartQuery$startTime` — the beginning of the time range queried, in epoch SECONDS,
     /// the unit that member documents ("Specified as epoch time, the number of seconds since
     /// January 1, 1970, 00:00:00 UTC").
@@ -1432,6 +1487,7 @@ impl QueryRecord {
                 [only] => Some(only.clone()),
                 _ => None,
             },
+            log_group_identifiers: log_group_names.clone(),
             log_group_names,
             start_time_secs,
             end_time_secs,
@@ -1493,6 +1549,10 @@ impl QueryRecord {
     ///
     /// The OpenSearch languages have source and limit syntax of their own, so a query written
     /// in one of them reports the text that was submitted.
+    ///
+    /// The `SOURCE` command states the range in the epoch MILLISECONDS its arguments are
+    /// written in, which is not the unit `StartQuery` takes the range in
+    /// ([`source_range_start_ms`], [`source_range_end_ms`]).
     pub fn set_effective_query_string(&mut self, selects_own_sources: bool) {
         if self.query_language != DEFAULT_QUERY_LANGUAGE {
             self.effective_query_string = self.query_string.clone();
@@ -1508,8 +1568,8 @@ impl QueryRecord {
             effective.push_str(&format!(
                 "{EFFECTIVE_SOURCE_COMMAND} {} {EFFECTIVE_SOURCE_START}{} {EFFECTIVE_SOURCE_END}{} {STAGE_SEPARATOR} ",
                 sources.join(", "),
-                self.start_time_secs,
-                self.end_time_secs,
+                source_range_start_ms(self.start_time_secs),
+                source_range_end_ms(self.end_time_secs),
             ));
         }
         effective.push_str(&self.query_string);
@@ -1597,11 +1657,32 @@ const EFFECTIVE_SOURCE_COMMAND: &str = "SOURCE";
 const QUOTED_SOURCE_NAME: &str = "\"";
 
 /// The `SOURCE` argument stating the beginning of the range the query reads, followed by the
-/// instant itself: the `startTime` the start named, as it named it.
+/// instant itself ([`source_range_start_ms`]).
 const EFFECTIVE_SOURCE_START: &str = "START=";
 
-/// The `SOURCE` argument stating the end of that range. See [`EFFECTIVE_SOURCE_START`].
+/// The `SOURCE` argument stating the end of that range. See [`EFFECTIVE_SOURCE_START`] and
+/// [`source_range_end_ms`].
 const EFFECTIVE_SOURCE_END: &str = "END=";
+
+/// The instant the `SOURCE` command of an effective query string states as the BEGINNING of
+/// the range, in the epoch MILLISECONDS that command's arguments are written in — a
+/// pipelined query bounds its sources in the same unit a log event carries its timestamp in,
+/// while `StartQuery$startTime` is "epoch time, the number of seconds since January 1, 1970".
+/// A bound stated in seconds names a whole second, so the range opens at the FIRST
+/// millisecond of the second the start named.
+fn source_range_start_ms(start_time_secs: i64) -> i64 {
+    start_time_secs.saturating_mul(MILLIS_PER_SECOND)
+}
+
+/// The instant that command states as the END of the range, in the same unit
+/// ([`source_range_start_ms`]). "The range is inclusive, so the specified end time is included
+/// in the query" (`StartQuery$endTime`), so a range ending at a stated second covers every
+/// millisecond of that second and closes at its LAST one.
+fn source_range_end_ms(end_time_secs: i64) -> i64 {
+    end_time_secs
+        .saturating_mul(MILLIS_PER_SECOND)
+        .saturating_add(MILLIS_PER_SECOND - 1)
+}
 
 /// What separates two commands of a Logs Insights QL query: "The processors work one after
 /// another, in the order that you list them, like a pipeline" — the pipe every stage of a
@@ -1878,6 +1959,20 @@ pub fn mint_import_task_id(seq: u64) -> String {
     mint_uuid_from_seq(seq)
 }
 
+/// Whether `value` is written in the UUID form every id this service mints one as carries
+/// ([`mint_uuid_from_seq`]): the five hyphen-separated hexadecimal groups of 8-4-4-4-12
+/// characters a UUID is rendered in.
+///
+/// The maintained UUID parser decides what parses, and the parsed value is compared back
+/// against the text it was read from — folded to lower case, because the form is the groups
+/// and the hyphens rather than the case the hexadecimal is written in — so the simple
+/// (unhyphenated), braced and URN spellings it also accepts are not read as this form: an id
+/// written in one of those is not one this service ever handed out.
+pub fn is_uuid_form(value: &str) -> bool {
+    ::uuid::Uuid::parse_str(value)
+        .is_ok_and(|parsed| parsed.hyphenated().to_string() == value.to_lowercase())
+}
+
 /// The id `CreateExportTask` gives the task it creates — "The ID of the export task" —
 /// minted from the store's monotonic export-task counter so it is unique for the life of the
 /// store and DERIVED FROM STORED STATE.
@@ -1929,8 +2024,12 @@ pub use vended_log_templates::{
 ///
 /// One service sends the log types of EVERY row the catalogue holds for it — a service has one
 /// row per kind of resource, and a log type one of its resources sends is one that service
-/// sends — listed in the order the catalogue states them and without repeating a type two of
-/// its rows share.
+/// sends — without repeating a type two of its rows share, and listed in the order the `logType`
+/// member's own catalogue names them ([`VENDED_LOG_TYPES`], read as one list across every
+/// sender). That order is the member's rather than the order
+/// [`CONFIGURATION_TEMPLATE_SOURCES`] publishes this service's rows in, because this list is
+/// what a refusal states as the options a sending service supports, which is a statement about
+/// the member's catalogue.
 pub fn delivery_source_log_types(resource_arn: &str) -> Option<Vec<&'static str>> {
     let service = delivery_source_service(resource_arn)?;
     let mut published: Vec<&'static str> = Vec::new();
@@ -1944,6 +2043,12 @@ pub fn delivery_source_log_types(resource_arn: &str) -> Option<Vec<&'static str>
             }
         }
     }
+    published.sort_by_key(|log_type| {
+        VENDED_LOG_TYPES
+            .iter()
+            .position(|named| named == log_type)
+            .unwrap_or(VENDED_LOG_TYPES.len())
+    });
     (!published.is_empty()).then_some(published)
 }
 
@@ -2167,8 +2272,14 @@ pub struct LogGroupRecord {
     /// (`LogGroup$bearerTokenAuthenticationEnabled`: "Indicates whether bearer token
     /// authentication is enabled for this log group. When enabled, bearer token
     /// authentication is allowed on operations until it is explicitly disabled.").
-    /// `PutBearerTokenAuthentication` is what moves it; a new group is not enabled.
-    pub bearer_token_authentication_enabled: bool,
+    ///
+    /// THREE states, not two: `None` for a group `PutBearerTokenAuthentication` has never
+    /// been called for, `Some(true)` for one it enabled and `Some(false)` for one it
+    /// explicitly DISABLED. The two refusals the bearer-token data plane answers are not the
+    /// same refusal, which is why the never-configured state is kept apart from the disabled
+    /// one ([`crate::service::http_ingestion`]). A new group is in neither: nothing has been
+    /// stated for it.
+    pub bearer_token_authentication_enabled: Option<bool>,
     /// The volume the service's metering last MEASURED for this group, which is the figure
     /// `LogGroup$storedBytes` reports.
     ///
@@ -2246,7 +2357,7 @@ impl LogGroupRecord {
             kms_key_id: None,
             log_group_class: DEFAULT_LOG_GROUP_CLASS.to_string(),
             deletion_protection_enabled: false,
-            bearer_token_authentication_enabled: false,
+            bearer_token_authentication_enabled: None,
             metered_bytes: 0,
             metered_through_ms: creation_time_ms,
             tags: BTreeMap::new(),
@@ -2512,6 +2623,126 @@ pub const LOG_GROUP_NAME_REGEX_PATTERN: &str = concat!(
 /// service, so a violation a handler finds and one the boundary walk finds read alike.
 pub fn validation_message(member: &str, constraint: &str) -> String {
     crate::service::one_violation_message(member, constraint)
+}
+
+/// Why this service would refuse `value` submitted at `member`, for a member whose shape is
+/// `LogGroupName` (`@length` 1..512, `@pattern ^[\.\-_/#A-Za-z0-9]+$`,
+/// `smithy_query(query="shape",shape="LogGroupName")`) — or `None` for a name that shape
+/// admits.
+///
+/// Every member of this service's API that carries a log group name targets that one shape
+/// (`logGroupName`, and the `logGroupNamePrefix` of the reads), so one reading answers for all
+/// of them and the clause names whichever member the caller is about to submit the name on.
+///
+/// Worded through the one envelope every refusal of this service is worded through
+/// (`crate::service`'s `constraint_envelope`), so a name judged here reads exactly as the same
+/// name refused by the framework's own validating walk does: the clause naming the member and
+/// the constraint it failed, or — for a name past the bound the two log-name shapes share —
+/// the one sentence this service states that bound with.
+///
+/// Published for a CALLER acting on an account's behalf — another emulated service's resource
+/// handler, which reaches a log group by making a call of this service's own — so what that
+/// caller reports for a name this service would not take is this service's own refusal of the
+/// call, rather than a domain or a wording restated elsewhere.
+pub fn log_group_name_member_refusal(member: &str, value: &str) -> Option<String> {
+    crate::service::constraint_envelope(&[::smithy_server_runtime::Violation {
+        path: member.to_string(),
+        kind: log_group_name_violation(value)?,
+        // A clause about a scalar member names the position alone, so the name a caller
+        // submitted travels into no refusal of it.
+        value: None,
+        sensitive: false,
+    }])
+}
+
+/// The `@pattern` the model declares on `LogGroupName`
+/// (`smithy_query(query="shape",shape="LogGroupName")`), which is the expression a clause
+/// about a member carrying a log group name states — rendered in the form AWS publishes by
+/// `crate::service`, which owns that rendering for every `@pattern` this service states.
+const DECLARED_LOG_GROUP_NAME_PATTERN: &str = r"^[\.\-_/#A-Za-z0-9]+$";
+
+/// The constraint of its shape `value` fails as a log group name, or `None` where it is a name
+/// that shape admits.
+///
+/// The `@length` is judged at either end first and the character class after it, so a name
+/// that breaks both is reported for its length — the one of the two this service states a
+/// sentence of its own for. Both the bounds and the class are the ONE reading of which names
+/// CloudWatch Logs holds (`service_common::cloudwatch_logs`), so the shape this judges a name
+/// by cannot drift from the shape the handlers hold one to.
+fn log_group_name_violation(value: &str) -> Option<::smithy_server_runtime::ViolationKind> {
+    use ::service_common::cloudwatch_logs::{
+        is_log_group_name, MAX_LOG_GROUP_NAME_CHARS, MIN_LOG_GROUP_NAME_CHARS,
+    };
+    use ::smithy_server_runtime::ViolationKind;
+
+    let characters = value.chars().count();
+    if characters < MIN_LOG_GROUP_NAME_CHARS {
+        return Some(ViolationKind::MinLength(
+            i64::try_from(MIN_LOG_GROUP_NAME_CHARS).unwrap_or(i64::MAX),
+        ));
+    }
+    if characters > MAX_LOG_GROUP_NAME_CHARS {
+        return Some(ViolationKind::MaxLength(
+            i64::try_from(MAX_LOG_GROUP_NAME_CHARS).unwrap_or(i64::MAX),
+        ));
+    }
+    // Within the bounds, what is left of the shape is its character class.
+    (!is_log_group_name(value))
+        .then(|| ViolationKind::Pattern(DECLARED_LOG_GROUP_NAME_PATTERN.to_string()))
+}
+
+/// Why this service would refuse `value` submitted at `member`, for a member whose shape is
+/// `LogStreamName` (`@length` 1..512, `@pattern ^[^:*]*$`,
+/// `smithy_query(query="shape",shape="LogStreamName")`) — or `None` for a name that shape
+/// admits.
+///
+/// The sibling of [`log_group_name_member_refusal`], for the OTHER log-name shape of this
+/// service: every member carrying a stream name targets it (`logStreamName`, and the
+/// `logStreamNamePrefix` of the reads), and its domain is WIDER than a group name's — the two
+/// characters CloudWatch Logs keeps for addressing and matching are the only ones it excludes
+/// — so a caller that holds a reference to a stream learns what this service answers for the
+/// member it is about to submit rather than what it answers for a group.
+pub fn log_stream_name_member_refusal(member: &str, value: &str) -> Option<String> {
+    crate::service::constraint_envelope(&[::smithy_server_runtime::Violation {
+        path: member.to_string(),
+        kind: log_stream_name_violation(value)?,
+        value: None,
+        sensitive: false,
+    }])
+}
+
+/// The `@pattern` the model declares on `LogStreamName`
+/// (`smithy_query(query="shape",shape="LogStreamName")`), stated in a clause the way
+/// `crate::service` publishes it.
+const DECLARED_LOG_STREAM_NAME_PATTERN: &str = r"^[^:*]*$";
+
+/// The characters that pattern excludes: the colon CloudWatch Logs addresses with and the
+/// wildcard it matches with, as the expression above spells them.
+const LOG_STREAM_NAME_EXCLUDED_CHARACTERS: [char; 2] = [':', '*'];
+
+/// The constraint of its shape `value` fails as a log stream name, or `None` where it is a
+/// name that shape admits — the two bounds first, then the class, as
+/// [`log_group_name_violation`] judges a group's.
+fn log_stream_name_violation(value: &str) -> Option<::smithy_server_runtime::ViolationKind> {
+    use ::service_common::cloudwatch_logs::{MAX_LOG_GROUP_NAME_CHARS, MIN_LOG_GROUP_NAME_CHARS};
+    use ::smithy_server_runtime::ViolationKind;
+
+    // The `@length` the model declares is the same on both log-name shapes, which is why this
+    // service states one sentence for the bound they share.
+    let characters = value.chars().count();
+    if characters < MIN_LOG_GROUP_NAME_CHARS {
+        return Some(ViolationKind::MinLength(
+            i64::try_from(MIN_LOG_GROUP_NAME_CHARS).unwrap_or(i64::MAX),
+        ));
+    }
+    if characters > MAX_LOG_GROUP_NAME_CHARS {
+        return Some(ViolationKind::MaxLength(
+            i64::try_from(MAX_LOG_GROUP_NAME_CHARS).unwrap_or(i64::MAX),
+        ));
+    }
+    value
+        .contains(LOG_STREAM_NAME_EXCLUDED_CHARACTERS)
+        .then(|| ViolationKind::Pattern(DECLARED_LOG_STREAM_NAME_PATTERN.to_string()))
 }
 
 /// Judge a `logGroupNamePattern` — the member `ListLogGroups` and
@@ -2998,6 +3229,21 @@ pub fn log_group_arn(region: &str, name: &str, wildcard_suffix: bool) -> String 
     ::engine::emulator_arn("logs", region, &resource)
 }
 
+/// The TWO ARN forms one log group is named by, longest first: the `arn` the group reports,
+/// which ends in the `:*` that covers the streams under it ("this version of the ARN includes
+/// a trailing :* after the log group name"), and the `logGroupArn` without it
+/// ([`log_group_arn`]).
+///
+/// Both name the SAME log group, so a document written against this group — a grant another
+/// service's resource policy scopes to it by a condition key, say — names it whichever form it
+/// was written with. Every gate of this crate that publishes a log group's ARN as the value of
+/// such a key therefore offers both forms, so none of them can come to accept one spelling and
+/// refuse the other.
+pub fn log_group_source_arn_forms(log_group_arn: &str) -> [String; 2] {
+    let bare = log_group_arn.strip_suffix(":*").unwrap_or(log_group_arn);
+    [format!("{bare}:*"), bare.to_string()]
+}
+
 /// A log stream's ARN.
 pub fn log_stream_arn(region: &str, group_name: &str, stream_name: &str) -> String {
     ::engine::emulator_arn(
@@ -3075,27 +3321,54 @@ fn arn_parts(arn: &str) -> Option<(&str, &str, &str, &str, &str)> {
 /// `roleArn` names, so a subscription against one of them cannot be configured without
 /// that role: a stream of one of the two streaming services named as direct destinations
 /// ("An Amazon Kinesis stream belonging to the same account as the subscription filter",
-/// "A Kinesis Data Firehose delivery stream belonging to the same account").
+/// "A Kinesis Data Firehose delivery stream belonging to the same account"), and this
+/// service's OWN vendor, whose deliveries a subscription makes under the caller's role
+/// unless the ARN names the one resource that carries a role of its own
+/// ([`subscription_role_required_vendor`]).
 ///
-/// The other two destination kinds carry their own authorisation, so neither needs
-/// `roleArn`: a Lambda function is invoked directly, which is why the operation documents
-/// the `iam:PassRole` requirement for "any destination except a Lambda function", and a
-/// logical destination created with `PutDestination` was given the role it delivers
+/// The two destination kinds that need no `roleArn` are the ones carrying their own
+/// authorisation: a Lambda function is invoked directly, which is why the operation
+/// documents the `iam:PassRole` requirement for "any destination except a Lambda function",
+/// and a logical destination created with `PutDestination` was given the role it delivers
 /// through when it was created (`roleArn`: "You don't need to provide the ARN when you are
 /// working with a logical destination for cross-account delivery").
-pub const ROLE_ASSUMED_DESTINATION_VENDORS: [&str; 2] = ["kinesis", "firehose"];
+pub const ROLE_ASSUMED_DESTINATION_VENDORS: [&str; 3] = ["kinesis", "firehose", LOGS_ARN_VENDOR];
+
+/// The vendor segment this service's own ARNs carry — its `arnNamespace`, the one a log
+/// group, a log stream and a logical destination are all named under.
+pub const LOGS_ARN_VENDOR: &str = "logs";
 
 /// The vendor of a `destinationArn` whose delivery needs the role `roleArn` names, or
 /// `None` when the filter can be configured without one.
 ///
-/// Only the vendors in [`ROLE_ASSUMED_DESTINATION_VENDORS`] need one. A vendor this
-/// operation delivers to nothing in needs no role either: there is no delivery to
-/// authorise, and such a `destinationArn` is refused for the resource it names instead.
+/// The question is asked of the ARN's VENDOR rather than of the resource it names, because
+/// the role is what the delivery to that vendor is made under: a well-formed ARN of one of
+/// [`ROLE_ASSUMED_DESTINATION_VENDORS`] needs the role whatever resource of that vendor it
+/// names. The one exception is the resource that carries a role of its own — a logical
+/// destination of this service, which `PutDestination` gave one — so a subscription to one
+/// needs no `roleArn`.
+///
+/// A vendor this operation delivers to nothing in needs no role either: there is no delivery
+/// to authorise, and such a `destinationArn` is refused for the resource it names instead.
 pub fn subscription_role_required_vendor(arn: &str) -> Option<&str> {
-    let (_partition, vendor, _region, _account, _resource) = arn_parts(arn)?;
-    ROLE_ASSUMED_DESTINATION_VENDORS
-        .contains(&vendor)
+    let (_partition, vendor, _region, _account, resource) = arn_parts(arn)?;
+    if !ROLE_ASSUMED_DESTINATION_VENDORS.contains(&vendor) {
+        return None;
+    }
+    // The logical destination is the resource that carries its own role.
+    (!(vendor == LOGS_ARN_VENDOR && resource.starts_with(DESTINATION_ARN_PREFIX)))
         .then_some(vendor)
+}
+
+/// AWS's refusal for a subscription delivery to a vendor it makes under an assumed role
+/// ([`subscription_role_required_vendor`]) configured with no `roleArn`: the fixed text names
+/// the two members the pairing rule relates, and its one variable part is the vendor the
+/// delivery would be made to, read off the `destinationArn` the request carried.
+///
+/// Stated once here so the rule and its sentence stay together: the refusal is about the
+/// delivery the subscription configures, not about the shape of the ARN it named.
+pub fn destination_role_required_message(vendor: &str) -> String {
+    format!("destinationArn for vendor {vendor} cannot be used without roleArn")
 }
 
 /// Whether an ARN names a CloudWatch Logs log group — the only resource type a resource
@@ -3231,6 +3504,26 @@ pub fn tagged_resource(arn: &str) -> Option<TaggedResource> {
         return Some(TaggedResource::LookupTable(name.to_string()));
     }
     None
+}
+
+/// The member every tagging operation of this service names the resource's ARN with
+/// (`TagResource$resourceArn`, `UntagResource$resourceArn`,
+/// `ListTagsForResource$resourceArn`), so a refusal of the VALUE states the member it
+/// could not take.
+pub const TAGGING_RESOURCE_ARN_MEMBER: &str = "resourceArn";
+
+/// Whether `value` is one those members admit at all.
+///
+/// Each of them targets `AmazonResourceName`, `@pattern ^[\w+=/:,.@-]*$`
+/// (`smithy_query(query="shape",shape="AmazonResourceName")`), whose character class holds
+/// no `*` — so the wildcard-suffixed log-group ARN form (`LogGroup$arn`, which names the
+/// group together with everything under it) and any other pattern is a value this service
+/// refuses before it resolves a resource, however well-formed the rest of it is.
+pub fn is_tagging_resource_arn_value(value: &str) -> bool {
+    value.chars().all(|character| {
+        character.is_ascii_alphanumeric()
+            || matches!(character, '_' | '+' | '=' | '/' | ':' | ',' | '.' | '@' | '-')
+    })
 }
 
 /// The refusal for a `resourceArn` that is a well-formed ARN but names no resource this
@@ -3682,7 +3975,24 @@ pub fn with_sdk_error_envelope(body: &str, facts: SdkEnvelopeFacts) -> String {
 /// decode, and one minted for a different enumeration than the request carrying it describes.
 /// AWS states one fixed sentence for the whole class, carrying neither the token nor the
 /// operation, so a paginating reader that keys on it restarts from the head of the stream.
+///
+/// A read whose own surface words that condition another way states ITS sentence instead:
+/// the delivery enumerations state theirs ([`deliveries::INVALID_DELIVERY_NEXT_TOKEN_MESSAGE`])
+/// and the log-stream listing states the one a LIST CALL's token is refused with
+/// ([`PAGINATION_TOKEN_INVALID_MESSAGE`]).
 pub const INVALID_NEXT_TOKEN_MESSAGE: &str = "The specified nextToken is invalid.";
+
+/// The refusal the log-stream LISTING answers for a `nextToken` it cannot resume from.
+///
+/// `DescribeLogStreams` is `@paginated` on `nextToken` — "The token for the next set of
+/// items to return. (You received this token from a previous call.)" — and it states that
+/// contract back in the refusal: the token is declared invalid, and then WHICH tokens are
+/// valid at all, so a caller that built one itself, kept one from another listing, or
+/// replayed one against another log group learns that only the previous list call's token,
+/// or none, resumes this read. Fixed text for the class: it carries neither the token, nor
+/// the log group, nor anything else of the request.
+pub const PAGINATION_TOKEN_INVALID_MESSAGE: &str =
+    "Pagination token in request is invalid. Only token from previous list call or null is valid.";
 
 /// The refusal `CreateExportTask` answers when the S3 bucket its `destination` names is one
 /// the object store does not hold: an export that could never write anything mints no task.
@@ -3698,12 +4008,17 @@ pub const EXPORT_DESTINATION_BUCKET_MISSING_MESSAGE: &str =
 /// it names the call that was refused and the permission a client has to grant, and carries
 /// nothing of the request.
 ///
-/// The CODE it travels under is the PERMISSION one — recorded CloudWatch Logs answers a
-/// destination whose policy withholds one of the export's own calls with
-/// `AccessDeniedException` ("you don't have sufficient permissions to perform this action"),
-/// not with the incorrectly-stated-parameter code the absent-bucket refusal above carries: the
-/// bucket is named correctly and what is missing is a grant. Both sentences below travel that
-/// way ([`crate::ops::create_export_task`]).
+/// The CODE it travels under is the PERMISSION class: the bucket is there and the request is
+/// well formed, and what is missing is a grant, so CloudWatch Logs answers the AWS-common
+/// `AccessDeniedException` (HTTP 400) — the code a caller branches on to tell "go and grant the
+/// destination's policy" from "a parameter is specified incorrectly". The operation's own
+/// modelled error set does not list it (smithy_query: operation CreateExportTask gives
+/// `InvalidParameterException`, `LimitExceededException`, `OperationAbortedException`,
+/// `ResourceAlreadyExistsException`, `ResourceNotFoundException` and
+/// `ServiceUnavailableException`), so the SERVICE-modelled shape is widened into this
+/// operation's channel the way every other refusal of that class is. Both sentences below
+/// travel that way, while the absent-bucket refusal above stays the incorrectly-stated
+/// parameter it is ([`crate::ops::create_export_task`]).
 pub const EXPORT_DESTINATION_ACL_READ_WITHHELD_MESSAGE: &str =
     "GetBucketAcl call on the given bucket failed. Please check if CloudWatch Logs has been \
      granted permission to perform this operation.";
@@ -4035,16 +4350,49 @@ pub fn transformer_not_found_message(log_group_name: &str) -> String {
     format!("Transformer does not exist on log group '{log_group_name}'")
 }
 
-/// The refusal the data protection policy READ answers when the `logGroupIdentifier` it
-/// resolves names a log group the account does not hold.
+/// The refusal the data protection policy operations answer when the `logGroupIdentifier`
+/// they resolve names a log group the account does not hold.
 ///
-/// A data protection policy is readable across accounts, so this refusal states both halves
-/// of what was looked for: the group name the request asked for, and the account that would
-/// own it — which is what makes the sentence usable when the group exists in another
-/// account. Both variable parts are taken from the request and from the emulator's own
-/// account identity; the sentence is otherwise fixed.
+/// A data protection policy is kept per ACCOUNT and log group — and is readable across
+/// accounts — so this surface's refusal states both halves of what was looked for: the group
+/// name the request asked for, and the account that would own it. That is what makes the
+/// sentence usable when the group exists in another account, and it is the one sentence the
+/// read, the write and the delete of such a policy state for a group that is not there.
+/// Both variable parts are taken from the request and from the emulator's own account
+/// identity; the sentence is otherwise fixed.
 pub fn log_group_not_found_for_owner_message(log_group_name: &str, owner_account_id: &str) -> String {
-    format!("Log group '{log_group_name}' for owner '{owner_account_id}' cannot be found")
+    log_group_for_owner_sentence(log_group_name, owner_account_id)
+}
+
+/// The same refusal, terminated, for the surface that states it as a full sentence: the
+/// log-anomaly-detector operations, which resolve the log groups a detector watches from the
+/// ARNs the request lists and report the IDENTIFIER they were handed rather than a name.
+///
+/// Both variable parts come from the request and from the emulator's own account identity —
+/// the identifier as the caller wrote it, and the account that would own that group — so a
+/// request listing several identifiers says WHICH one was not found.
+pub fn log_group_identifier_not_found_for_owner_message(
+    log_group_identifier: &str,
+    owner_account_id: &str,
+) -> String {
+    format!(
+        "{}.",
+        log_group_for_owner_sentence(log_group_identifier, owner_account_id)
+    )
+}
+
+/// The words both forms above share: the group that was looked for and the account that
+/// would own it, unterminated, so the two surfaces cannot word the same refusal differently.
+fn log_group_for_owner_sentence(log_group: &str, owner_account_id: &str) -> String {
+    format!("Log group '{log_group}' for owner '{owner_account_id}' cannot be found")
+}
+
+/// The refusal CloudWatch Logs answers a request that provided NONE of an input it requires:
+/// `<parameter> must be provided.` — the parameter as the service names it, and nothing from
+/// the request. It is a request-validation failure rather than a rejected value, so the
+/// operations that state it answer it with `ValidationException`.
+pub fn required_input_message(parameter: &str) -> String {
+    format!("{parameter} must be provided.")
 }
 
 /// The refusal the data protection policy DELETE answers when the log group it resolves holds

@@ -46,7 +46,10 @@
 //! `Status` is `Active`, so a request signed with one whose status the account has moved
 //! off `Active` resolves to NO principal: neither a secret's resource policy nor the
 //! caller's identity policies are consulted, because there is no caller to consult them
-//! for. That is an AUTHENTICATION outcome, so it is refused BEFORE any operation runs and
+//! for. A TEMPORARY credential is in the same position once the principal it speaks for is
+//! gone — a role session whose role the account no longer holds, or holds under another id
+//! than the mint read (`sts_store::credential_principal_is_withdrawn`). That is an
+//! AUTHENTICATION outcome, so it is refused BEFORE any operation runs and
 //! with this service's own unknown-credential code ([`UNUSABLE_CREDENTIAL_CODE`]) rather
 //! than with an authorization denial or any modelled resource error.
 //!
@@ -55,7 +58,8 @@
 //! states it with and hands it the account's own answer for the presented key, read through
 //! the identity service's OWN accessor over the records its `CreateAccessKey` /
 //! `UpdateAccessKey` wrote — the same store this service's authorization reads its
-//! principal's documents from ([`crate::state::authorization`]).
+//! principal's documents from ([`crate::state::authorization`]) — and through the token
+//! service's own registry of the sessions it minted.
 //!
 //! A key the account DELETED is not a record with a status at all: it resolves to no
 //! credential, which the emulator's authentication layer decides before any operation runs
@@ -91,6 +95,7 @@ use smithy_server_runtime::{
 use std::sync::Arc;
 
 use ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state as iam_store;
+use ::service_com_amazonaws_sts_awssecuritytokenservicev20110615::state as sts_store;
 use ::service_common::authentication_refusal::{
     AuthenticationRefusalDefinition, StatedAuthenticationRefusal,
 };
@@ -178,15 +183,18 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         wrap_operations!(
             stated,
             engine,
+            associate_cross_account_replica::AssociateCrossAccountReplica,
             batch_get_secret_value::BatchGetSecretValue,
             cancel_rotate_secret::CancelRotateSecret,
             create_secret::CreateSecret,
             delete_resource_policy::DeleteResourcePolicy,
             delete_secret::DeleteSecret,
             describe_secret::DescribeSecret,
+            disassociate_cross_account_replica::DisassociateCrossAccountReplica,
             get_random_password::GetRandomPassword,
             get_resource_policy::GetResourcePolicy,
             get_secret_value::GetSecretValue,
+            list_resource_policies::ListResourcePolicies,
             list_secret_version_ids::ListSecretVersionIds,
             list_secrets::ListSecrets,
             put_resource_policy::PutResourcePolicy,
@@ -243,20 +251,45 @@ impl<O> StatedPerOperation<O> {
 /// answers in its own envelope.
 ///
 /// The collecting half is the tree's shared one
-/// (`service_common::validation::refusing_violations_with_lists`): one read of the request
-/// yields the framework's own violations (the protocol's deserializer for an absent
-/// `@required` member, `constraints::validate` over the built input) with each value echo
-/// restored to the bytes the caller sent, plus the request's own lists — the value a clause
+/// (`service_common::validation::refusing_violations_with_mapped_echoes`): one read of the
+/// request yields the framework's own violations (the protocol's deserializer for an absent
+/// `@required` member, `constraints::validate` over the built input), each paired with how a
+/// clause can state the value it is about, plus the request's own lists — the value a clause
 /// stated at a LIST member needs and no violation carries. Nothing is re-checked here, and no
 /// second copy of that walk lives in this crate: both halves are bounded where those bounds
 /// are stated.
+///
+/// Two restorations are made from that echo, both the shared ones, because the framework
+/// writes neither half the way AWS states it: a value the framework ELIDED into its own
+/// marker is restored to what the caller sent
+/// (`validation_message::quoting_the_whole_submitted_value`, after which this service applies
+/// its OWN echo bound), and a COLLECTION the framework summarised as `<n> items` is restored
+/// to the collection itself (`validation_message::quoting_the_submitted_collection`) — a list
+/// of structures included, which is the one value no list of scalars could supply.
 fn stated_refusal<O: Operation>(
     protocol: &dyn ServerHttpProtocol,
     req: &RtRequest,
 ) -> Option<(Vec<Violation>, Refused)> {
-    let (violations, lists) =
-        ::service_common::validation::refusing_violations_with_lists::<O>(protocol, req);
-    let stated = validation::reword_quoting(&Refusal::Invalid(violations.clone()), || lists)?;
+    let (echoed, lists) =
+        ::service_common::validation::refusing_violations_with_mapped_echoes::<O>(protocol, req);
+    let violations: Vec<Violation> = echoed
+        .into_iter()
+        .map(|(violation, echo)| {
+            let quoted =
+                ::service_common::validation_message::quoting_the_whole_submitted_value(
+                    violation, &echo,
+                );
+            ::service_common::validation_message::quoting_the_submitted_collection(quoted, echo)
+        })
+        .collect();
+    // The operation is named as well as its violations: a limit this service enforces
+    // itself belongs to one operation's parameter, so the wording of such a refusal is that
+    // operation's ([`validation`] holds the table).
+    let stated = validation::reword_quoting(
+        Some(O::NAME),
+        &Refusal::Invalid(violations.clone()),
+        || lists,
+    )?;
     Some((violations, stated))
 }
 
@@ -323,8 +356,8 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // A credential the account has withdrawn is refused HERE, before the operation it
         // named runs (see the module docs): the modelled walk deserializes, validates and
         // dispatches before any handler could answer, so this pre-dispatch seam is the only
-        // place an authentication outcome is reachable from. A READ — one lock taken to look
-        // one key up — so a refused request changes nothing a later caller sees, and the
+        // place an authentication outcome is reachable from. A READ — the records are only
+        // looked up — so a refused request changes nothing a later caller sees, and the
         // request's auth schemes are unaffected: the router reads them off the MODELLED
         // operation the routing key names.
         if let Some(refused) = self
@@ -332,6 +365,7 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
             .refusal_for(req, self.entry.protocol(), |access_key_id| {
                 iam_store::service_state(&*self.engine)
                     .is_none_or(|iam| iam.lock().access_key_is_usable(access_key_id))
+                    && !sts_store::credential_principal_is_withdrawn(&*self.engine, access_key_id)
             })
         {
             return Some(refused);

@@ -3,11 +3,12 @@
 //! @op CreateEventSourceMapping
 //! Persists ONE event source mapping in [`crate::state`]: the event source the request
 //! names, the function it resolves, and every polling, filtering, destination and
-//! logging setting the request stated, under a UUID and an ARN minted once. A mapping
-//! asked to be active answers `Creating`, and the move to `Enabled` is owed by the CLOCK
-//! (see [`crate::state::EventSourceMappingRecord::materialize`]); a mapping asked for
-//! with polling paused has no poller to stand up and so is created already `Disabled`
-//! (see [`crate::state::created_event_source_mapping_state`]).
+//! logging setting the request stated, under a UUID and an ARN minted once. The operation
+//! answers 202, so a mapping it accepts that was asked to POLL answers `Creating`, and the
+//! move to `Enabled` is owed by the CLOCK, while one asked to be PAUSED stands no poller up
+//! and answers the `Disabled` state it asked for straight away (see
+//! [`crate::state::created_event_source_mapping_state`] and
+//! [`crate::state::EventSourceMappingRecord::materialize`]).
 //!
 //! The event source has to be one `EventSourceArn` names: a resource of one of the
 //! vendors and resource types that member enumerates (see
@@ -54,11 +55,24 @@
 //! 400 rather than stored as criteria no record could be matched against (see
 //! [`crate::state::filter_criteria_refusal`]).
 //!
+//! Criteria a request asks to have ENCRYPTED have to be criteria Lambda could read back: the
+//! `KMSKeyArn` such a request names is the customer managed key they are sealed under, and
+//! Lambda opens them again under it as its OWN service principal, which holds no
+//! identity-based policies — so a key whose own policy withholds that use from this service is
+//! refused with that same modelled 400 and no mapping is created, rather than stored as
+//! criteria no record could ever be matched against (see
+//! [`crate::state::filter_criteria_key_denial`]).
+//!
 //! The two settings the model leaves optional because only SOME of those sources need them
 //! — the position a stream is read from, and the instant a position stated as a timestamp
 //! starts at — are required for the sources and the position that need them, and a request
 //! that leaves one out is refused as the request validation error it is (see
-//! [`absent_required_member`]).
+//! [`absent_required_member`]). A position STATED is held to the source too: one the source
+//! cannot be read from is refused with that same modelled 400, keyed on the kind of
+//! resource the ARN names (see [`crate::state::supports_starting_position`] and
+//! [`crate::state::unsupported_starting_position_message`]); `StartingPosition` is a setting
+//! of the mapping's CREATION alone — `UpdateEventSourceMapping` takes no such member — so
+//! this is the one operation that decides it.
 //!
 //! What the mapping may be asked to MEASURE is held to that same source:
 //! `EventSourceMappingMetricsConfig$Metrics` is "the metrics you want your event source
@@ -114,7 +128,9 @@
 //! ([`crate::state::drive_sqs_pollers`]) that takes each batch out of the queue and hands
 //! it to the mapping's function. A mapping on an Amazon MQ broker is armed the same way
 //! ([`crate::state::drive_mq_pollers`]), consuming the one `Queues` entry it names on that
-//! broker. Nothing waits for a poll here — each mapping's poller runs
+//! broker, and a mapping on an Amazon MSK cluster the same way again
+//! ([`crate::state::drive_kafka_pollers`]), consuming each partition of each topic its
+//! `Topics` names. Nothing waits for a poll here — each mapping's poller runs
 //! on its own clock, so a mapping's deliveries wait on no other mapping — and what one poll
 //! does, including why an unprocessed batch is left on the queue, is documented in
 //! [`crate::state::sqs_poller`] and [`crate::state::mq_poller`].
@@ -652,27 +668,33 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 STARTING_POSITION_MEMBER,
             )));
         }
-        if input.starting_position.as_deref() == Some(crate::state::STARTING_POSITION_AT_TIMESTAMP)
-        {
-            // "AT_TIMESTAMP is supported only for Amazon Kinesis streams, Amazon
-            // DocumentDB, Amazon MSK, and self-managed Apache Kafka."
-            if !crate::state::supports_at_timestamp(vendor, self_managed) {
-                return Err(invalid_parameter(format!(
-                    "StartingPosition AT_TIMESTAMP is not supported for the event source '{}'",
-                    event_source_arn.as_deref().unwrap_or_default()
-                )));
-            }
-            // "With StartingPosition set to AT_TIMESTAMP, the time from which to start
-            // reading. StartingPositionTimestamp cannot be in the future."
-            let Some(timestamp) = input.starting_position_timestamp else {
-                return Err(invalid_parameter(absent_required_member(
-                    STARTING_POSITION_TIMESTAMP_MEMBER,
-                )));
-            };
-            if timestamp.as_secs_f64() > ::aws_smithy_types::DateTime::from(now).as_secs_f64() {
+        if let Some(position) = input.starting_position.as_deref() {
+            // The position has to be one the event source can be READ from — the
+            // restriction the member's own documentation states, over every source (see
+            // [`crate::state::supports_starting_position`]). A pairing no poller could open
+            // is refused with the modelled 400 keyed on the kind of resource the ARN names
+            // (see [`crate::state::unsupported_starting_position_message`]) rather than
+            // stored as a position nothing could read from.
+            if !crate::state::supports_starting_position(vendor, self_managed, position) {
                 return Err(invalid_parameter(
-                    "StartingPositionTimestamp cannot be in the future".to_string(),
+                    crate::state::unsupported_starting_position_message(
+                        event_source_arn.as_deref(),
+                    ),
                 ));
+            }
+            if position == crate::state::STARTING_POSITION_AT_TIMESTAMP {
+                // "With StartingPosition set to AT_TIMESTAMP, the time from which to start
+                // reading. StartingPositionTimestamp cannot be in the future."
+                let Some(timestamp) = input.starting_position_timestamp else {
+                    return Err(invalid_parameter(absent_required_member(
+                        STARTING_POSITION_TIMESTAMP_MEMBER,
+                    )));
+                };
+                if timestamp.as_secs_f64() > ::aws_smithy_types::DateTime::from(now).as_secs_f64() {
+                    return Err(invalid_parameter(
+                        "StartingPositionTimestamp cannot be in the future".to_string(),
+                    ));
+                }
             }
         }
 
@@ -849,6 +871,33 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             );
         }
 
+        // The mapping's own identifier and ARN are minted HERE rather than at the write
+        // below, because the authorization of the key its filter criteria would be sealed
+        // under is taken FOR this mapping: `aws:SourceArn` names the resource another
+        // service's use of a key is made for, and that resource is the mapping this call
+        // creates. A refused create discards both.
+        let uuid = crate::state::mint_event_source_mapping_uuid();
+        let mapping_arn = crate::state::event_source_mapping_arn(&region, &uuid);
+
+        // `KMSKeyArn` is "the ... customer managed key that Lambda uses to encrypt your
+        // function's filter criteria", so a mapping that names one has its criteria sealed
+        // under that key and opened again under it — by LAMBDA itself, as its own service
+        // principal, which holds no identity-based policies and so draws the whole of its
+        // authority from the key's own policy. A key that withholds that use is one the
+        // criteria could never be read back out of, so it is refused here, before anything is
+        // persisted, rather than stood up as a mapping whose filter nothing could ever apply
+        // (see [`crate::state::filter_criteria_key_denial`], including the cases that show
+        // nothing about the key and refuse nothing).
+        if let Some(message) = crate::state::filter_criteria_key_denial(
+            &*self.engine,
+            &region,
+            input.kms_key_arn.as_deref(),
+            input.filter_criteria.as_ref(),
+            &mapping_arn,
+        ) {
+            return Err(invalid_parameter(message.to_string()));
+        }
+
         // "The resource already exists, or another operation is in progress": the records
         // a mapping reads are polled for one function by at most one mapping, so a second
         // create that would read the SAME records for the same function conflicts rather
@@ -922,13 +971,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             );
         }
 
-        let uuid = crate::state::mint_event_source_mapping_uuid();
         // "When true, the event source mapping is active. When false, Lambda pauses
         // polling and invocation. Default: True" — read once, so the setting the mapping
         // is stored with and the state it is created in cannot disagree.
         let enabled = input.enabled.unwrap_or(true);
         let record = crate::state::EventSourceMappingRecord {
-            arn: crate::state::event_source_mapping_arn(&region, &uuid),
+            arn: mapping_arn,
             uuid: uuid.clone(),
             function_arn,
             function_name,
@@ -1014,17 +1062,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .unwrap_or_default()
                 .into_iter()
                 .collect(),
-            // A mapping asked to be active only has its poller STARTED here — the
-            // operation answers 202 Accepted — so it is `Creating` and the move to
-            // `Enabled` is owed by the clock at `settled_due`; nothing waits for it. A
-            // mapping asked for with polling paused has no poller to stand up, so it is
-            // created already `Disabled` (see
+            // A create of a mapping that is to POLL is ACCEPTED rather than applied — it
+            // answers 202 — so it is `Creating` until the clock settles it at `settled_due`
+            // into the `Enabled` state it asked for, while one asked to be PAUSED stands no
+            // poller up and is `Disabled` from this answer on (see
             // [`crate::state::created_event_source_mapping_state`]).
             state: crate::state::created_event_source_mapping_state(enabled).to_string(),
             state_transition_reason: crate::state::event_source_mapping_transition_reason(
                 event_source_arn.as_deref(),
             )
             .to_string(),
+            // The move out of `Creating` is owed by the clock, and nothing sleeps for it; a
+            // mapping created `Disabled` is in the state it asked for already, so the clock
+            // owes it no move at all.
             settled_due: now + crate::state::EVENT_SOURCE_MAPPING_SETTLE_DELAY,
             // Nobody has deleted this mapping, so no removal is owed.
             removal_due: None,
@@ -1061,15 +1111,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // Standing the mapping's poller up is what this call started: "Lambda reads items
         // from the event source and invokes the function", and the reading is the poller's.
-        // Which poller depends on the kind of source — the queue loop, the reader of a
-        // broker's queue, or this mapping's own reader of a shard source's shards — and each
-        // decides for itself whether it has anything to do. The store's lock is released
-        // first (each poller takes it itself) and nothing here waits for a poll: they run on
-        // their own clock.
+        // Which reader that is depends on the kind of source, and each decides for itself
+        // whether it has anything to do ([`crate::state::arm_mapping_pollers`]). The store's
+        // lock is released first (each reader takes it itself) and nothing here waits for a
+        // poll: they run on their own clock.
         drop(store);
-        crate::state::drive_sqs_pollers(ctx, &self.engine);
-        crate::state::drive_mq_pollers(ctx, &self.engine);
-        crate::state::event_source_poller::drive_mapping(ctx, &self.engine, &uuid);
+        crate::state::arm_mapping_pollers(ctx, &self.engine);
 
         Ok(reported)
     }

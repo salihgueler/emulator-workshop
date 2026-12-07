@@ -18,20 +18,33 @@
 //! * The destination is ALWAYS this emulator, and always an endpoint it PUBLISHES: the URL
 //!   has to name one — a host of AWS's own naming, whose endpoint prefix names the service
 //!   ([`endpoint_prefix_of`]), this emulator's own endpoint with a data plane named in the
-//!   path under `service_common::data_plane_addressing::EMULATOR_PATH_NAMESPACE`, or the
+//!   path under `service_common::data_plane_addressing::EMULATOR_PATH_NAMESPACE`, the
 //!   `host:port` the core published a RESOURCE's own listener at
 //!   ([`addressed_resource_plane`]) — the address a search collection, a database or a
 //!   gateway reports in its control plane for a client to dial, which is an ADDRESS and so
 //!   names no service in its host: WHICH service answers there is what the service that
-//!   opened the listener recorded (`service_common::published_data_planes`). A URL naming
+//!   opened the listener recorded (`service_common::published_data_planes`) — or a
+//!   PRESIGNED URL on an address of THIS MACHINE, which names the service it was signed
+//!   for in its own query ([`addressed_presigned_url`]), or a DOCUMENT this emulator
+//!   publishes at its own endpoint, which a handler fetches as any client of that endpoint
+//!   does ([`addressed_published_document`]). A URL naming
 //!   none of them is REFUSED and nothing is sent. No host name is resolved and no socket is
 //!   opened on any path: the request is handed to the callback transport, so it cannot leave
 //!   this process.
-//! * The guest never sees a credential. The signature is put on by host code with the
-//!   credential the framework hands this emulator's handlers, exactly as the SDK seam signs
-//!   its calls ([`super::aws_api`]), and the authorization headers the guest supplied are
-//!   DROPPED rather than forwarded, so a handler cannot have a request signed as anything
-//!   else.
+//! * A request the guest presents NO credential on is signed by host code with the credential
+//!   the framework hands this emulator's handlers, exactly as the SDK seam signs its calls
+//!   ([`super::aws_api`]), and any other authentication scheme the guest supplied is DROPPED
+//!   rather than forwarded, so such a request cannot be signed as anything else. The
+//!   addresses no signature of this host's goes on are the two a request carries its OWN
+//!   credential to: a PRESIGNED URL's ([`Addressed::sent_as_stated`]), which is authorized by
+//!   the credential it was signed with rather than by whoever fetches it, and a request the
+//!   HANDLER signed itself under SigV4 ([`presented_by_the_handler`]), which is code holding
+//!   the invocation's own credential computing the signature for a request it builds. Each is
+//!   sent as it states itself and is verified and authorized by exactly what the front door
+//!   applies to the identical request made from outside this process — so a signature the
+//!   handler could not compute is refused there, and no credential a handler does not hold
+//!   can be presented. Every other address, whatever its query carries, is made as the
+//!   invocation's own identity.
 //! * Every bound is the host's: which methods may be sent, how large the request and the
 //!   answer may be, how many requests one run may make and how long one may take — the last
 //!   two shared with the SDK seam, because they bound the RUN rather than one call
@@ -44,7 +57,8 @@
 use ::std::time::Duration;
 
 use ::service_common::data_plane_addressing::{
-    first_segment, host_only, EMULATOR_PATH_NAMESPACE,
+    first_segment, host_names_the_bound_interface, host_only, names_a_service,
+    names_the_loopback_interface, EMULATOR_PATH_NAMESPACE,
 };
 use ::smithy_server_runtime::EmbeddedEmulator;
 
@@ -60,9 +74,10 @@ const METHODS: &[&str] = &[
     "GET", "PUT", "POST", "DELETE", "HEAD", "PATCH", "OPTIONS",
 ];
 
-/// The headers the HOST decides, which a guest-supplied set never carries into the request:
-/// the ones that say who the request is from (replaced by the host's own signature), the
-/// ones that describe the connection, and the ones the framing is computed from.
+/// The headers the HOST decides for a request it SIGNS ITSELF, which a guest-supplied set
+/// never carries into such a request: the ones that say who the request is from (replaced by
+/// the host's own signature), the ones that describe the connection, and the ones the framing
+/// is computed from.
 const HOST_OWNED_HEADERS: &[&str] = &[
     "authorization",
     "x-amz-date",
@@ -76,6 +91,59 @@ const HOST_OWNED_HEADERS: &[&str] = &[
     "upgrade",
     "proxy-authorization",
 ];
+
+/// The headers the host decides for a request the HANDLER signed itself
+/// ([`presented_by_the_handler`]): the ones that describe the CONNECTION this seam does not
+/// speak, and the address, which the URL the handler named already states.
+///
+/// Everything else such a request carries travels on under the name the handler sent it under
+/// — the signing fields among them — because a client signs the headers it chooses to sign
+/// and a header named in its own `SignedHeaders` that this leg did not carry cannot verify to
+/// the signature it sent.
+const CONNECTION_HEADERS: &[&str] = &[
+    "host",
+    "connection",
+    "transfer-encoding",
+    "expect",
+    "upgrade",
+    "proxy-authorization",
+];
+
+/// The authentication scheme SigV4 presents a credential under in a request's own
+/// `Authorization` header, which is what a client that signs a request itself writes there.
+const SIGV4_SCHEME: &str = "AWS4-HMAC-SHA256";
+
+/// Whether the handler presented a SigV4 credential of its OWN on this request.
+///
+/// A handler that signs a request itself is code that holds a credential — the execution
+/// role's session, which the invocation is given under the reserved environment variables a
+/// managed runtime sets ([`super::execution_role_session`]) — and computes the signature over
+/// the request it is about to send, which is what code reaching a data plane without an SDK
+/// does. WHO such a request is from is the credential IT presents, so this seam puts no
+/// signature of its own on it ([`dispatch`]) and the front door decides, over the same stores
+/// and with the same wording it applies to the identical request arriving from outside this
+/// process, whether that credential verifies and what the principal it names may do: a
+/// signature the handler could not compute — one made with a secret that is not the
+/// presented key's — is refused there, exactly as AWS refuses it, and a handler can present
+/// no credential it does not already hold.
+///
+/// Any OTHER presentation is not a credential this emulator reads (a bearer token, a basic
+/// credential), so a request carrying one is signed as the invocation's own identity as
+/// before, and the presentation itself is dropped rather than forwarded.
+fn presented_by_the_handler(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("authorization")
+            && value
+                .trim_start()
+                .get(..SIGV4_SCHEME.len())
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case(SIGV4_SCHEME))
+    })
+}
+
+/// The port a URL that writes none dialled over `http`, which RFC 9110 fixes at 80 — the
+/// counterpart of [`::service_common::data_plane_addressing::IMPLICIT_HTTPS_PORT`] for the
+/// other scheme a handler may address ([`dialled_authority`]).
+const DEFAULT_HTTP_PORT: u16 = 80;
 
 /// What one request came back with: the emulated service's own answer.
 #[derive(Debug, Clone)]
@@ -115,9 +183,11 @@ pub struct Sending<'a> {
     /// name a service in the URL itself resolve.
     pub published: Option<&'a ::service_common::published_data_planes::PublishedPlanes>,
     /// The state of the EXECUTION ENVIRONMENT the request was made from, for a URL that
-    /// addresses the runtime API ([`super::runtime_api`]): the registrations of the
-    /// invocation whose sandbox the handler is running in. `None` for a run that was given
-    /// no sandbox, where that interface has no environment to answer from.
+    /// addresses the runtime API ([`super::runtime_api`]) or the environment's own metadata
+    /// service ([`super::instance_metadata`]): the registrations of the invocation whose
+    /// sandbox the handler is running in, and the metadata session it reads its own placement
+    /// through. `None` for a run that was given no sandbox, where those two interfaces have no
+    /// environment to answer from.
     pub sandbox: Option<&'a super::runtime_api::Sandbox>,
 }
 
@@ -154,10 +224,29 @@ pub async fn sent(sending: &Sending<'_>) -> Result<Answered, Refusal> {
         }
         super::runtime_api::Reached::Elsewhere => {}
     }
+    // The INSTANCE METADATA SERVICE is answered by the host for the same reason: the
+    // link-local address a node's own facts are published at is no service of this emulator
+    // and nothing is signed for it, so what a handler reading it reaches is the execution
+    // environment's own metadata service ([`super::instance_metadata`]).
+    match super::instance_metadata::answered(&super::runtime_api::Requested {
+        method: &method,
+        url: sending.url,
+        headers: sending.headers,
+        body: sending.body,
+        sandbox: sending.sandbox,
+    }) {
+        super::runtime_api::Reached::Answered(answered) => return Ok(answered),
+        // That interface answers every request it reaches, so neither of these is a request
+        // it holds: a path it publishes nothing at is answered as that.
+        super::runtime_api::Reached::NeverAnswered
+        | super::runtime_api::Reached::Elsewhere => {}
+    }
     let addressed = addressed(sending.url, sending.default_region)
         .or_else(|| {
             addressed_resource_plane(sending.url, sending.published, sending.default_region)
         })
+        .or_else(|| addressed_presigned_url(sending.url, sending.default_region))
+        .or_else(|| addressed_published_document(sending.url, sending.default_region))
         .ok_or(Refusal::UnknownService)?;
     match ::tokio::time::timeout(
         sending.within,
@@ -178,7 +267,8 @@ pub async fn sent(sending: &Sending<'_>) -> Result<Answered, Refusal> {
 }
 
 /// WHERE one URL addresses: the service of this emulator it names, the host and the path it
-/// is sent to, and the Region its signature is scoped to.
+/// is sent to, the Region its signature is scoped to, and WHICH credential the request is
+/// made with.
 #[derive(Debug, PartialEq, Eq)]
 struct Addressed {
     /// The signing name of the service the address names, which is also the credential
@@ -190,6 +280,32 @@ struct Addressed {
     target: String,
     /// The Region the signature is scoped to.
     region: String,
+    /// Whether the request is sent EXACTLY AS THE URL STATES IT, with no credential of this
+    /// host on it: a presigned URL's own address ([`addressed_presigned_url`]), and the
+    /// address of a document this emulator publishes at its own endpoint
+    /// ([`addressed_published_document`]), which a client of that endpoint fetches with no
+    /// credential at all — the two requests this seam makes with no credential of its own.
+    ///
+    /// Such a request is dispatched exactly as the URL states it: the credential the URL
+    /// carries is WHO the request is from — "a presigned URL is signed by whoever minted it
+    /// and carries that credential's own scope, so the later request it names is judged on
+    /// the policies in force on THAT principal", as the service serving one reads it — so
+    /// putting another credential on it would judge the fetch against the holder of the URL
+    /// instead of against its signer, and a URL handed to code that holds no credential of
+    /// its own would then authorize nothing. Every OTHER address is made as the identity the
+    /// invocation was given, whatever its query happens to carry, so a handler cannot shed
+    /// its own identity by writing credential-shaped parameters onto an address that names
+    /// its service some other way.
+    ///
+    /// What bounds the one that is: such a request is handed to the front door exactly as the
+    /// same URL fetched from OUTSIDE this process is — whether the credential it presents
+    /// verifies, and what the principal it names may do, are the front door's own two
+    /// decisions, taken over the same stores and with the same wording. While this emulator
+    /// verifies requests, a credential a handler wrote itself cannot verify and is refused
+    /// before any handler runs. While it verifies none — the default, where it hands out no
+    /// credential and checks no signature — no credential presented to it by anything is
+    /// verified either, which is the position every other client of the front door is in.
+    sent_as_stated: bool,
 }
 
 /// Read `url` as the address of a service of THIS emulator, or `None` for a URL that names
@@ -205,6 +321,7 @@ fn addressed(url: &str, default_region: &str) -> Option<Addressed> {
             host: authority.to_string(),
             target,
             region: region_of(host).unwrap_or_else(|| default_region.to_string()),
+            sent_as_stated: false,
         });
     }
     // A host the front door itself resolves to a service is NOT read here: its reader
@@ -226,6 +343,7 @@ fn addressed(url: &str, default_region: &str) -> Option<Addressed> {
         host: authority.to_string(),
         target,
         region: default_region.to_string(),
+        sent_as_stated: false,
     })
 }
 
@@ -272,38 +390,210 @@ fn authority_and_target(url: &str) -> Option<(&str, String)> {
 /// address the handler dialled, and an address this emulator published nothing at stays a
 /// request this seam does not make. The Region is the invocation's own: a listener of this
 /// emulator is not an endpoint of another Region.
+///
+/// A URL that writes NO port dialled the default port of its scheme, which is the address the
+/// register holds for a plane published on that port ([`dialled_authority`]).
 fn addressed_resource_plane(
     url: &str,
     published: Option<&::service_common::published_data_planes::PublishedPlanes>,
     default_region: &str,
 ) -> Option<Addressed> {
     let (authority, target) = authority_and_target(url)?;
-    let signing_name = published?.answering_service(authority)?;
+    let published = published?;
+    let signing_name = published.answering_service(authority).or_else(|| {
+        dialled_authority(url, authority).and_then(|dialled| published.answering_service(&dialled))
+    })?;
     Some(Addressed {
         signing_name,
         host: authority.to_string(),
         target,
         region: default_region.to_string(),
+        sent_as_stated: false,
     })
+}
+
+/// The `host:port` a URL that writes NO port dialled: its authority with the port its SCHEME
+/// fixes, or `None` for a URL that writes one — whose authority is that address already.
+///
+/// RFC 9110 fixes the default port of `http` at 80 and of `https` at 443, which is exactly why
+/// a URL on one of them carries no port at all, while the register above is keyed by
+/// `host:port` because one address per listener is its point
+/// ([`::service_common::published_data_planes`]). So a plane published on the default port of
+/// its protocol is dialled by a URL that writes no port, and this is the address such a URL
+/// dialled. Read off the SCHEME the handler wrote rather than assumed: a URL naming neither
+/// scheme is no request this seam makes at all ([`authority_and_target`]).
+fn dialled_authority(url: &str, authority: &str) -> Option<String> {
+    if ::service_common::data_plane_addressing::addressed_port(Some(authority)).is_some() {
+        return None;
+    }
+    let (scheme, _) = url.split_once("://")?;
+    let port = match scheme.to_ascii_lowercase().as_str() {
+        "http" => DEFAULT_HTTP_PORT,
+        "https" => ::service_common::data_plane_addressing::IMPLICIT_HTTPS_PORT,
+        _ => return None,
+    };
+    Some(::service_common::data_plane_addressing::host_port_authority(
+        authority, port,
+    ))
+}
+
+/// WHERE a PRESIGNED URL on this emulator's own endpoint goes, or `None` for a URL that
+/// carries no presigned credential.
+///
+/// A presigned URL is handed out for a client to fetch LATER with an ordinary HTTP client,
+/// which is how object access is given to code that holds no credential of its own, and a
+/// handler is one such client. Its authorization travels in the QUERY rather than in a
+/// header, and that query is the only part of such a URL that names a service: its host is
+/// the endpoint the URL was minted against — this emulator's own, which names no service —
+/// and its path is laid out by the addressing the minting client chose, which for the object
+/// store may put the bucket in the first path segment (the path-style form) rather than in
+/// the host (the virtual-hosted form). Reading the host alone therefore attributes such a URL
+/// to nothing, for a service this emulator does serve.
+///
+/// So the service is read off the credential the URL itself carries, by the one reading of
+/// that question this emulator has (`service_common::presigned_url_credential`, which reads
+/// the SigV4 scope through the front door's own reader of it). Two things narrow which URLs
+/// are read this way, because the credential says WHICH service answers and not WHERE:
+///
+/// * the host has to be an address of THIS PROCESS ([`addresses_this_process`]): the endpoint
+///   a presigned URL of this emulator is minted against is an address this process is reached
+///   at, and an address that is not is reached by nothing here. The port cannot narrow it
+///   further — the request is carried in-process rather than dialled, and a presigned URL
+///   names no port of its own beyond the endpoint's;
+/// * a host that NAMES a service is not read here at all: the endpoint-prefix reading above
+///   has already answered for it, and such a URL is addressed by that name rather than by a
+///   credential.
+///
+/// The Region is the invocation's own, as it is for every address of this emulator: the
+/// signature a presigned URL carries is already scoped to the Region it was signed for, and
+/// this host puts no signature of its own on such a request ([`dispatch`]).
+fn addressed_presigned_url(url: &str, default_region: &str) -> Option<Addressed> {
+    let (authority, target) = authority_and_target(url)?;
+    let host = host_only(authority);
+    if names_a_service(host) || !addresses_this_process(host) {
+        return None;
+    }
+    let signing_name =
+        ::service_common::presigned_url_credential::signed_for(&target.parse().ok()?)?;
+    Some(Addressed {
+        signing_name,
+        host: authority.to_string(),
+        target,
+        region: default_region.to_string(),
+        sent_as_stated: true,
+    })
+}
+
+/// WHERE a fetch of a DOCUMENT this emulator publishes at its OWN ENDPOINT goes, or `None`
+/// for a URL that is no address of this process.
+///
+/// A service hands out the address of a document for its reader to FETCH LATER — a signing
+/// certificate a subscriber verifies a delivered message against, a published policy or
+/// schema — and a handler is one such reader: the message it was POSTed names the address,
+/// and the documented procedure for reading it is to GET that address. The address is this
+/// emulator's OWN endpoint, because that is where the service announcing it is reached; it
+/// names no service in its host and carries no credential, because a published document is
+/// fetched by whoever holds its address and the reader holds no credential for the service
+/// that announced it.
+///
+/// So the request is dispatched to the FRONT DOOR exactly as the URL states it, with no
+/// credential of this host on it ([`Addressed::sent_as_stated`]): what answers is whatever
+/// this emulator serves UNAUTHENTICATED at that address, and every surface that does require
+/// a credential answers this request as it answers any unsigned one. The reading is the LAST
+/// of this seam's, behind the three that name a service and behind the presigned one, so an
+/// address any of them resolves is still resolved by them:
+///
+/// * the host has to be an address of THIS PROCESS ([`addresses_this_process`]), the endpoint
+///   a document of this emulator is published at;
+/// * the address carries NO PORT of its own beyond the default of its scheme, because that is
+///   the form such a document is published in — the addresses AWS publishes its own documents
+///   at carry none, and so does the one this emulator announces to a reader inside it. An
+///   address that DIALS a port is a dialled address, and WHICH service answers at one is the
+///   published-plane register's question ([`addressed_resource_plane`]); a port this emulator
+///   has nothing listening on is reached by nothing, which is what a handler dialling one is
+///   told rather than being answered by the front door;
+/// * a host that NAMES a service is not read here at all: the endpoint-prefix reading above
+///   has already answered for an AWS-shaped one, and a host the FRONT DOOR itself resolves to
+///   a service keeps answering as that service rather than as an address of this process,
+///   which is the same line the presigned reading draws.
+fn addressed_published_document(url: &str, default_region: &str) -> Option<Addressed> {
+    let (authority, target) = authority_and_target(url)?;
+    let host = host_only(authority);
+    if names_a_service(host) || !addresses_this_process(host) {
+        return None;
+    }
+    let (scheme, _) = url.split_once("://")?;
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "http" => DEFAULT_HTTP_PORT,
+        "https" => ::service_common::data_plane_addressing::IMPLICIT_HTTPS_PORT,
+        _ => return None,
+    };
+    let dialled = ::service_common::data_plane_addressing::addressed_port(Some(authority));
+    if dialled.is_some_and(|port| port != i32::from(default_port)) {
+        return None;
+    }
+    Some(Addressed {
+        // Nothing of this request is signed, so it is scoped to no service: WHICH service
+        // answers at the address is the front door's own to resolve, exactly as it is for the
+        // same fetch made from outside this process.
+        signing_name: String::new(),
+        host: authority.to_string(),
+        target,
+        region: default_region.to_string(),
+        sent_as_stated: true,
+    })
+}
+
+/// Whether `host` is an address of THIS PROCESS: the loopback interface
+/// (`service_common::data_plane_addressing::names_the_loopback_interface`), or the very
+/// address an operator bound this emulator's listeners on
+/// (`…::host_names_the_bound_interface`).
+///
+/// The second reading is the one every plane served on a socket of its own applies to a
+/// request's host, and it answers for ANY host on a WILDCARD bind (`0.0.0.0`, `::`), where no
+/// single address names the socket. That is right for a request that ARRIVED on that socket
+/// and wrong here, where nothing arrived: the question is whether the address the URL NAMES is
+/// one this process answers at, and on a wildcard bind an arbitrary host is not — so such a
+/// bind leaves the loopback reading alone to answer, rather than admitting every host.
+fn addresses_this_process(host: &str) -> bool {
+    if names_the_loopback_interface(host) {
+        return true;
+    }
+    let bound_to_one_address =
+        ::emulator_server::bind_address_from_env().is_ok_and(|bound| !bound.is_unspecified());
+    bound_to_one_address && host_names_the_bound_interface(host)
 }
 
 /// The ENDPOINT PREFIX an AWS-shaped host names, which is what a request to that service is
 /// signed for.
 ///
-/// AWS names a service's own endpoint `<prefix>.<region>.amazonaws.com` and a RESOURCE's own
-/// host either `<resource>.<region>.<prefix>.amazonaws.com` (a search domain) or
-/// `<resource>.<prefix>.<region>.amazonaws.com` (a bucket), so the prefix is the label
+/// AWS names a service's own endpoint `<prefix>.<region>.<zone>` and a RESOURCE's own
+/// host either `<resource>.<region>.<prefix>.<zone>` (a search domain) or
+/// `<resource>.<prefix>.<region>.<zone>` (a bucket), so the prefix is the label
 /// NEXT TO the Region one ([`region_of`]) — after it when the Region is the last label
-/// before `amazonaws.com`, and before it otherwise. A host naming no Region at all is a
-/// global endpoint, whose prefix is the label before `amazonaws.com`.
+/// before the zone, and before it otherwise. A host naming no Region at all is a
+/// global endpoint, whose prefix is the label before the zone.
+///
+/// `<zone>` is any of the DNS zones AWS publishes its own service endpoints in, read from the
+/// one list of them this tree holds
+/// (`service_common::data_plane_addressing::AWS_ENDPOINT_DNS_SUFFIXES`): a service is reached
+/// in a partition's own zone (`amazonaws.com`, `amazonaws.com.cn`) and under the suffixes AWS
+/// serves its dual-stack and short-form endpoints at (`api.aws`, `on.aws`) — which is where an
+/// SDK addresses a service whose endpoint rules resolve to one of them, rather than in the
+/// partition zone.
 ///
 /// `None` for a host that is not AWS's own naming — this emulator's own endpoint, an
 /// address of anything else — which names no service this way.
 fn endpoint_prefix_of(host: &str) -> Option<String> {
-    let labels: Vec<&str> = host.split('.').collect();
-    let [service @ .., "amazonaws", "com"] = labels.as_slice() else {
+    let lowered = host.to_ascii_lowercase();
+    let zone = ::service_common::data_plane_addressing::AWS_ENDPOINT_DNS_SUFFIXES
+        .iter()
+        .find(|suffix| lowered.ends_with(*suffix))?;
+    let named = &lowered[..lowered.len() - zone.len()];
+    if named.is_empty() {
         return None;
-    };
+    }
+    let service: Vec<&str> = named.split('.').collect();
     let at = service.iter().position(|label| region_shaped(label));
     let prefix = match at {
         Some(at) if at + 1 < service.len() => service[at + 1],
@@ -335,7 +625,11 @@ fn region_of(host: &str) -> Option<String> {
 
 /// Whether `label` is shaped like a Region name: lower-case letters, then one or more
 /// hyphen-separated words, then a number — `us-west-2`, `ap-southeast-4`, `eu-central-1`.
-fn region_shaped(label: &str) -> bool {
+///
+/// Read by the module that decides which hosts name a service's own ENDPOINT
+/// ([`super::guest_service_endpoint`]) as well, so the two cannot disagree about which label
+/// of a host is its Region.
+pub(super) fn region_shaped(label: &str) -> bool {
     let mut parts = label.split('-');
     let Some(partition) = parts.next() else {
         return false;
@@ -363,13 +657,23 @@ async fn dispatch(
     body: &[u8],
     identity: Option<&super::aws_api::CallerIdentity>,
 ) -> Result<Answered, Refusal> {
+    // WHO the request is from: the credential the HANDLER presented, where it signed the
+    // request itself ([`presented_by_the_handler`]), and the invocation's own identity
+    // otherwise. A request the handler signed keeps every field that signature was computed
+    // over, and has none of this host's own put on it.
+    let handler_signed = presented_by_the_handler(headers);
+    let host_owned: &[&str] = if handler_signed {
+        CONNECTION_HEADERS
+    } else {
+        HOST_OWNED_HEADERS
+    };
     let mut builder = ::http::Request::builder()
         .method(method)
         .uri(format!("https://{}{}", addressed.host, addressed.target))
         .header("host", addressed.host.clone());
     for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
-        if HOST_OWNED_HEADERS.contains(&lower.as_str()) {
+        if host_owned.contains(&lower.as_str()) {
             continue;
         }
         // A name or a value that is not one a header can carry is not sent: nothing of the
@@ -385,15 +689,22 @@ async fn dispatch(
     let mut request = builder
         .body(body.to_vec())
         .map_err(|error| Refusal::NotMade(error.to_string()))?;
-    super::aws_api::signed(
-        &mut request,
-        &addressed.signing_name,
-        &addressed.region,
-        callback,
-        identity,
-    )
-    .await
-    .map_err(Refusal::NotMade)?;
+    // An address sent AS THE URL STATES IT carries no credential of this host
+    // ([`Addressed::sent_as_stated`]), and so does one the HANDLER signed itself
+    // ([`presented_by_the_handler`]): both are authorized by the credential THEY present,
+    // which the front door verifies. Every other address is made as the identity the
+    // invocation was given, which is the only credential this seam ever puts on a request.
+    if !addressed.sent_as_stated && !handler_signed {
+        super::aws_api::signed(
+            &mut request,
+            &addressed.signing_name,
+            &addressed.region,
+            callback,
+            identity,
+        )
+        .await
+        .map_err(Refusal::NotMade)?;
+    }
     let (parts, body) = request.into_parts();
     let request = ::http::Request::from_parts(
         parts,
@@ -683,8 +994,17 @@ def setdefaulttimeout(timeout):
     return None
 
 
-def socketpair(*_arguments, **_keywords):
-    raise error(_UNREACHABLE)
+def socketpair(family=AF_UNIX, type=SOCK_STREAM, proto=0):
+    """A pair of connected sockets, both ends in THIS process.
+
+    Nothing of the host is involved — a pair is two byte queues and the two ends that read and
+    write them ([`_lambda_pipes`]) — so this is served rather than refused: it is what the
+    standard library's own event loop opens as its wakeup pipe, and what a program that wants
+    a channel between two parts of itself opens.
+    """
+    import _lambda_pipes
+
+    return _lambda_pipes.socketpair(family, type, proto)
 
 
 def create_connection(
@@ -787,14 +1107,22 @@ def _resolved(host):
     address in, and an answer it cannot be asked for at all is a name that resolved to
     nothing, which is what the caller reports.
     """
+    answered = _resolution(host)
+    held = answered.get("addresses")
+    return held if isinstance(held, list) else []
+
+
+def _resolution(host):
+    """The WHOLE answer this environment's resolver gives for `host`: the addresses, the
+    canonical name the lookup ended at and the aliases it passed through — and an empty
+    answer for a name it holds no address under."""
     try:
         answered = _net_asked("resolve", {"host": host})
     except gaierror:
-        return []
+        return {}
     except OSError:
-        return []
-    held = answered.get("addresses")
-    return held if isinstance(held, list) else []
+        return {}
+    return answered if isinstance(answered, dict) else {}
 
 
 def getnameinfo(*_arguments, **_keywords):
@@ -817,7 +1145,36 @@ def gethostbyname(name):
 
 
 def gethostbyname_ex(name):
-    return (str(name), [], [gethostbyname(name)])
+    """The whole answer to a name: the canonical name it resolved to, the aliases it stands
+    behind, and every IPv4 address held under the canonical name.
+
+    A name standing at an ALIAS resolves to the name that alias stands for, so the canonical
+    name is that one and the names the lookup passed through are the aliases — which is what
+    this reports, out of the one answer the environment's resolver gave
+    ([`_resolution`]). A name it holds no address under raises what a resolver raises for a
+    name that does not exist, as `gethostbyname` does.
+    """
+    named = str(name)
+    if named.lower() in _LOOPBACK_NAMES:
+        return (named, [], [_LOOPBACK_ADDRESS])
+    if _is_ipv4_address(named):
+        return (named, [], [named])
+    answered = _resolution(named)
+    held = answered.get("addresses")
+    addresses = [
+        entry.get("address") or ""
+        for entry in (held if isinstance(held, list) else [])
+        if entry.get("family") != "inet6"
+    ]
+    if not addresses:
+        raise gaierror(EAI_NONAME, "Name or service not known")
+    aliases = answered.get("aliases")
+    canonical = answered.get("canonical")
+    return (
+        canonical if isinstance(canonical, str) and canonical else named,
+        list(aliases) if isinstance(aliases, list) else [],
+        addresses,
+    )
 
 
 def gethostbyaddr(*_arguments, **_keywords):
@@ -904,6 +1261,32 @@ responses = dict((status.value, status.phrase) for status in http.HTTPStatus)
 globals().update((status.name, status.value) for status in http.HTTPStatus)
 
 
+# What this module exports, as the standard library's own `http.client` lists it: the names a
+# program — and a client library built on this one — reads off the module, so one that imports
+# any of them by name imports.
+__all__ = [
+    "HTTPResponse",
+    "HTTPConnection",
+    "HTTPSConnection",
+    "HTTPException",
+    "NotConnected",
+    "UnknownProtocol",
+    "UnknownTransferEncoding",
+    "UnimplementedFileMode",
+    "IncompleteRead",
+    "InvalidURL",
+    "ImproperConnectionState",
+    "CannotSendRequest",
+    "CannotSendHeader",
+    "ResponseNotReady",
+    "BadStatusLine",
+    "LineTooLong",
+    "RemoteDisconnected",
+    "error",
+    "responses",
+]
+
+
 class HTTPException(Exception):
     pass
 
@@ -950,6 +1333,45 @@ class CannotSendHeader(HTTPException):
 
 class ImproperConnectionState(HTTPException):
     pass
+
+
+class UnimplementedFileMode(HTTPException):
+    pass
+
+
+class IncompleteRead(HTTPException):
+    """Fewer bytes than the answer declared: what was read, and how many more were expected.
+
+    The standard library's own: a client library that reads a body against its declared length
+    raises and catches THIS, so the partial read and the count still expected are the members
+    it reports, and `str` is the exception's own rather than the repr below.
+    """
+
+    def __init__(self, partial, expected=None):
+        self.args = (partial,)
+        self.partial = partial
+        self.expected = expected
+
+    def __repr__(self):
+        if self.expected is not None:
+            stated = ", %i more expected" % (self.expected,)
+        else:
+            stated = ""
+        return "%s(%i bytes read%s)" % (self.__class__.__name__, len(self.partial), stated)
+
+    __str__ = object.__str__
+
+
+# What `http.client.error` is: the module's own exception base, which is the name a caller
+# catches every failure of this client under.
+error = HTTPException
+
+# The request states of a connection, which the standard library's own client names and a
+# library built on it reads to decide whether a request may be sent.
+_UNKNOWN = "UNKNOWN"
+_CS_IDLE = "Idle"
+_CS_REQ_STARTED = "Request-started"
+_CS_REQ_SENT = "Request-sent"
 
 
 class HTTPMessage(email.message.Message):
@@ -1063,6 +1485,9 @@ class HTTPConnection:
     _http_vsn = 11
     _http_vsn_str = "HTTP/1.1"
     auto_open = 1
+    # The class one answer is read through, which the standard library's own connection names
+    # here and a client library built on it reads off the connection.
+    response_class = HTTPResponse
 
     def __init__(
         self,
@@ -1258,6 +1683,105 @@ def _as_bytes(data):
 mod tests {
     use super::*;
 
+    /// WHICH requests carry a credential of the HANDLER's own, and so are sent as the handler
+    /// signed them rather than signed by this host ([`presented_by_the_handler`]) — and, with
+    /// it, WHICH of the fields such a request carries survive the hand-over, because a header
+    /// named in the client's own `SignedHeaders` that this leg dropped could not verify to the
+    /// signature it sent.
+    ///
+    /// The rows span what the rule generalises over: no authentication at all, SigV4's header
+    /// presentation (in the case a client writes it and in another), the other schemes a
+    /// request can carry one in, and a value that is no presentation.
+    #[test]
+    fn only_a_sigv4_presentation_of_the_handlers_own_is_sent_as_the_handler_signed_it() {
+        /// The credential scope a client writes on a request it signed itself.
+        const PRESENTED: &str = "AWS4-HMAC-SHA256 Credential=ASIAEXAMPLE/20260101/us-east-1/\
+                                 sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;\
+                                 x-amz-security-token, Signature=0123456789abcdef";
+        /// One row: how the handler presented itself, and whether that is a credential of its
+        /// own.
+        struct Presented {
+            case: &'static str,
+            headers: &'static [(&'static str, &'static str)],
+            own: bool,
+        }
+        let rows: &[Presented] = &[
+            Presented {
+                case: "no authentication at all",
+                headers: &[("content-type", "text/plain")],
+                own: false,
+            },
+            Presented {
+                case: "SigV4's header presentation",
+                headers: &[("authorization", PRESENTED)],
+                own: true,
+            },
+            Presented {
+                case: "the same presentation under a header name in another case",
+                headers: &[("Authorization", PRESENTED)],
+                own: true,
+            },
+            Presented {
+                case: "the same scheme spelled in another case, as HTTP compares a scheme",
+                headers: &[("authorization", "aws4-hmac-sha256 Credential=ASIAEXAMPLE/x")],
+                own: true,
+            },
+            Presented {
+                case: "a bearer token, which is no credential this emulator reads",
+                headers: &[("authorization", "Bearer abc.def.ghi")],
+                own: false,
+            },
+            Presented {
+                case: "a basic credential",
+                headers: &[("authorization", "Basic dXNlcjpwYXNz")],
+                own: false,
+            },
+            Presented {
+                case: "a value that is no presentation",
+                headers: &[("authorization", "")],
+                own: false,
+            },
+        ];
+        for row in rows {
+            let (case, presented) = (row.case, row.own);
+            let built: Vec<(String, String)> = row
+                .headers
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect();
+            let actual = presented_by_the_handler(&built);
+            assert_eq!(
+                actual, presented,
+                "case {case:?}: expected the handler's own presentation == {presented}, got \
+                 {actual}"
+            );
+            // WHICH headers the host decides follows from that, and only the connection's own
+            // are taken from a request the handler signed: a signing field it carries travels
+            // on, so the signature it computed is the one the front door verifies.
+            let host_owned: &[&str] = if actual {
+                CONNECTION_HEADERS
+            } else {
+                HOST_OWNED_HEADERS
+            };
+            for signing in ["authorization", "x-amz-date", "x-amz-content-sha256", "x-amz-security-token", "content-length"] {
+                assert_eq!(
+                    host_owned.contains(&signing),
+                    !actual,
+                    "case {case:?}: expected {signing:?} to be the host's own == {}, got the \
+                     other",
+                    !actual
+                );
+            }
+            for connection in ["host", "connection", "transfer-encoding"] {
+                assert!(
+                    host_owned.contains(&connection),
+                    "case {case:?}: {connection:?} describes the connection this seam does not \
+                     speak, so no request carries it"
+                );
+            }
+        }
+    }
+
     /// One row of the addressing table: a URL, and the service of this emulator it names.
     struct Addressing {
         case: &'static str,
@@ -1284,6 +1808,18 @@ mod tests {
                 case: "a search domain's own endpoint",
                 url: "https://search-things-abc.eu-west-1.es.amazonaws.com/index/_search?q=a",
                 expected: Some(("es", "/index/_search?q=a", "eu-west-1")),
+            },
+            Addressing {
+                // The dual-stack zone AWS publishes a service endpoint in, which is where an
+                // SDK whose endpoint rules resolve to it addresses the service.
+                case: "a service's own endpoint in the dual-stack zone",
+                url: "https://s3vectors.us-west-2.api.aws/CreateIndex",
+                expected: Some(("s3vectors", "/CreateIndex", "us-west-2")),
+            },
+            Addressing {
+                case: "a service's own endpoint in another partition's zone",
+                url: "https://dynamodb.cn-north-1.amazonaws.com.cn/",
+                expected: Some(("dynamodb", "/", "cn-north-1")),
             },
             Addressing {
                 case: "this emulator's endpoint, with the plane named in the path",
@@ -1358,11 +1894,157 @@ mod tests {
         }
     }
 
+    /// WHICH of a handler's own requests addresses a PRESIGNED URL on this emulator's own
+    /// endpoint, over a table whose rows span what the rule generalises over: which query
+    /// form carries the credential, which service its scope names, which shape of this
+    /// machine's address the endpoint is reached by, how the addressing lays the resource out
+    /// in the path, and the URLs that carry no presigned credential, name a service in their
+    /// host instead, or address a host off this machine.
+    #[test]
+    fn a_presigned_url_is_addressed_for_the_service_its_own_query_names() {
+        /// The credential a legacy presigned URL carries, in the parameters that form uses.
+        const LEGACY: &str = "AWSAccessKeyId=AKIDEXAMPLE&Signature=ZGVhZGJlZWY%3D&\
+                              Expires=1762000000";
+        /// The credential a SigV4-presigned URL carries, with the scope separators encoded
+        /// as a client encodes them.
+        const SIGV4: &str = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIDEXAMPLE\
+                             %2F20240101%2Feu-west-1%2Fs3%2Faws4_request&\
+                             X-Amz-Date=20240101T000000Z&X-Amz-Expires=600&\
+                             X-Amz-SignedHeaders=host&X-Amz-Signature=deadbeef";
+        let cases: &[Addressing] = &[
+            Addressing {
+                case: "a path-style legacy presigned URL on this emulator's endpoint",
+                url: "https://127.0.0.1:9297/reports/fetched.bin?AWSAccessKeyId=AKIDEXAMPLE&\
+                      Signature=ZGVhZGJlZWY%3D&Expires=1762000000",
+                expected: Some((
+                    "s3",
+                    "/reports/fetched.bin?AWSAccessKeyId=AKIDEXAMPLE&Signature=ZGVhZGJlZWY%3D&\
+                     Expires=1762000000",
+                    "us-west-2",
+                )),
+            },
+            Addressing {
+                case: "a key of several segments, on the loopback name",
+                url: "https://localhost:9297/reports/nested/deep/object.json?\
+                      AWSAccessKeyId=AKIDEXAMPLE&Signature=ZGVhZGJlZWY%3D&Expires=1762000000",
+                expected: Some((
+                    "s3",
+                    "/reports/nested/deep/object.json?AWSAccessKeyId=AKIDEXAMPLE&\
+                     Signature=ZGVhZGJlZWY%3D&Expires=1762000000",
+                    "us-west-2",
+                )),
+            },
+            Addressing {
+                case: "the SigV4 query form, whose scope names the service",
+                url: "https://127.0.0.1:9297/reports/fetched.bin?X-Amz-Algorithm=\
+                      AWS4-HMAC-SHA256&X-Amz-Credential=AKIDEXAMPLE%2F20240101%2Feu-west-1\
+                      %2Fs3%2Faws4_request&X-Amz-Date=20240101T000000Z&X-Amz-Expires=600&\
+                      X-Amz-SignedHeaders=host&X-Amz-Signature=deadbeef",
+                // The Region is the invocation's own: the signature the URL carries is
+                // already scoped to the one it was signed for, and this host adds none.
+                expected: Some((
+                    "s3",
+                    "/reports/fetched.bin?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=\
+                     AKIDEXAMPLE%2F20240101%2Feu-west-1%2Fs3%2Faws4_request&X-Amz-Date=\
+                     20240101T000000Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&\
+                     X-Amz-Signature=deadbeef",
+                    "us-west-2",
+                )),
+            },
+            Addressing {
+                case: "the IPv6 loopback literal this emulator may be reached at",
+                url: "https://[::1]:9297/reports/fetched.bin?AWSAccessKeyId=AKIDEXAMPLE&\
+                      Signature=ZGVhZGJlZWY%3D&Expires=1762000000",
+                expected: Some((
+                    "s3",
+                    "/reports/fetched.bin?AWSAccessKeyId=AKIDEXAMPLE&Signature=ZGVhZGJlZWY%3D&\
+                     Expires=1762000000",
+                    "us-west-2",
+                )),
+            },
+            Addressing {
+                case: "a URL on the same endpoint carrying no presigned credential",
+                url: "https://127.0.0.1:9297/reports/fetched.bin",
+                expected: None,
+            },
+            Addressing {
+                case: "a URL whose query is some other request's parameters",
+                url: "https://127.0.0.1:9297/reports/fetched.bin?versionId=3",
+                expected: None,
+            },
+            Addressing {
+                // An address no bind of this emulator makes its own: not loopback, and the
+                // reading that admits the operator's own address admits ONE address rather
+                // than any host, so this row holds under every bind but one naming this very
+                // literal ([`addresses_this_process`]).
+                case: "a presigned URL addressed to a host off this machine",
+                url: "https://10.1.2.3:8080/reports/fetched.bin?AWSAccessKeyId=AKIDEXAMPLE&\
+                      Signature=ZGVhZGJlZWY%3D&Expires=1762000000",
+                expected: None,
+            },
+            Addressing {
+                case: "a presigned URL addressed to a name that is not this machine's",
+                url: "https://objects.example.test/reports/fetched.bin?\
+                      AWSAccessKeyId=AKIDEXAMPLE&Signature=ZGVhZGJlZWY%3D&Expires=1762000000",
+                expected: None,
+            },
+        ];
+        for row in cases {
+            let case = row.case;
+            let addressed = addressed(row.url, "us-west-2")
+                .or_else(|| addressed_presigned_url(row.url, "us-west-2"));
+            let actual = addressed.as_ref().map(|addressed| {
+                (
+                    addressed.signing_name.as_str(),
+                    addressed.target.as_str(),
+                    addressed.region.as_str(),
+                )
+            });
+            assert_eq!(
+                actual, row.expected,
+                "case {case:?}: expected {:?}, got {actual:?}",
+                row.expected
+            );
+        }
+        // A host that NAMES a service is addressed by that name, whichever credential form
+        // the URL carries: the endpoint-prefix reading answers first and the presigned
+        // reading declines such a URL outright.
+        for (case, url, expected) in [
+            (
+                "a legacy presigned URL on a service's own endpoint",
+                format!("https://s3.us-east-2.amazonaws.com/bucket/key?{LEGACY}"),
+                ("s3", "us-east-2"),
+            ),
+            (
+                "a SigV4 presigned URL on a virtual-hosted bucket host",
+                format!("https://bucket.s3.ap-southeast-4.amazonaws.com/key?{SIGV4}"),
+                ("s3", "ap-southeast-4"),
+            ),
+        ] {
+            let declined = addressed_presigned_url(&url, "us-west-2");
+            assert!(
+                declined.is_none(),
+                "case {case:?}: a host that names a service is not read as a presigned \
+                 address, got {declined:?}"
+            );
+            let addressed = addressed(&url, "us-west-2");
+            let actual = addressed
+                .as_ref()
+                .map(|addressed| (addressed.signing_name.as_str(), addressed.region.as_str()));
+            assert_eq!(
+                actual,
+                Some(expected),
+                "case {case:?}: expected {expected:?}, got {actual:?}"
+            );
+        }
+    }
+
     /// WHICH of a handler's own requests addresses a RESOURCE's own published listener, over
     /// a table whose rows span what the rule generalises over: every shape of address the
     /// core publishes such a listener at (a loopback literal with a port, a loopback name, a
     /// bracketed IPv6 literal, an interface address the operator bound), two services' own
-    /// listeners on one engine, and the requests that address no published listener at all
+    /// listeners on one engine, a plane published on the default port of its scheme — which a
+    /// URL writes no port for — and the requests that address no published listener at all
     /// (another port of the same host, a listener that has been withdrawn, a host that is a
     /// name, a value that is no URL).
     #[test]
@@ -1461,6 +2143,59 @@ mod tests {
             "case \"an emulator holding no published addresses\": expected no address, got \
              {unrecorded:?}"
         );
+        // A URL that writes NO port dialled the default port of its SCHEME, which is the
+        // address the register is keyed by for a plane published on that port
+        // ([`dialled_authority`]): the one address per listener the register holds.
+        published.publish("shop-0123.localhost:80", "vpc-lattice");
+        published.publish("docs.example.test:443", "vpc-lattice");
+        let default_ports: &[Row] = &[
+            Row {
+                case: "an http URL writing no port, published on 80",
+                url: "http://shop-0123.localhost/probe/1",
+                expected: Some(("vpc-lattice", "/probe/1", "us-west-2")),
+            },
+            Row {
+                case: "an https URL writing no port, published on 443",
+                url: "https://docs.example.test/index.html",
+                expected: Some(("vpc-lattice", "/index.html", "us-west-2")),
+            },
+            Row {
+                case: "the same host written with its port",
+                url: "http://shop-0123.localhost:80/probe/1",
+                expected: Some(("vpc-lattice", "/probe/1", "us-west-2")),
+            },
+            Row {
+                case: "an https URL whose host is published on 80 only",
+                url: "https://shop-0123.localhost/probe/1",
+                expected: None,
+            },
+            Row {
+                case: "an http URL whose host is published on 443 only",
+                url: "http://docs.example.test/index.html",
+                expected: None,
+            },
+            Row {
+                case: "a port neither scheme fixes",
+                url: "http://shop-0123.localhost:8080/probe/1",
+                expected: None,
+            },
+        ];
+        for row in default_ports {
+            let case = row.case;
+            let addressed = addressed_resource_plane(row.url, Some(&published), "us-west-2");
+            let actual = addressed.as_ref().map(|addressed| {
+                (
+                    addressed.signing_name.as_str(),
+                    addressed.target.as_str(),
+                    addressed.region.as_str(),
+                )
+            });
+            assert_eq!(
+                actual, row.expected,
+                "case {case:?}: expected {:?}, got {actual:?}",
+                row.expected
+            );
+        }
         // The two readings that name a service in the ADDRESS itself answer FIRST, so a plane
         // named in the path keeps its own signing name and an AWS-shaped host keeps its
         // endpoint prefix, whatever has been published.
@@ -1486,6 +2221,102 @@ mod tests {
                 Some(expected),
                 "case {case:?}: expected the address to name {expected:?}, got {actual:?}"
             );
+        }
+    }
+
+    /// RULE: a document this emulator publishes at its OWN ENDPOINT is fetched as the URL
+    /// states it — the path and query untouched, no credential on it and no service in its
+    /// scope — and a URL that is no address of this process, or one that DIALS a port of its
+    /// own, is no such fetch. The rows differ along the shape of this machine's address (a
+    /// loopback literal, the loopback name, the IPv6 literal), the scheme and the port the
+    /// address carries (none, the scheme's default, one it dials), the form of the path (a
+    /// published document, a deeper path, one carrying a query), and the addresses that are
+    /// not this process's.
+    #[test]
+    fn a_document_published_at_this_emulators_endpoint_is_fetched_as_stated() {
+        // (case, the URL, the target the fetch is addressed to)
+        let rows: &[(&str, &str, Option<&str>)] = &[
+            (
+                "a certificate on the loopback address with no port, as a published document \
+                 carries none",
+                "https://127.0.0.1/SimpleNotificationService-0123456789abcdef.pem",
+                Some("/SimpleNotificationService-0123456789abcdef.pem"),
+            ),
+            (
+                "the same address writing the default port of its scheme",
+                "https://127.0.0.1:443/SimpleNotificationService-0123456789abcdef.pem",
+                Some("/SimpleNotificationService-0123456789abcdef.pem"),
+            ),
+            (
+                "the loopback name",
+                "https://localhost/SimpleNotificationService-abc.pem",
+                Some("/SimpleNotificationService-abc.pem"),
+            ),
+            (
+                "the IPv6 loopback literal",
+                "https://[::1]/SimpleNotificationService-abc.pem",
+                Some("/SimpleNotificationService-abc.pem"),
+            ),
+            (
+                "a document of this emulator fetched over http",
+                "http://127.0.0.1/published/schema.json",
+                Some("/published/schema.json"),
+            ),
+            (
+                "a document deeper in the path, with a query of its own",
+                "https://127.0.0.1/published/docs/schema.json?version=3",
+                Some("/published/docs/schema.json?version=3"),
+            ),
+            (
+                "an address that DIALS a port, which is the published-plane register's \
+                 question and not this reading's",
+                "https://127.0.0.1:9297/SimpleNotificationService-abc.pem",
+                None,
+            ),
+            (
+                "the same over http, whose default port is the other one",
+                "http://127.0.0.1:443/published/schema.json",
+                None,
+            ),
+            (
+                "an address off this machine",
+                "https://10.1.2.3/SimpleNotificationService-abc.pem",
+                None,
+            ),
+            (
+                "a name that is not this machine's",
+                "https://docs.example.test/SimpleNotificationService-abc.pem",
+                None,
+            ),
+            (
+                "a host that NAMES a service, which the endpoint-prefix reading answers",
+                "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-abc.pem",
+                None,
+            ),
+            (
+                "a name under the loopback zone whose first label names a service, which that \
+                 service's own host reader answers",
+                "https://docs.localhost/published/schema.json",
+                None,
+            ),
+            ("no URL at all", "not a url", None),
+        ];
+        for (case, url, expected) in rows {
+            let addressed = addressed_published_document(url, "us-west-2");
+            let actual = addressed
+                .as_ref()
+                .map(|addressed| addressed.target.as_str());
+            assert_eq!(
+                actual, *expected,
+                "case {case:?}: expected the fetch addressed to {expected:?}, got {actual:?}"
+            );
+            if let Some(addressed) = addressed {
+                assert!(
+                    addressed.sent_as_stated && addressed.signing_name.is_empty(),
+                    "case {case:?}: such a fetch carries no credential and names no service, \
+                     got {addressed:?}"
+                );
+            }
         }
     }
 }

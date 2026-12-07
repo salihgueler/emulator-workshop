@@ -279,11 +279,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // bucket, the request fails with the HTTP status code 403 Forbidden (access
         // denied)" — `ListPartsRequest$ExpectedBucketOwner`, judged the way every other
         // reader here judges it: this emulator serves one account.
-        if input
-            .expected_bucket_owner
-            .as_deref()
-            .is_some_and(|expected| expected != ::engine::emulator_account_id())
-        {
+        if crate::service::authorization::names_another_bucket_owner(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
+            input.expected_bucket_owner.as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 "AccessDenied",
                 403,
@@ -476,6 +475,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .as_ref()
                 .map(|abort| ::aws_smithy_types::DateTime::from(abort.aborts_at)),
             abort_rule_id: abort.map(|abort| abort.rule_id),
+            // "Returns the Version ID of the object for the listed parts, if bucket
+            // versioning is enabled" (`ListPartsOutput$VersionId`) — the id the initiation
+            // reserved for the object this upload completes into, which is the same id
+            // `CreateMultipartUpload` answered for it.
+            version_id: upload.version_id.clone(),
             // `RequestCharged` reports a Requester Pays charge nothing here makes.
             ..ListPartsOutput::default()
         })

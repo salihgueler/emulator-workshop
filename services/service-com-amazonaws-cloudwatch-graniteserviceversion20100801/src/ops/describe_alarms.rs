@@ -214,10 +214,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     .as_deref()
                     .map(|_| "ParentsOfAlarmName")
             });
-        // A relationship request's exclusivity speaks about EVERY other parameter, so it is
-        // judged before the rule that relates two of those parameters to each other below: a
-        // request carrying a relationship member is one no selector may stand in, whichever
-        // selectors it combined.
+        // A relationship request's exclusivity speaks about EVERY other parameter, and it is
+        // the ONLY admission rule of this read: a request carrying a relationship member is one
+        // no selector may stand in, whichever selectors it combined. A request that carries
+        // NEITHER relationship member is admitted on its members' own constraints alone — see
+        // the selector note below.
         if let Some(member) = relationship {
             let others = excluded_selectors(&input, names)
                 .into_iter()
@@ -231,21 +232,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
-        if !names.is_empty() && input.alarm_name_prefix.is_some() {
-            // "If this parameter is specified, you cannot specify AlarmNames."
-            // (DescribeAlarmsInput$AlarmNamePrefix)
-            return Err(crate::scaffolded::Scaffolded::validation(
-                "AlarmNamePrefix cannot be combined with AlarmNames",
-            ));
-        }
+        // Beyond the relationship exclusivity above, NO combination of this read's selectors is
+        // refused: the model constrains each selector on its own (`AlarmNames` length 0..100,
+        // `AlarmNamePrefix` length 1..255, `MaxRecords` range 1..100 and so on) and declares
+        // `InvalidNextToken` as this operation's only error
+        // ([`smithy_query(query="operation",operation="DescribeAlarms")`]), so a request that
+        // satisfies every member's own constraint is a request this read ANSWERS. Advisory prose
+        // recommending one selector over another is guidance for the caller, not a wire refusal;
+        // selectors that arrive together are simply applied together, each narrowing the
+        // selection, which is what the single filter pass further down does.
 
         // Which POSITION of this enumeration the request's `NextToken` names, by the one rule
         // every listing of this service that SERVES such a token shares
-        // ([`crate::state::ResumedAt`]). This read refuses no token: a value this service
-        // cannot locate in this enumeration marks a walk it cannot resume, so the page served
-        // is the EXHAUSTED one — the three lists present and empty with no token, the answer
-        // this listing is recorded giving a token it cannot resume from, rather than a restart
-        // that would hand back alarms the walk already delivered.
+        // ([`crate::state::ResumedAt`]). This read refuses no token: a cursor it minted names the
+        // alarm the page resumes at, and a value it can read no cursor out of names a position it
+        // cannot locate, which is answered at the END of the listing — the only remainder that
+        // hands a walk no alarm it was already served.
         let start_at = crate::state::ResumedAt::of(input.next_token.as_deref());
 
         // One page size for every path below, so paging behaves the same whichever filter
@@ -394,6 +396,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     .map(|(name, stored)| (name, Reported::Log(&stored.alarm))),
             );
         }
+        // Every selector the request carried narrows the SAME selection: an alarm is reported
+        // only while it satisfies all of them, so selectors that arrive together scope the read
+        // more tightly rather than refusing it or overriding one another.
         matching.retain(|(name, alarm)| {
             let name = name.as_str();
             if !names.is_empty() && !names.iter().any(|wanted| wanted == name) {
@@ -431,8 +436,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // The page the request asked for, cut out of the whole selection and resumed from the
         // position the inbound token names ([`crate::state::ResumedAt::page_of`]): a token is
-        // owed only while an alarm is left over beyond it, and a walk already carried past the
-        // selection is served the three lists present and EMPTY with no token.
+        // owed only while an alarm is left over beyond it, and a position at or past the end of
+        // the whole selection is served the three lists present and EMPTY with no token.
         let crate::state::ListingPage { items, next_token } =
             start_at.page_of(&matching, limit, |(name, _)| name.as_str());
 

@@ -108,13 +108,18 @@ use smithy_server_runtime::{
 use std::sync::Arc;
 
 /// WHY a read of a function's code-signing association that finds none still answers a
-/// 200, and why that answer carries no member at all; see the module's own header.
+/// 200, and why that answer still carries both of the read's members; see the module's own
+/// header.
 mod absent_association;
 
 /// The DATA leg of this front door: which of this service's calls CloudTrail records as data
 /// events of the function they run, and how one such record reaches the account's trails; see
 /// the module's own header.
 pub mod data_events;
+
+/// The AUTHORIZATION gate every modelled control-plane call of this service is served behind:
+/// which action and which resource IAM decides it against; see the module's own header.
+pub mod control_plane_authorization;
 
 /// The class of fault every error body of this service names in its `Type` member, which
 /// no raise site carries because it is a property of the failure rather than of the call.
@@ -186,7 +191,9 @@ mod validation;
 /// until.
 pub(crate) const LARGEST_QUOTED_VALUE_BYTES: usize = 2 * 20_480;
 
-/// Serve one `crate::ops::<module>::<Operation>` per line through `table`: AUDITED, as a
+/// Serve one `crate::ops::<module>::<Operation>` per line through `table`: behind this
+/// service's AUTHORIZATION gate ([`control_plane_authorization::Authorized`], so IAM decides
+/// every one of these calls ahead of the handler), AUDITED, as a
 /// call of the read/write class the management-event catalog states for it
 /// ([`management_events::recorded_class`]), and still wrapped in [`StatedPerOperation`] —
 /// inside the recorder, so a record reports the operation's own typed input and outcome
@@ -204,7 +211,10 @@ macro_rules! wrap_operations {
                 <crate::ops::$module::$operation<Eng> as Operation>::NAME,
             ) {
                 $table.serve_behind(
-                    crate::ops::$module::$operation::new(::std::sync::Arc::clone(&$engine)),
+                    control_plane_authorization::Authorized::new(
+                        crate::ops::$module::$operation::new(::std::sync::Arc::clone(&$engine)),
+                        ::std::sync::Arc::clone(&$engine),
+                    ),
                     kind,
                     |audited, _envelope| StatedPerOperation::new(audited),
                 );
@@ -254,6 +264,31 @@ const REPORTED_ENUM_ORDERS: &[&[&str]] = &[
         "OAUTHBEARER_AUTH",
         "SERVER_ROOT_CA_CERTIFICATE",
         "BASIC_AUTH",
+    ],
+    // com.amazonaws.lambda#SourceAccessType (`BASIC_AUTH | VPC_SUBNET | VPC_SECURITY_GROUP |
+    // SASL_SCRAM_512_AUTH | SASL_SCRAM_256_AUTH | VIRTUAL_HOST | CLIENT_CERTIFICATE_TLS_AUTH |
+    // SERVER_ROOT_CA_CERTIFICATE | OAUTHBEARER_AUTH | OAUTHBEARER_SCOPE |
+    // OAUTHBEARER_AUDIENCE | OAUTHBEARER_LOGICAL_CLUSTER | OAUTHBEARER_IDENTITY_POOL |
+    // IAM_AUTH | IAM_OAUTHBEARER_AUTH` in the model), reported by AWS as below. Source: the
+    // recorded answer the corpus unit `lambda-rmq-traj-mapping-request-shape-mistakes`
+    // carries for a source access configuration's `Type` outside its value set — its whole
+    // message, which that unit replays clean against value for value.
+    &[
+        "CLIENT_CERTIFICATE_TLS_AUTH",
+        "OAUTHBEARER_AUDIENCE",
+        "OAUTHBEARER_SCOPE",
+        "OAUTHBEARER_AUTH",
+        "IAM_AUTH",
+        "VPC_SUBNET",
+        "OAUTHBEARER_IDENTITY_POOL",
+        "VPC_SECURITY_GROUP",
+        "SERVER_ROOT_CA_CERTIFICATE",
+        "IAM_OAUTHBEARER_AUTH",
+        "BASIC_AUTH",
+        "SASL_SCRAM_512_AUTH",
+        "VIRTUAL_HOST",
+        "OAUTHBEARER_LOGICAL_CLUSTER",
+        "SASL_SCRAM_256_AUTH",
     ],
 ];
 
@@ -403,6 +438,7 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             delete_alias::DeleteAlias,
             delete_capacity_provider::DeleteCapacityProvider,
             delete_code_signing_config::DeleteCodeSigningConfig,
+            delete_durable_execution::DeleteDurableExecution,
             delete_event_source_mapping::DeleteEventSourceMapping,
             delete_function::DeleteFunction,
             delete_function_code_signing_config::DeleteFunctionCodeSigningConfig,
@@ -450,6 +486,7 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             list_provisioned_concurrency_configs::ListProvisionedConcurrencyConfigs,
             list_tags::ListTags,
             list_versions_by_function::ListVersionsByFunction,
+            pause_durable_execution::PauseDurableExecution,
             publish_layer_version::PublishLayerVersion,
             publish_version::PublishVersion,
             put_function_code_signing_config::PutFunctionCodeSigningConfig,
@@ -462,6 +499,7 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             put_runtime_management_config::PutRuntimeManagementConfig,
             remove_layer_version_permission::RemoveLayerVersionPermission,
             remove_permission::RemovePermission,
+            resume_durable_execution::ResumeDurableExecution,
             send_durable_execution_callback_failure::SendDurableExecutionCallbackFailure,
             send_durable_execution_callback_heartbeat::SendDurableExecutionCallbackHeartbeat,
             send_durable_execution_callback_success::SendDurableExecutionCallbackSuccess,
@@ -803,13 +841,16 @@ impl<Eng: Send + Sync + 'static> ErasedOperation for Downloads<Eng> {
         })
     }
 
-    /// Served UNSIGNED. A download URL is handed to a caller to fetch directly, so the
-    /// fetch carries no SigV4 `Authorization` header. The modelled operations are
-    /// unaffected — the router reads their schemes from the model, which this answer
-    /// cannot weaken.
-    fn auth_schemes(&self) -> Option<&'static [&'static str]> {
-        Some(&[])
-    }
+    // No `auth_schemes` answer of its own, so this plane declares nothing about its own
+    // authentication and the emulator's front door holds a fetch to the credential the
+    // announced URL carries: the location is PRESIGNED
+    // ([`crate::state::download_location`]), a presigned request carries its SigV4
+    // credential in the QUERY rather than in an `Authorization` header, and the emulator
+    // verifies every request signature itself — so the signature, its expiry and the
+    // method and path it was minted for are checked before any object is served, and a
+    // fetch presenting no credential at all is refused there. Opting out of a scheme here
+    // would be the one way this unmodelled path could serve stored bytes to a caller the
+    // front door would otherwise refuse.
 }
 
 /// What this service's download message says for an object it does not hold.

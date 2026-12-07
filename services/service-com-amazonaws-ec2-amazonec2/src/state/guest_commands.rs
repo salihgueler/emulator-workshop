@@ -111,7 +111,38 @@ pub const MAX_GUEST_SCRIPT_STACK_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_GUEST_RUN_OUTPUT_LINES: usize = 256;
 
 /// See [`MAX_GUEST_RUN_OUTPUT_LINES`].
-pub const MAX_GUEST_RUN_OUTPUT_LINE_BYTES: usize = 2_048;
+///
+/// A LINE is what a caller of this seam reads back and parses: the universal way a program of a
+/// guest reports something it computed is to write it as ONE line — a JSON document the client
+/// then parses — so a ceiling a line of that kind runs past would hand that client a document cut
+/// in half, which is no document at all. It is therefore sized above the whole stream any caller
+/// of this seam reports in one member (the largest is Systems Manager's Run Command, whose
+/// `GetCommandInvocationResult$StandardOutputContent` is modelled `len 0..24000`), so what a
+/// caller reports is cut where its own model says and never before. Still the emulator's own
+/// number, and what one run retains is bounded by the line count above.
+pub const MAX_GUEST_RUN_OUTPUT_LINE_BYTES: usize = 32 * 1024;
+
+/// How many bytes ONE stage of a pipeline in a delivered script may hand the stage after it, and
+/// how much of a redirected command's output is collected for the file it goes to.
+///
+/// Both are the EMULATOR's numbers, stated for a script that performs real BLOCK I/O: a guest reads
+/// a payload back off a device and digests it in one pipeline ([`super::guest_disk_io`]), so a
+/// stage carries one copy's worth ([`super::guest_disk_io::MAX_VOLUME_TRANSFER_BYTES`]) rather than
+/// the few kilobytes a line of text comes to. What the whole RUN may move through those copies is
+/// bounded beside it ([`super::guest_disk_io::MAX_GUEST_RUN_TRANSFER_BYTES`]), so the commands a
+/// script carries cannot multiply it.
+///
+/// A copy's worth is the bytes it moved AND the newline the LAST of its lines is written with: a
+/// program's output reaches the stage after it one line at a time, each closed by a newline, so a
+/// payload whose own last byte is not one costs that byte more than the payload itself. Without it
+/// a read of exactly what one copy may move is a stage that carries NOTHING — the digest a client
+/// takes of the bytes it just read back would be the digest of no bytes at all — so the stage is as
+/// wide as a whole copy's worth and that one byte.
+pub const MAX_GUEST_RUN_PIPE_BYTES: usize =
+    super::guest_disk_io::MAX_VOLUME_TRANSFER_BYTES + LINE_TERMINATOR_BYTES;
+
+/// The one byte a line a program wrote is CLOSED by (see [`MAX_GUEST_RUN_PIPE_BYTES`]).
+const LINE_TERMINATOR_BYTES: usize = 1;
 
 /// What one program run in a guest answered: the lines it wrote, the lines it reported it
 /// could not do and the status it exited with.
@@ -145,6 +176,69 @@ struct Performed {
     run: GuestRun,
     /// The tree the script left behind.
     volume: ::service_common::posix_shell_volume::ShellVolume,
+}
+
+/// One guest SESSION with its script still to come: everything the run needs, taken out from
+/// under the store's guard so the run itself holds none
+/// ([`ComAmazonawsEc2Amazonec2State::prepare_instance_guest_run`] states why it has to).
+#[derive(Debug)]
+pub struct PreparedGuestRun {
+    /// The instance whose guest this is, which is where what the run leaves goes back.
+    instance_id: String,
+    /// The session the script is performed by, holding the machine's tree and its programs.
+    session: ShellSession,
+    /// The services the machine is running, which a command of the run may change.
+    services: super::guest_services::GuestServices,
+    /// The devices the run may read and write through.
+    services_disks: super::guest_disk_io::GuestDisks,
+}
+
+/// What one run LEFT, as the store takes it back
+/// ([`ComAmazonawsEc2Amazonec2State::commit_instance_guest_run`]).
+#[derive(Debug)]
+pub struct PerformedGuestRun {
+    /// The instance whose guest ran it.
+    instance_id: String,
+    /// What the run answered, as the caller reads it.
+    run: GuestRun,
+    /// The files it left on the machine's storage.
+    files: ::std::collections::BTreeMap<String, String>,
+    /// What it left RUNNING there.
+    services: super::GuestRuntime,
+    /// What it wrote through a device, for the volume behind that device.
+    disks: super::guest_disk_io::GuestDiskWrites,
+}
+
+impl PreparedGuestRun {
+    /// Perform `commands` in this session as ONE script, with NO guard of the store held, and
+    /// answer what the run left — `None` for a run this process could not perform at all,
+    /// which leaves the machine exactly as it was.
+    ///
+    /// The lines are one script, read by the grammar in one piece: that is what makes a
+    /// here-document opened on one line carry the lines under it, and what makes the script's
+    /// own exit status the status of its LAST command rather than of whichever line happened to
+    /// be last in the list.
+    #[must_use]
+    pub fn performed(self, commands: &[String]) -> Option<PerformedGuestRun> {
+        let Self {
+            instance_id,
+            session,
+            services,
+            services_disks,
+        } = self;
+        let script = commands.join("\n");
+        let Performed { run, volume } = performed(session, &script)?;
+        Some(PerformedGuestRun {
+            instance_id,
+            run,
+            files: volume
+                .stored_files()
+                .map(|(path, contents)| (path.to_string(), contents.to_string()))
+                .collect(),
+            services: services.taken(),
+            disks: services_disks.taken(),
+        })
+    }
 }
 
 /// Perform `script` in `session` and answer what it wrote on each stream, the status it ended
@@ -240,6 +334,33 @@ impl ComAmazonawsEc2Amazonec2State {
         supplied: Option<Box<dyn EnvironmentPrograms>>,
         identity: &GuestIdentity,
     ) -> Option<GuestRun> {
+        let prepared = self.prepare_instance_guest_run(instance_id, supplied, identity)?;
+        let performed = prepared.performed(commands)?;
+        Some(self.commit_instance_guest_run(performed))
+    }
+
+    /// The SESSION one script is to be performed in, built out of this store and handed back
+    /// so the run itself happens with NO guard of this store held
+    /// ([`PreparedGuestRun::performed`]) — and `None` when there is no running, booted guest to
+    /// perform anything in ([`Self::run_in_instance_guest_with`] states what a guest has to be).
+    ///
+    /// Why the three steps exist: a program installed in that session by the caller that
+    /// reached into the guest may CALL this emulator — an agent's command that moves a file
+    /// into an object store, a script's own SDK call — and such a call is served by this
+    /// process, on the very thread the script is being performed on. A guard of this store held
+    /// across the run would therefore be a guard the call cannot take: the script would wait
+    /// for an answer that waits for the guard. So the guard is taken to BUILD the session, given
+    /// up for the run, and taken again to keep what the run left
+    /// ([`Self::commit_instance_guest_run`]). What the machine holds afterwards is what the run
+    /// left, as it is for a run performed in one step: a write another caller makes to the same
+    /// machine while a script of it is running is overwritten by the script's own tree, which is
+    /// the same outcome the one-step form gives it.
+    pub fn prepare_instance_guest_run(
+        &self,
+        instance_id: &str,
+        supplied: Option<Box<dyn EnvironmentPrograms>>,
+        identity: &GuestIdentity,
+    ) -> Option<PreparedGuestRun> {
         let instance = self.instances.get(instance_id)?;
         if instance.state != InstanceStateName::Running {
             return None;
@@ -257,7 +378,37 @@ impl ComAmazonawsEc2Amazonec2State {
         // start or stop ([`super::guest_services`]).
         let services =
             super::guest_services::GuestServices::starting_from(&instance.guest_runtime);
-        let volume = guest_volume(&machine, &boot_id, booted_at, &files);
+        // The DEVICES this machine's guest can address, each holding the bytes its volume holds:
+        // what a command of this run reads and writes through a device goes onto the VOLUME behind
+        // it ([`super::guest_disk_io`]).
+        let disks = self.guest_disks(&machine.block_devices);
+        // How many bytes this machine's storage may hold, which is its own bound and never more
+        // than the store has room for ([`super::guest_disk_io::MAX_GUEST_DATA_BYTES`]).
+        let storage_bytes = self.guest_storage_allowance(instance_id);
+        let volume = guest_volume(
+            &machine,
+            &boot_id,
+            booted_at,
+            &files,
+            &services.taken(),
+            storage_bytes,
+        )
+        // Where a datagram this script SENDS goes: the machine's own network stack, which
+        // carries it to whatever of this guest is listening
+        // ([`super::guest_services::GuestServices::send_datagram`]).
+        .with_datagram_sink(::std::sync::Arc::new(services.clone()))
+        // ... and where the bytes of its BLOCK DEVICES come from: the volumes attached to it, so
+        // a command that reads a device with any utility — a digest, `cat`, `head` — reads what
+        // that volume holds ([`super::guest_disk_io`]).
+        .with_block_device_bytes(::std::sync::Arc::new(disks.clone()));
+        // ... and where a write to the machine's own storage is reported: the volume that storage
+        // IS, so the bytes a script writes into a file of the root filesystem are I/O on the root
+        // volume ([`super::guest_disk_io::storage_write_sink`]).
+        let volume = match super::guest_disk_io::storage_write_sink(&disks, &machine.block_devices)
+        {
+            Some(sink) => volume.with_file_write_sink(sink),
+            None => volume,
+        };
         let session = ShellSession::in_volume(
             guest_environment(&machine, number),
             SessionConfig {
@@ -265,6 +416,8 @@ impl ComAmazonawsEc2Amazonec2State {
                     commands: MAX_GUEST_RUN_COMMANDS,
                     command_bytes: MAX_GUEST_SCRIPT_BYTES,
                     nesting: MAX_GUEST_SCRIPT_NESTING,
+                    substitution_bytes: MAX_GUEST_RUN_PIPE_BYTES,
+                    file_bytes: MAX_GUEST_RUN_PIPE_BYTES,
                     ..Bounds::default()
                 },
                 output: Some(OutputLimits {
@@ -284,7 +437,18 @@ impl ComAmazonawsEc2Amazonec2State {
         // services with ([`super::guest_services`]) — the same programs the boot's own
         // program has — and, under them, the ones the caller installed.
         .with_environment_programs({
-            let own = super::guest_services::installed_programs(&machine, &services);
+            let own = super::guest_services::installed_programs(
+                &machine,
+                &services,
+                &disks,
+                // The boot this machine is up on has been materialised, so the
+                // initialisation of it has finished: a program delivered to the guest
+                // afterwards is told so ([`super::guest_cloud_init`]).
+                super::guest_cloud_init::BootStage {
+                    booted_at,
+                    finished: true,
+                },
+            );
             match supplied {
                 Some(supplied) => layered(own, supplied),
                 None => own,
@@ -293,22 +457,42 @@ impl ComAmazonawsEc2Amazonec2State {
         // The lines are ONE script, read by the grammar in one piece: that is what makes a
         // here-document opened on one line carry the lines under it, and what makes the
         // script's own exit status the status of its LAST command rather than of whichever
-        // line happened to be last in the list.
-        let script = commands.join("\n");
-        // A run nothing performed at all leaves the machine exactly as it was: there is no
-        // outcome to report and nothing to write back.
-        let Performed { run, volume } = performed(session, &script)?;
-        let written: ::std::collections::BTreeMap<String, String> = volume
-            .stored_files()
-            .map(|(path, contents)| (path.to_string(), contents.to_string()))
-            .collect();
-        // What the program left on the machine's storage is what the machine holds now — the
-        // same write the boot's own program makes, and so is what it left RUNNING.
-        if let Some(instance) = self.instances.get_mut(instance_id) {
-            instance.guest_files = written;
-            instance.guest_runtime = services.taken();
+        // line happened to be last in the list. The session is handed back with the script
+        // still to come, so the run happens with this store's guard given up.
+        Some(PreparedGuestRun {
+            instance_id: instance_id.to_string(),
+            session,
+            services,
+            services_disks: disks,
+        })
+    }
+
+    /// Keep what one run left on the machine it ran in, and answer what that run came to.
+    ///
+    /// The write half of [`Self::prepare_instance_guest_run`], taken with this store's guard
+    /// held again: the files the script left are the machine's storage, what it left RUNNING is
+    /// the machine's services, and what it wrote THROUGH a device goes onto the volume behind
+    /// that device — the same three writes a run performed in one step makes. An instance this
+    /// store no longer holds takes none of them; the run itself is still reported, because it
+    /// happened.
+    pub fn commit_instance_guest_run(&mut self, performed: PerformedGuestRun) -> GuestRun {
+        let PerformedGuestRun {
+            instance_id,
+            run,
+            files,
+            services,
+            disks,
+        } = performed;
+        if let Some(instance) = self.instances.get_mut(&instance_id) {
+            let mut runtime = services;
+            // The space a file held on the filesystem is the filesystem's again once the file
+            // is gone ([`super::guest_filesystem::release_removed_files`]).
+            super::guest_filesystem::release_removed_files(&mut runtime, &files);
+            instance.guest_files = files;
+            instance.guest_runtime = runtime;
         }
-        Some(run)
+        self.apply_guest_disk_writes(disks, ::std::time::SystemTime::now());
+        run
     }
 
     /// What the guest of the instance `instance_id` names holds at `path`, or `None` when it
@@ -425,8 +609,17 @@ impl ComAmazonawsEc2Amazonec2State {
         let boot = instance.boots.last()?;
         let (boot_id, booted_at) = (boot.boot_id.clone(), boot.booted_at);
         let held = instance.guest_files.clone();
+        let runtime = instance.guest_runtime.clone();
         let machine = self.guest_machine(instance);
-        let mut volume = guest_volume(&machine, &boot_id, booted_at, &held);
+        let storage_bytes = self.guest_storage_allowance(instance_id);
+        let mut volume = guest_volume(
+            &machine,
+            &boot_id,
+            booted_at,
+            &held,
+            &runtime,
+            storage_bytes,
+        );
         let answered = change(&mut volume);
         let stored: ::std::collections::BTreeMap<String, String> = volume
             .stored_files()

@@ -28,7 +28,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::ops::types::{
-    ExternalSecretRotationMetadataItem, Filter, ReplicationStatusType, RotationRulesType, Tag,
+    CrossAccountPrimaryType, CrossAccountReplicaEntry, ExternalSecretRotationMetadataItem, Filter,
+    ReplicationStatusType, RotationRulesType, Tag,
 };
 
 /// The envelope a version's value is stored under, and the KMS calls that seal
@@ -59,6 +60,11 @@ pub mod rotation;
 pub mod replication;
 pub use replication::*;
 
+/// Cross-ACCOUNT replication: the link between a primary secret and the replica of
+/// it another account holds, what that link replicates, and how it is torn down.
+pub mod cross_account;
+pub use cross_account::*;
+
 /// The layout this service reports an attached resource policy document in, which is
 /// the shared rendering every emulated service that attaches an IAM policy reports.
 pub mod policy_rendering;
@@ -77,6 +83,11 @@ pub mod managed_rotation;
 /// AWS reserves for its own tags may be stored.
 pub mod tag_key_origin;
 pub use tag_key_origin::*;
+
+/// The calendar a `cron()` rotation schedule names, the statements of the service's own
+/// wildcard dialect included.
+pub mod cron_dialect;
+pub use cron_dialect::CRON_FIELDS;
 
 /// The staging label on the current value of a secret.
 pub const STAGE_CURRENT: &str = "AWSCURRENT";
@@ -209,6 +220,43 @@ pub const MARKED_FOR_DELETION_MESSAGE: &str =
 pub const NAME_SCHEDULED_FOR_DELETION_MESSAGE: &str = "You can't create this secret because a \
      secret with this name is already scheduled for deletion.";
 
+/// How long an identifier this service can recognise as a partner's name may be.
+///
+/// "The exact string that identifies the partner that holds the external secret"
+/// (`CreateSecretRequest$Type` -> `MedeaTypeType`, `@length {min:0, max:256}`, this
+/// service's Smithy model). WHICH strings those are is AWS's own register of
+/// integrated partners: the model states none of them and no emulator holds it, so
+/// this service cannot decide partner IDENTITY and does not claim to. What it can
+/// decide is whether a value could be such an identifier at all, and a partner's
+/// identifier is a NAME: this is the longest one it recognises as a name, the
+/// emulator's own bound, taken from the longest name this model carries for a party
+/// that manages a secret (`OwningServiceType`, `@length {min:1, max:128}`). A value
+/// longer than that is no partner's name and is refused as naming none — which is
+/// how a value at the member's own 256-character ceiling is recorded being answered.
+/// A shorter value is stored as the type the caller stated: a type this service
+/// cannot place in that register is not one it can refuse FOR it either.
+pub const PARTNER_TYPE_CHARS: usize = 128;
+
+/// The message a `Type` that names no partner is refused with
+/// ([`PARTNER_TYPE_CHARS`]).
+///
+/// The CLASS, the status and the SENTENCE are AWS's (`InvalidParameterException`,
+/// HTTP 400), as a recorded refusal of such a value shows. One fixed sentence,
+/// echoing no part of the request.
+pub const INVALID_TYPE_MESSAGE: &str = "Invalid type.";
+
+/// Whether `stated` is a `Type` that can name no partner at all, and so is no type.
+///
+/// The EMPTY string names none because it names nothing: it leaves the secret
+/// untyped rather than refusing the write. Every other value is judged on the one
+/// thing this service can judge — whether it could be a partner's name at all
+/// ([`PARTNER_TYPE_CHARS`]) — counted in CHARACTERS, the unit the member's own
+/// `@length` bound counts.
+#[must_use]
+pub fn names_no_partner(stated: &str) -> bool {
+    !stated.is_empty() && stated.chars().count() > PARTNER_TYPE_CHARS
+}
+
 /// The message a write that carries BOTH secret values is refused with.
 ///
 /// "Either `SecretString` or `SecretBinary` must have a value, but not both."
@@ -289,16 +337,52 @@ pub const STATED_FILTER_NAME_VALUE_SET: [&str; 7] = [
     "primary-region",
 ];
 
+/// The order this service states `SortOrderType`'s admitted values in when it refuses a
+/// value outside them.
+///
+/// The VALUES are the model's own ([`crate::ops::types::SORT_ORDER_TYPE_VALUES`]); the
+/// ORDER is the one Secrets Manager's own refusal of an unknown sort order states them in,
+/// which is not the order the model declares them in (the model lists `asc` then `desc`).
+/// A value set is a SET, so the order a message states it in belongs to the service rather
+/// than to the model, and it is fixed text — nothing of the request varies it.
+pub const STATED_SORT_ORDER_VALUE_SET: [&str; 2] = ["desc", "asc"];
+
+/// The order this service states `SortByType`'s admitted values in when it refuses a value
+/// outside them.
+///
+/// The VALUES are the model's own ([`crate::ops::types::SORT_BY_TYPE_VALUES`]); the ORDER is
+/// the one Secrets Manager's own refusal of an unknown sort key states them in, which is
+/// neither the order the model declares them in (the model lists `created-date`,
+/// `last-accessed-date`, `last-changed-date`, `name`) nor the sorted one. A value set is a
+/// SET, so the order a message states it in belongs to the service rather than to the model,
+/// and it is fixed text — nothing of the request varies it.
+pub const STATED_SORT_BY_VALUE_SET: [&str; 4] = [
+    "last-accessed-date",
+    "name",
+    "created-date",
+    "last-changed-date",
+];
+
 /// Every enum value set this service states an order of its own for: one row per
 /// enumerated type, the MODEL's values (the generated catalogue, matched as a set) beside
 /// the service's ordering of them. A type absent from this table is stated as the violation
 /// presents it, because this service has shown no other order for it. The lookup and the
 /// restating are [`service_common::validation_message`]'s.
 pub const STATED_VALUE_SETS: &service_common::validation_message::StatedEnumValueSets<'static> =
-    &[(
-        crate::ops::types::FILTER_NAME_STRING_TYPE_VALUES,
-        &STATED_FILTER_NAME_VALUE_SET,
-    )];
+    &[
+        (
+            crate::ops::types::FILTER_NAME_STRING_TYPE_VALUES,
+            &STATED_FILTER_NAME_VALUE_SET,
+        ),
+        (
+            crate::ops::types::SORT_ORDER_TYPE_VALUES,
+            &STATED_SORT_ORDER_VALUE_SET,
+        ),
+        (
+            crate::ops::types::SORT_BY_TYPE_VALUES,
+            &STATED_SORT_BY_VALUE_SET,
+        ),
+    ];
 
 /// The message a tag list that names one key twice is refused with.
 ///
@@ -368,24 +452,6 @@ pub const NO_ROTATION_FUNCTION_MESSAGE: &str =
 /// will try it again.
 pub const ROTATION_IN_PROGRESS_MESSAGE: &str =
     "A previous rotation isn't complete. That rotation will be reattempted.";
-
-/// The `InvalidParameterException` message `StopReplicationToReplica` refuses a
-/// `SecretId` with that, in the Region the request is signed for, names a secret
-/// which is NOT a replica — a replication primary, or a standalone secret that
-/// has no replicas at all.
-///
-/// The operation has to be called "from the Region in which you want to promote
-/// the replica to a primary secret" (`StopReplicationToReplica`, this service's
-/// Smithy model), so the refusal states both halves of that rule: the class of
-/// secret the call is not permitted on, and the Region the call has to be made in
-/// instead. It is the mirror of [`NOT_PERMITTED_ON_REPLICA_MESSAGE`], which says
-/// the same two things for a write made on a replica.
-///
-/// ONE fixed text: no secret name, ARN or Region from the request or from the
-/// store is interpolated into it, and every secret refused for not being a
-/// replica here — holding replicas or not — carries exactly this text.
-pub const NOT_A_REPLICA_MESSAGE: &str =
-    "Operation not permitted on a primary secret. Call must be made in replica secret's region.";
 
 /// The `InvalidParameterException` message for a `RecoveryWindowInDays` outside
 /// the documented range, stating that constraint: "The number of days from 7 to
@@ -474,9 +540,28 @@ pub fn version_quota_message() -> String {
     )
 }
 
+/// How many BYTES one secret value may hold.
+///
+/// `SecretStringType` and `SecretBinaryType` are both declared `@length {min:1,
+/// max:65536}` (this service's Smithy model), and what that bounds is the material a
+/// version holds: the SIZE of the value, which for text is the length of its UTF-8
+/// encoding rather than the number of characters it spells. A character outside ASCII
+/// is more than one byte, so the two counts differ, and the one the service stores is
+/// the bytes.
+pub const SECRET_VALUE_BYTES: usize = 65_536;
+
+/// The `LimitExceededException` message for a value larger than
+/// [`SECRET_VALUE_BYTES`].
+///
+/// One fixed sentence apart from the bound it states, which is the modelled one. It
+/// echoes none of the submitted material: both members that carry a value are
+/// `@sensitive`.
+pub fn secret_value_too_large_message() -> String {
+    format!("The secure secret must be between 1 and {SECRET_VALUE_BYTES} bytes in size.")
+}
+
 /// Seconds in a day, for turning a recovery window into an instant.
 const SECONDS_PER_DAY: u64 = 86_400;
-
 /// Seconds in an hour, for turning a `rate(n hours)` rotation interval into a
 /// duration.
 const SECONDS_PER_HOUR: u64 = 3_600;
@@ -510,12 +595,6 @@ const RATE_UNITS: &[(&str, u64)] = &[
     ("days", SECONDS_PER_DAY),
 ];
 
-/// How many fields the documented cron form carries: "A cron() or rate()
-/// expression that defines the schedule for rotating your secret", in the
-/// six-field form `cron(minutes hours day-of-month month day-of-week year)`
-/// (`RotationRulesType$ScheduleExpression`, this service's Smithy model).
-const CRON_FIELDS: usize = 6;
-
 /// What a schedule expression that is not one of the two documented forms is
 /// refused with.
 pub const SCHEDULE_EXPRESSION_SYNTAX: &str = "ScheduleExpression must be a rate() or cron() \
@@ -538,12 +617,51 @@ pub const DURATION_WITHOUT_SCHEDULE: &str =
     "You must provide a schedule expression or rotation frequency when using the duration \
      option.";
 
+/// The shortest rotation window the rules may state, in hours: a window is a span the
+/// rotation happens somewhere inside, and the member states it in whole hours ("The
+/// length of the rotation window in hours, for example 3h for a three hour window",
+/// `RotationRulesType$Duration`, this service's Smithy model).
+pub const MIN_ROTATION_WINDOW_HOURS: u64 = 1;
+
+/// The longest rotation window the rules may state, in hours: "The window must not
+/// extend into the next rotation window or the next UTC day"
+/// (`RotationRulesType$Duration`, this service's Smithy model) — so no window outlasts
+/// the day it opens in, whatever schedule starts it.
+pub const MAX_ROTATION_WINDOW_HOURS: u64 = 24;
+
+/// What a rotation window longer than the span to the next rotation is refused with: such
+/// a window "extend[s] into the next rotation window" (`RotationRulesType$Duration`, this
+/// service's Smithy model) — the span being the interval an interval schedule states, or
+/// the gap between two starts a `cron()` calendar opens in one UTC day.
+///
+/// The CLASS, the status and the SENTENCE are AWS's (`InvalidParameterException`, HTTP
+/// 400); it interpolates nothing from the request.
+pub const DURATION_OVER_THE_INTERVAL: &str = "Duration cannot be greater than Rate in hour.";
+
+/// What a rotation window whose start carries it into the next UTC day is refused with:
+/// "The window must not extend into the next rotation window or the next UTC day"
+/// (`RotationRulesType$Duration`, this service's Smithy model), which for a `cron()`
+/// schedule is decided by the hour the window opens at — a `rate()` window "starts at
+/// midnight" (`RotationRulesType$ScheduleExpression`), so its length alone bounds it.
+pub const DURATION_CROSSES_THE_DAY: &str = "Starting hour and duration must be within a day.";
+
+/// What a rotation window outside [`MIN_ROTATION_WINDOW_HOURS`] ..=
+/// [`MAX_ROTATION_WINDOW_HOURS`] is refused with.
+///
+/// One fixed sentence apart from the two bounds it states, which are the ones it is
+/// checked against, so the refusal and the rule cannot drift apart.
+pub fn duration_out_of_bounds_message() -> String {
+    format!(
+        "Duration must be at least {MIN_ROTATION_WINDOW_HOURS} hour, at most \
+         {MAX_ROTATION_WINDOW_HOURS} hour."
+    )
+}
+
 /// The schedule the rules in `rules` rotate the secret on, or the
 /// `InvalidParameterException` message for rules that cannot hold together.
 ///
-/// `Ok(None)` is rules this service computes no due instant from: rules that
-/// name no schedule at all (an empty structure), and a `cron()` expression in the
-/// service's own wildcard dialect — see [`SERVICE_CRON_WILDCARDS`].
+/// `Ok(None)` is rules this service computes no due instant from: rules that name
+/// no schedule at all (an empty structure).
 pub fn parse_rotation_rules(
     rules: &RotationRulesType,
 ) -> Result<Option<RotationSchedule>, String> {
@@ -561,17 +679,79 @@ pub fn parse_rotation_rules(
     {
         return Err(DURATION_WITHOUT_SCHEDULE.to_string());
     }
-    if let Some(days) = rules.automatically_after_days {
-        return Ok(Some(RotationSchedule::Every(interval_of(
+    let window = window_of(rules.duration.as_deref());
+    let schedule = if let Some(days) = rules.automatically_after_days {
+        Some(RotationSchedule::Every(interval_of(
             u64::try_from(days).unwrap_or_default(),
             SECONDS_PER_DAY,
             "AutomaticallyAfterDays",
-        )?)));
+        )?))
+    } else {
+        match rules.schedule_expression.as_deref() {
+            Some(expression) => parse_schedule_expression(expression, window)?,
+            None => None,
+        }
+    };
+    // A window is bounded BY the schedule that starts it, so it is checked once that
+    // schedule is read: rules stating a window the schedule cannot hold are refused
+    // rather than stored.
+    if let (Some(window), Some(schedule)) = (window, schedule.as_ref()) {
+        rotation_window_refusal(window, schedule)?;
     }
-    match rules.schedule_expression.as_deref() {
-        Some(expression) => parse_schedule_expression(expression),
-        None => Ok(None),
+    Ok(schedule)
+}
+
+/// The refusal for a rotation window of length `window` under `schedule`, or `Ok(())`
+/// for one that schedule can hold.
+///
+/// "Secrets Manager rotates your secret at any time during this window. The window must
+/// not extend into the next rotation window or the next UTC day. The window starts
+/// according to the ScheduleExpression" (`RotationRulesType$Duration`, this service's
+/// Smithy model) — three statements about one span, each with its own refusal:
+///
+/// * its LENGTH stands on its own: a window is at least an hour and never outlasts a UTC
+///   day, whatever starts it;
+/// * it must end before the NEXT rotation is due, which is the interval an interval
+///   schedule states and, for a `cron()` calendar naming several starts in one day — a
+///   schedule in hours — the gap between two of those starts;
+/// * it must end inside the UTC day it opened in, which is decided by the hour it opens
+///   at: a `cron()` schedule names that hour, while "if you use a rate() expression, the
+///   rotation window starts at midnight" (`RotationRulesType$ScheduleExpression`), so for
+///   a rate its length alone already answers for the day. A calendar naming one start a
+///   day opens its next one in the next day, so that bound is the whole of what it owes.
+fn rotation_window_refusal(window: Duration, schedule: &RotationSchedule) -> Result<(), String> {
+    let hours = window.as_secs() / SECONDS_PER_HOUR;
+    if !(MIN_ROTATION_WINDOW_HOURS..=MAX_ROTATION_WINDOW_HOURS).contains(&hours) {
+        return Err(duration_out_of_bounds_message());
     }
+    let (next_rotation_in, latest_start_hour) = match schedule {
+        RotationSchedule::Every(interval) => (Some(interval.as_secs()), None),
+        RotationSchedule::Calendar { occurrences, .. } => (
+            occurrences
+                .shortest_hours_between_starts()
+                .map(|gap| gap.saturating_mul(SECONDS_PER_HOUR)),
+            occurrences.latest_start_hour(),
+        ),
+    };
+    if next_rotation_in.is_some_and(|due_in| window.as_secs() > due_in) {
+        return Err(DURATION_OVER_THE_INTERVAL.to_string());
+    }
+    if latest_start_hour.is_some_and(|hour| {
+        hour.saturating_mul(SECONDS_PER_HOUR) + window.as_secs() > SECONDS_PER_DAY
+    }) {
+        return Err(DURATION_CROSSES_THE_DAY.to_string());
+    }
+    Ok(())
+}
+
+/// The rotation window a `Duration` states, in the form the member declares it:
+/// "The length of the rotation window in hours, for example 3h for a three hour
+/// window" (`RotationRulesType$Duration`, `@pattern "^[0-9]+h$"`, this service's
+/// Smithy model). `None` for rules that state none, and for a value outside that
+/// form — the boundary validator answers the pattern, so nothing here has to.
+fn window_of(duration: Option<&str>) -> Option<Duration> {
+    let hours: u64 = duration?.strip_suffix('h')?.parse().ok()?;
+    Some(Duration::from_secs(hours.saturating_mul(SECONDS_PER_HOUR)))
 }
 
 /// The schedule a secret's rotation rules state, which is what answers when that
@@ -589,19 +769,24 @@ pub enum RotationSchedule {
     /// One rotation due every span of this length, counted from the rotation
     /// before it.
     Every(Duration),
-    /// One rotation due at each instant the expression names on the UTC
-    /// calendar.
-    Calendar(Box<::cron::Schedule>),
+    /// One rotation due in the window each instant the expression names on the
+    /// UTC calendar OPENS, of the length the rules state where they state one.
+    Calendar {
+        /// The instants the expression names, which is where a window opens.
+        occurrences: Box<cron_dialect::Calendar>,
+        /// The window length `Duration` states, where the rules carry one.
+        window: Option<Duration>,
+    },
 }
 
 impl RotationSchedule {
-    /// The next instant this schedule makes a rotation due, after `anchor`.
+    /// The next instant this schedule names a rotation at, after `anchor`.
     ///
     /// For an interval that is one interval past `anchor`, the instant the
     /// previous rotation (or the configuration of the schedule) puts the next
     /// one at. For a calendar it is the first occurrence the expression names
     /// after `anchor`, read in UTC and so independent of where this emulator
-    /// runs — the instant the rotation window opens, which is what `Duration`
+    /// runs — the instant the rotation window OPENS, which is what `Duration`
     /// measures that window from ("The window starts according to the
     /// ScheduleExpression", `RotationRulesType$Duration`, this service's Smithy
     /// model).
@@ -613,26 +798,75 @@ impl RotationSchedule {
     pub fn next_after(&self, anchor: SystemTime) -> Option<SystemTime> {
         match self {
             Self::Every(interval) => anchor.checked_add(*interval),
-            Self::Calendar(occurrences) => {
-                let from: ::chrono::DateTime<::chrono::Utc> = anchor.into();
-                occurrences.after(&from).next().map(SystemTime::from)
-            }
+            Self::Calendar { occurrences, .. } => occurrences.next_after(anchor),
+        }
+    }
+
+    /// The instant the next rotation this schedule makes due has to have happened
+    /// BY, which is what a secret stores as its next rotation: "The next rotation
+    /// is scheduled to occur on or before this date"
+    /// (`DescribeSecretResponse$NextRotationDate`, this service's Smithy model).
+    ///
+    /// For an interval that is the instant itself: the next rotation is measured
+    /// from the one before it, and the interval is the whole of what the rules
+    /// state. For a CALENDAR it is where the rotation window the next occurrence
+    /// opens places that rotation — see [`due_by`].
+    #[must_use]
+    pub fn next_rotation_after(&self, anchor: SystemTime) -> Option<SystemTime> {
+        match self {
+            Self::Every(interval) => anchor.checked_add(*interval),
+            Self::Calendar {
+                occurrences,
+                window,
+            } => occurrences
+                .next_after(anchor)
+                .map(|opens| due_by(occurrences, opens, *window)),
         }
     }
 }
 
-/// The schedule a `ScheduleExpression` names.
+/// When the rotation a `cron()` occurrence at `opens` makes due has to have
+/// happened by.
+///
+/// "Secrets Manager rotates your secret any time during a rotation window"
+/// (`RotationRulesType$ScheduleExpression`), and the window is what the rules bound
+/// it with: "The window starts according to the ScheduleExpression. If you don't
+/// specify a Duration, for a ScheduleExpression in hours, the window automatically
+/// closes after one hour. For a ScheduleExpression in days, the window
+/// automatically closes at the end of the UTC day." (`RotationRulesType$Duration`,
+/// this service's Smithy model.)
+///
+/// So a window the rules BOUND inside the day — one carrying a `Duration`, and the
+/// default hour of an expression naming several occurrences in one day, which is a
+/// schedule in hours — places the rotation at the occurrence it opens at, and that
+/// instant is what is reported. A window the rules leave running to the end of the
+/// UTC day — the default of an expression naming at most one occurrence a day,
+/// which is a schedule in days — places it anywhere in the rest of that day, so
+/// what is reported is the instant it closes at: the end of the day.
+fn due_by(
+    occurrences: &cron_dialect::Calendar,
+    opens: SystemTime,
+    window: Option<Duration>,
+) -> SystemTime {
+    let bounded_inside_the_day =
+        window.is_some() || occurrences.names_several_in_the_day_of(opens);
+    if bounded_inside_the_day {
+        opens
+    } else {
+        end_of_day(opens)
+    }
+}
+
+/// The schedule a `ScheduleExpression` names, with the rotation `window` the rules
+/// state beside it where they state one.
 ///
 /// A `rate()` expression names an interval outright. A `cron()` expression names
-/// occurrences on the calendar, in the six-field form the service documents, and
-/// is evaluated in UTC: a `?` ("no specific value") in the day-of-month or
-/// day-of-week field is the same statement as `*` in the grammar the evaluator
-/// reads, and that grammar carries a seconds field this form does not, so a
-/// literal `0` seconds is prepended — the expression names instants on the
-/// minute. A field in the service's own wildcard dialect is read on the
-/// service's grammar and named no occurrence by this evaluator
-/// ([`cron_occurrences`]).
-fn parse_schedule_expression(expression: &str) -> Result<Option<RotationSchedule>, String> {
+/// occurrences on the calendar, in the six-field form the service documents, read
+/// in UTC and on the service's own wildcard dialect ([`cron_dialect`]).
+fn parse_schedule_expression(
+    expression: &str,
+    window: Option<Duration>,
+) -> Result<Option<RotationSchedule>, String> {
     let expression = expression.trim();
     let body = |keyword: &str| {
         expression
@@ -668,110 +902,12 @@ fn parse_schedule_expression(expression: &str) -> Result<Option<RotationSchedule
                 fields.len()
             ));
         }
-        return Ok(cron_occurrences(&fields)?
-            .map(|occurrences| RotationSchedule::Calendar(Box::new(occurrences))));
+        return Ok(Some(RotationSchedule::Calendar {
+            occurrences: Box::new(cron_dialect::occurrences(&fields)?),
+            window,
+        }));
     }
     Err(SCHEDULE_EXPRESSION_SYNTAX.to_string())
-}
-
-/// The indexes of the day-of-month and day-of-week fields, the two in which `?`
-/// states "no specific value".
-const NO_SPECIFIC_VALUE_FIELDS: [usize; 2] = [2, 4];
-
-/// The field value stating "no specific value", which is the same statement `*`
-/// makes in the grammar the occurrences are evaluated on.
-const NO_SPECIFIC_VALUE: &str = "?";
-
-/// The seconds field that grammar carries and the documented six-field form does
-/// not: an occurrence the documented form names falls on the minute.
-const ON_THE_MINUTE: &str = "0";
-
-/// The field values a normalised expression carries for every field but the one
-/// being judged, so a field is read in the place it stands and not against the
-/// rest of the expression.
-const NEUTRAL_CRON_FIELDS: [&str; CRON_FIELDS + 1] = ["0", "0", "0", "*", "*", "*", "*"];
-
-/// The wildcards the schedule-expression reference documents on top of the ones
-/// the evaluated grammar reads: `L` (last), `W` (nearest weekday) and `#` (nth
-/// weekday of the month). A field carrying one of them states occurrences that
-/// grammar cannot read at all, so it is read on the SERVICE's grammar rather than
-/// refused on the evaluator's.
-const SERVICE_CRON_WILDCARDS: [char; 3] = ['L', 'W', '#'];
-
-/// The occurrences the documented six cron `fields` name, the refusal for fields
-/// that name none, or `Ok(None)` for an expression in the service's own wildcard
-/// dialect — one this service stores and reports back, and computes no occurrence
-/// from ([`SERVICE_CRON_WILDCARDS`]).
-///
-/// Every field is judged on the EVALUATED grammar first, so a value that grammar
-/// reads is read there whatever letters it is spelled with — a month or weekday
-/// name carrying one of the dialect's letters (`JUL`, `WED`, `MON-WED`) is an
-/// ordinary named field, not a wildcard. Only a field that grammar cannot read at
-/// all is put to the service's own dialect, and a field neither reads is refused.
-fn cron_occurrences(fields: &[&str]) -> Result<Option<::cron::Schedule>, String> {
-    let mut service_dialect = false;
-    for (index, field) in fields.iter().enumerate() {
-        if cron_field_reads(index, field) {
-            continue;
-        }
-        if !names_service_wildcard(field) {
-            return Err(SCHEDULE_EXPRESSION_SYNTAX.to_string());
-        }
-        service_dialect = true;
-    }
-    // An expression whose own dialect that grammar does not read is not evaluated
-    // as a whole either: it is stored and reported back, and names no instant
-    // this service computes.
-    if service_dialect {
-        return Ok(None);
-    }
-    normalised_cron(fields)
-        .parse()
-        .map(Some)
-        .map_err(|_| SCHEDULE_EXPRESSION_SYNTAX.to_string())
-}
-
-/// Whether `field` carries one of the wildcards this service's cron dialect
-/// documents and the evaluated grammar does not read.
-///
-/// Asked only of a field that grammar could not read, and case-insensitively: the
-/// dialect's letters are documented in capitals, and a field is the same
-/// statement however it is cased.
-fn names_service_wildcard(field: &str) -> bool {
-    field
-        .chars()
-        .any(|carried| SERVICE_CRON_WILDCARDS.contains(&carried.to_ascii_uppercase()))
-}
-
-/// Whether `field` states something the evaluated grammar reads in the place
-/// `index` names, judged with every other field neutral.
-fn cron_field_reads(index: usize, field: &str) -> bool {
-    let mut expression = NEUTRAL_CRON_FIELDS;
-    expression[index + 1] = cron_field_as_evaluated(index, field);
-    expression
-        .join(" ")
-        .parse::<::cron::Schedule>()
-        .is_ok()
-}
-
-/// The six documented fields as the expression the occurrences are evaluated on.
-fn normalised_cron(fields: &[&str]) -> String {
-    let mut expression = String::from(ON_THE_MINUTE);
-    for (index, field) in fields.iter().enumerate() {
-        expression.push(' ');
-        expression.push_str(cron_field_as_evaluated(index, field));
-    }
-    expression
-}
-
-/// One field as that grammar reads it: `?` is the `*` it spells the same
-/// statement with, in the two fields `?` is a statement in.
-fn cron_field_as_evaluated(index: usize, field: &str) -> &str {
-    if field == NO_SPECIFIC_VALUE && NO_SPECIFIC_VALUE_FIELDS.contains(&index) {
-        "*"
-    } else {
-        field
-    }
 }
 
 /// `value` units of `seconds` as a rotation interval, refused when it falls
@@ -954,12 +1090,159 @@ pub const REPLICA_SYNC_DELAY: Duration = Duration::from_millis(750);
 /// charset is enforced in the handler.
 pub const SECRET_NAME_EXTRA_CHARS: &str = "/_+=.@-";
 
+/// How many characters the identifier of one rotation is: `RotationTokenType`'s own minimum
+/// (`@length` 36..256, this service's Smithy model), which is the width of the identifier
+/// Secrets Manager mints a rotation under.
+pub const ROTATION_TOKEN_CHARS: usize = 36;
+
+/// The `InvalidParameterException` message a `RotationToken` outside that form is refused
+/// with: one fixed sentence, which carries no part of the token — the member is
+/// `@sensitive`.
+pub const INVALID_ROTATION_TOKEN_MESSAGE: &str = "Invalid rotation token value format.";
+
+/// Whether `token` is the FORM a rotation token has.
+///
+/// "A unique identifier that indicates the source of the request"
+/// (`PutSecretValueRequest$RotationToken`, this service's Smithy model): the identifier is
+/// one Secrets Manager itself mints for a rotation, and the identifier it mints is
+/// [`ROTATION_TOKEN_CHARS`] characters wide — `RotationTokenType`'s own `@length` minimum. A
+/// value of another width identifies no rotation whatever its character set, which is a
+/// parameter the service cannot use rather than a shape constraint.
+///
+/// The WIDTH is the whole of the form. Nothing narrower is read off a token of that width:
+/// `RotationTokenType` publishes `^[a-zA-Z0-9\-]+$` (checked at the request boundary) and
+/// states no narrower alphabet and no placement for the hyphens it admits, and recorded
+/// behaviour shows a token of that width which is no hyphen-grouped hexadecimal identifier
+/// being SERVED — so every value the modelled character set puts at that width is an
+/// identifier, and only a token of another width is refused.
+///
+/// The width is not the member's whole admitted range either: recorded behaviour refuses a
+/// token the member's bounds and character set DO admit at a greater width
+/// (`issues/things-that-do-not-work/\
+/// 20261127T124058Z-secretsmanager-semantic-value-validation-is-absent-so-schema.md`, cause
+/// 3, the step after the served one), which is what pins the rule to one width rather than
+/// to `@length` 36..256.
+#[must_use]
+pub fn is_valid_rotation_token(token: &str) -> bool {
+    token.chars().count() == ROTATION_TOKEN_CHARS
+}
+
 /// Whether `name` is a secret name this service accepts.
 pub fn is_valid_secret_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || SECRET_NAME_EXTRA_CHARS.contains(c))
+}
+
+/// The longest name a secret is created under: `NameType`'s own maximum (`@length` 1..512,
+/// this service's Smithy model), which is what a `SecretId` carrying a NAME may be.
+pub const SECRET_NAME_CHARS: usize = 512;
+
+/// The size limit Secrets Manager states for a `SecretId` ITSELF, at and past which the
+/// identifier is refused as an invalid parameter before anything is looked up.
+///
+/// `SecretIdType` is modelled `@length` 1..2048 (this service's Smithy model), and the
+/// service's own size check bites BELOW that ceiling: recorded refusals carry
+/// [`SECRET_ID_TOO_LONG_MESSAGE`] rather than a constraint clause or a lookup miss for an
+/// identifier of 2047 characters (the resource-policy length-edge recording), and for one of
+/// 2048 and 2049 (`issues/things-that-now-work/\
+/// 20261127T233456Z-secretsmanager-9-net-new-causes-batchgetsecretvalue-refusals-take.md`,
+/// cause 9), while a 513-character identifier CLEARS the size check and is refused as a name
+/// instead (the same recording).
+///
+/// So the length is stated from those refusals rather than from the model's bound, and it is
+/// the LOWEST length one shows the check biting at: they bound it to 514..=2047 and no
+/// recording of this service pins it finer, so a shorter identifier is judged by what it IS
+/// ([`names_a_secret`]) rather than by how long it is. A recording that refuses a shorter one
+/// for its size moves this constant down.
+pub const SECRET_ID_SIZE_LIMIT: usize = 2047;
+
+/// The `InvalidParameterException` message a `SecretId` at or past
+/// [`SECRET_ID_SIZE_LIMIT`] is refused with: one fixed sentence naming the member, which
+/// carries no part of the identifier the caller sent.
+pub const SECRET_ID_TOO_LONG_MESSAGE: &str = "SecretId exceeds size limit.";
+
+/// Why a `SecretId` names nothing this service could look up — decided from the identifier
+/// ALONE, before any store read, since both answers are properties of the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnusableSecretId {
+    /// The identifier reaches [`SECRET_ID_SIZE_LIMIT`]: past the size the service accepts
+    /// for one at all, which is an invalid PARAMETER
+    /// ([`SECRET_ID_TOO_LONG_MESSAGE`]).
+    PastSizeLimit,
+    /// The identifier is within that size and is neither a secret's ARN nor a name a secret
+    /// can be created under, so it names no secret ([`INVALID_SECRET_NAME_MESSAGE`]).
+    NotAName,
+}
+
+/// Why `secret_id` is a `SecretId` this service cannot use, or `None` for one it can look
+/// up.
+///
+/// The two readings a `SecretId` gets before any lookup: "The ARN or name of the secret"
+/// (`GetSecretValueRequest$SecretId`, this service's Smithy model) is the whole domain, so
+/// an identifier that is neither names nothing — a MISSING secret and an identifier that
+/// could never name one are different answers, and the second is decided here.
+#[must_use]
+pub fn unusable_secret_id(secret_id: &str) -> Option<UnusableSecretId> {
+    if secret_id.chars().count() >= SECRET_ID_SIZE_LIMIT {
+        return Some(UnusableSecretId::PastSizeLimit);
+    }
+    (!names_a_secret(secret_id)).then_some(UnusableSecretId::NotAName)
+}
+
+/// Whether `secret_id` is a form that can name a secret at all: a secret's ARN (the full
+/// one, or the partial ARN a caller builds without the six random characters), or a name
+/// within [`SECRET_NAME_CHARS`] built from the documented character set
+/// ([`is_valid_secret_name`]), the reserved `<service>!<name>` form included
+/// ([`service_owned::claimed_owner`]).
+///
+/// The ARN half is the tree's one reading of what a secret's ARN is
+/// ([`::service_common::arn::SECRETS_MANAGER_SECRET`]), which admits both the full and the
+/// partial form: the two differ only in the trailing six characters of the resource name
+/// ([`partial_arn`]), not in any field.
+#[must_use]
+fn names_a_secret(secret_id: &str) -> bool {
+    if ::service_common::arn::SECRETS_MANAGER_SECRET.admits(secret_id) {
+        return true;
+    }
+    secret_id.chars().count() <= SECRET_NAME_CHARS
+        && service_owned::claimed_owner(secret_id)
+            .map_or_else(|| is_valid_secret_name(secret_id), |_| true)
+}
+
+/// How many values one `Filter` carries, and how many filters one request carries.
+///
+/// `Filter$Values` targets `FilterValuesStringList`, modelled `@length` 1..10, and
+/// `FiltersListType` is modelled `@length` 0..10 (this service's Smithy model), so ten is
+/// the count either list admits.
+pub const FILTER_VALUES_PER_FILTER: usize = 10;
+
+/// The `InvalidParameterException` message a filter carrying more than
+/// [`FILTER_VALUES_PER_FILTER`] values is refused with.
+///
+/// Secrets Manager counts a filter's values itself and answers with its own parameter
+/// refusal naming that count, rather than with the shared constraint clause: the sentence
+/// states the limit and carries no value the caller sent.
+#[must_use]
+pub fn too_many_filter_values_message() -> String {
+    format!(
+        "The filter list has too many filters. You can include up to \
+         {FILTER_VALUES_PER_FILTER} filters."
+    )
+}
+
+/// The `InvalidParameterException` message a filter value outside the filter-value grammar
+/// is refused with: fixed text plus the value the request carried, which is what tells a
+/// caller which of its values is at fault.
+///
+/// The grammar is `FilterValueStringType`'s `@pattern`
+/// (`^\!?[a-zA-Z0-9 :_@\/\+\=\.\-\!]*$`, this service's Smithy model): a value carrying a
+/// character outside it is a parameter the service cannot use, not a shape constraint it
+/// reports a clause for.
+#[must_use]
+pub fn invalid_filter_value_message(value: &str) -> String {
+    format!("Invalid filter values format: {value}")
 }
 
 /// Whether a secret satisfies one `Filter`.
@@ -1014,6 +1297,11 @@ pub fn matches_filter(view: SecretView<'_>, filter: &Filter) -> bool {
 /// description is a sentence, and the word is the unit a search of one selects by.
 /// `all` searches the words of every attribute, and — "breaks the filter value
 /// string into words" — all of the words of its own value have to be found.
+///
+/// Every key matches against the attribute as this service REPORTS it, and an
+/// attribute a secret has no value for matches no value of its key: a filter
+/// selects the secrets that carry what it names, so one that stood in for an
+/// absent attribute would select secrets the caller did not ask for.
 fn matches_filter_value(view: SecretView<'_>, key: &str, value: &str) -> bool {
     let SecretView { secret, content } = view;
     match key {
@@ -1032,13 +1320,13 @@ fn matches_filter_value(view: SecretView<'_>, key: &str, value: &str) -> bool {
             .iter()
             .filter_map(|tag| tag.value.as_deref())
             .any(|tag_value| tag_value.starts_with(value)),
-        // The Region the secret's primary is in, which for a replica is another
-        // Region than its own and for every other secret is its own.
+        // The Region the secret's primary is in, which is what this service
+        // REPORTS as that secret's `PrimaryRegion` ([`Secret::primary_region_out`]):
+        // a secret that takes no part in replication has none, so it matches no
+        // value of this filter — including the Region it happens to live in.
         "primary-region" => secret
-            .replica_of
-            .as_deref()
-            .unwrap_or(&secret.region)
-            .starts_with(value),
+            .primary_region_out()
+            .is_some_and(|primary| primary.starts_with(value)),
         "owning-service" => content
             .owning_service
             .as_deref()
@@ -1132,6 +1420,26 @@ pub const MALFORMED_POLICY_MESSAGE: &str = VALIDATE_SYNTAX_ERROR_MESSAGE;
 pub const PUBLIC_POLICY_MESSAGE: &str =
     "You can not attach a resource policy that grants Public access to your secret.";
 
+/// How long a resource policy document this service accepts may be.
+///
+/// `NonEmptyResourcePolicyType` — what both `PutResourcePolicyRequest$ResourcePolicy`
+/// and `ValidateResourcePolicyRequest$ResourcePolicy` target — is modelled with a
+/// maximum length of 20480 (this service's Smithy model), which is the documented
+/// Secrets Manager limit on a resource policy.
+pub const RESOURCE_POLICY_CHARS: usize = 20480;
+
+/// What this service says about a resource policy document longer than
+/// [`RESOURCE_POLICY_CHARS`]: the parameter is the document's size, so the refusal is
+/// `InvalidParameterException` — "The parameter name or value is invalid." (this
+/// service's Smithy model) — one of the modelled errors of every operation that takes a
+/// policy document.
+///
+/// One fixed sentence stating the rule, naming no part of the document: a document that
+/// is too long is by definition longer than the member may hold, so echoing it would put
+/// in a response — which a client logs and attaches to a ticket — exactly the material
+/// the service refused to store.
+pub const RESOURCE_POLICY_TOO_LONG_MESSAGE: &str = "ResourcePolicy exceeds size limit.";
+
 /// The policy elements a statement can name a principal under. A principal is
 /// either the bare wildcard string or a map from principal type to one or more
 /// identifiers, so the values of every type are what a wildcard can appear in.
@@ -1141,28 +1449,77 @@ const PRINCIPAL_ELEMENTS: &[&str] = &["Principal", "NotPrincipal"];
 /// `MalformedPolicyDocumentException` message for one that is not a policy
 /// document.
 ///
-/// The grammar enforced is the IAM policy-document one: the document is a JSON
-/// object, its `Statement` element is one statement or a non-empty list of
-/// them, and every statement is an object carrying an `Effect` of `Allow` or
-/// `Deny`. Everything else a statement may carry is passed through untouched,
-/// so a document this emulator does not interpret is still reported whole.
+/// The grammar is the tree's one reading of the IAM JSON policy language
+/// ([`::service_common::iam_policy::resource_policy_defect_of`]), so this service
+/// cannot come to differ from another about which versions the language defines or
+/// which elements a statement is made of. Everything else a statement may carry is
+/// passed through untouched, so a document this emulator does not interpret is
+/// still reported whole.
 pub fn parse_resource_policy(document: &str) -> Result<Value, String> {
     let parsed: Value =
         ::serde_json::from_str(document).map_err(|_| MALFORMED_POLICY_MESSAGE.to_string())?;
-    if !parsed.is_object() {
+    if breaks_a_refused_policy_clause(&parsed) {
         return Err(MALFORMED_POLICY_MESSAGE.to_string());
-    }
-    let statements = policy_statements(&parsed).ok_or_else(|| MALFORMED_POLICY_MESSAGE.to_string())?;
-    if statements.is_empty() {
-        return Err(MALFORMED_POLICY_MESSAGE.to_string());
-    }
-    for statement in &statements {
-        if statement_effect(statement).is_none() {
-            return Err(MALFORMED_POLICY_MESSAGE.to_string());
-        }
     }
     Ok(parsed)
 }
+
+/// Whether `policy` breaks a clause of that grammar this service REFUSES a document
+/// for.
+///
+/// One clause it does not: a statement that names no action is REPORTED rather than
+/// refused — the validating channel answers such a document at 200 with the
+/// malformed-document check ([`resource_policy_check_failures`]) and an attach
+/// stores it — so a document whose only defect is that one is a policy document
+/// here. The shared reading answers the FIRST clause a document breaks and weighs
+/// the action clause ahead of the principal one, so a document excused for its
+/// action is read once more with an action named in every statement
+/// ([`with_an_action_named`]) and is refused for whatever clause is left.
+fn breaks_a_refused_policy_clause(policy: &Value) -> bool {
+    match ::service_common::iam_policy::resource_policy_defect_of(policy) {
+        None => false,
+        Some(::service_common::iam_policy::PolicyDefect::MissingAction) => {
+            ::service_common::iam_policy::resource_policy_defect_of(&with_an_action_named(policy))
+                .is_some()
+        }
+        Some(_) => true,
+    }
+}
+
+/// `policy` with the wildcard action named in every statement, which is the document
+/// the grammar is asked about a second time so the clause an excused document breaks
+/// NEXT is the one it is refused for.
+///
+/// A rendering used for that question alone: what an attach stores and what a read
+/// reports is the document the caller sent.
+fn with_an_action_named(policy: &Value) -> Value {
+    let named: Vec<Value> = policy_statements(policy)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|statement| {
+            let mut statement = statement.clone();
+            if let Some(members) = statement.as_object_mut() {
+                members.remove(NOT_ACTION_ELEMENT);
+                members.insert(
+                    ACTION_ELEMENT.to_string(),
+                    Value::String(POLICY_WILDCARD.to_string()),
+                );
+            }
+            statement
+        })
+        .collect();
+    let mut asked = policy.clone();
+    if let Some(members) = asked.as_object_mut() {
+        members.insert(STATEMENT_ELEMENT.to_string(), Value::Array(named));
+    }
+    asked
+}
+
+/// The policy elements a statement names its actions under, and the one it holds its
+/// statements under: the names the shared grammar reads them by.
+const ACTION_ELEMENT: &str = "Action";
+const NOT_ACTION_ELEMENT: &str = "NotAction";
+const STATEMENT_ELEMENT: &str = "Statement";
 
 /// The statements of a policy document: the single statement a `Statement`
 /// object is, or the list one holds. `None` for a document whose `Statement` is
@@ -1434,14 +1791,41 @@ pub const LOCKS_OUT_CALLER_CHECK_MESSAGE: &str =
     "The resource policy locks out callers: a statement denies every principal access to the \
      secret.";
 
+/// The name reported for the check that a document is a well-formed policy:
+/// "Checks for correct syntax in a policy" (`ValidateResourcePolicy`, this
+/// service's Smithy model). A document that cannot be read as a policy at all is
+/// REFUSED ([`parse_resource_policy`]); one that is a policy whose statements
+/// leave out an element a statement is made of is reported under this name.
+pub const MALFORMED_DOCUMENT_CHECK_NAME: &str = "MalformedCheck";
+
+/// What that check reports for a statement that names no action: fixed text naming
+/// the element left out and nothing of the request.
+pub const MISSING_ACTION_MESSAGE: &str = "Missing required field Action";
+
+/// Whether a statement of `policy` names no action, which is the one clause of the
+/// policy grammar this service reports rather than refuses
+/// ([`breaks_a_refused_policy_clause`]).
+///
+/// The clause is the shared reading's, not a second one: a statement applies to the
+/// actions it names, under either of the two elements the policy language states them
+/// in, and an element naming no value names none.
+fn names_no_action(policy: &Value) -> bool {
+    ::service_common::iam_policy::resource_policy_defect_of(policy)
+        == Some(::service_common::iam_policy::PolicyDefect::MissingAction)
+}
+
 /// Every check a policy document fails, as `(check name, message)` pairs in the
 /// order the operation documents its checks.
 ///
-/// The document has already satisfied the syntax check by being parsed by
-/// [`parse_resource_policy`]; what is left is the broad-access check and the
-/// lock-out check, each a property of the statements the document carries.
+/// The document has already been read as a policy document by
+/// [`parse_resource_policy`]; what is left is the malformed-document check over the
+/// elements its statements carry, the broad-access check and the lock-out check,
+/// each a property of the statements the document carries.
 pub fn resource_policy_check_failures(policy: &Value) -> Vec<(&'static str, &'static str)> {
     let mut failures = Vec::new();
+    if names_no_action(policy) {
+        failures.push((MALFORMED_DOCUMENT_CHECK_NAME, MISSING_ACTION_MESSAGE));
+    }
     if policy_grants_public_access(policy) {
         failures.push((BROAD_ACCESS_CHECK_NAME, BROAD_ACCESS_CHECK_MESSAGE));
     }
@@ -1460,29 +1844,53 @@ pub const VALIDATE_UNSUPPORTED_PRINCIPAL_MESSAGE: &str =
 /// resolve to an identity that exists.
 ///
 /// A RESOURCE-based policy statement names the identities it applies to, and
-/// each of them has to be one that EXISTS: a document whose statement names
-/// none, or names an identity that cannot exist, is refused rather than reported
-/// on. This emulator serves exactly one account
-/// (`engine::emulator_account_id`), so an identity belonging to any other
-/// account cannot exist here, and neither can an identifier that is neither an
-/// account id nor an ARN. The wildcard names every principal instead of one
-/// identity, and a principal under any other type (a service, a federated
-/// provider, a canonical user) names no account, so neither is resolved here.
+/// each of them has to be one that EXISTS: a document whose statement names an
+/// identity that cannot exist is refused rather than reported on. This emulator
+/// serves exactly one account (`engine::emulator_account_id`), so an identity
+/// belonging to any other account cannot exist here, and neither can an
+/// identifier that is neither an account id nor an ARN. The wildcard names every
+/// principal instead of one identity, and a principal under any other type (a
+/// service, a federated provider, a canonical user) names no account, so neither
+/// is resolved here.
 pub fn names_unsupported_policy_principal(policy: &Value) -> bool {
+    account_policy_principals(policy)
+        .iter()
+        .any(|principal| !names_this_account(principal))
+}
+
+/// Whether a resource policy document names, under the `AWS` principal type, an
+/// identifier that is no principal of ANY account — neither the wildcard, an
+/// account id nor an ARN ([`names_an_account_principal`]).
+///
+/// The reading an ATTACH makes of the document's principals, and a weaker one
+/// than [`names_unsupported_policy_principal`]: a resource policy is how a secret
+/// is shared with another account ("Permissions policy examples",
+/// `PutResourcePolicyRequest$ResourcePolicy`), so an identity in an account this
+/// emulator does not serve is still a principal and is attached. What cannot be
+/// attached is an identifier that names no identity anywhere — a bare role name, a
+/// half-written ARN, a number that is no account id — since a statement naming one
+/// could never grant or deny anything.
+pub fn names_an_unusable_policy_principal(policy: &Value) -> bool {
+    account_policy_principals(policy)
+        .iter()
+        .any(|principal| !names_an_account_principal(principal))
+}
+
+/// Every identifier the statements of `policy` name under a principal type that
+/// names an identity by ACCOUNT, across both principal elements: the identifiers
+/// this service reads. A document whose statements name none yields nothing.
+fn account_policy_principals(policy: &Value) -> Vec<String> {
     policy_statements(policy)
         .unwrap_or_default()
         .into_iter()
-        .any(|statement| {
-            let elements: Vec<&Value> = PRINCIPAL_ELEMENTS
+        .flat_map(|statement| {
+            PRINCIPAL_ELEMENTS
                 .iter()
                 .filter_map(|element| statement.get(element))
-                .collect();
-            elements.is_empty()
-                || elements
-                    .into_iter()
-                    .flat_map(account_principals)
-                    .any(|principal| !names_this_account(&principal))
+                .flat_map(account_principals)
+                .collect::<Vec<String>>()
         })
+        .collect()
 }
 
 /// Every identifier of one `Principal` element that names an identity by
@@ -1511,6 +1919,13 @@ fn names_this_account(principal: &str) -> bool {
         return true;
     }
     principal_account(principal).is_some_and(|account| account == ::engine::emulator_account_id())
+}
+
+/// Whether one `AWS` principal identifier names an identity in SOME account: the
+/// wildcard, an account id, or an ARN carrying one ([`principal_account`]). The
+/// weaker half of [`names_this_account`], and what an attach reads.
+fn names_an_account_principal(principal: &str) -> bool {
+    principal == POLICY_WILDCARD || principal_account(principal).is_some()
 }
 
 /// The account an `AWS` principal identifier belongs to: the identifier itself
@@ -1596,6 +2011,18 @@ pub fn timestamp(at: SystemTime) -> ::aws_smithy_types::DateTime {
 pub fn start_of_day(at: SystemTime) -> SystemTime {
     let since_epoch = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     UNIX_EPOCH + Duration::from_secs(since_epoch - since_epoch % SECONDS_PER_DAY)
+}
+
+/// The last whole second of the UTC day `at` falls in, which is the instant a
+/// rotation window that "closes at the end of the UTC day"
+/// (`RotationRulesType$Duration`, this service's Smithy model) closes at.
+///
+/// TOTAL for any instant a `SystemTime` can hold: a day whose end no clock can
+/// represent answers with the instant itself rather than overflowing.
+pub fn end_of_day(at: SystemTime) -> SystemTime {
+    start_of_day(at)
+        .checked_add(Duration::from_secs(SECONDS_PER_DAY - 1))
+        .unwrap_or(at)
 }
 
 /// The instant a recovery window of `days` started at `from` elapses.
@@ -1977,14 +2404,17 @@ pub struct Secret {
     ///
     /// `RotationEnabled` is "whether automatic rotation is turned on for this
     /// secret" (`DescribeSecretResponse$RotationEnabled`, this service's Smithy
-    /// model), a boolean the model gives no default, so the member is reported
-    /// only once rotation has been configured for this secret
-    /// ([`configure_rotation`]) — true while it is on, and false once a call
-    /// turned it off again ([`cancel_rotation`], [`schedule_deletion`]) — and is
-    /// omitted for a secret rotation was never configured for, just as the rest of
-    /// the rotation view is. That presence is what tells a never-configured secret
-    /// apart from one rotation was explicitly turned off for, so neither a read
-    /// nor a call that turns off what was never configured may materialise it.
+    /// model), a boolean the model gives no default: "If the secret has never been
+    /// configured for rotation, Secrets Manager returns null. To turn on rotation,
+    /// use RotateSecret. To turn off rotation, use CancelRotateSecret." The member
+    /// is therefore reported once a call that the model documents as turning
+    /// rotation ON or OFF has decided it — true after [`configure_rotation`], false
+    /// after [`cancel_rotation`] — and is omitted for a secret no such call ever
+    /// reached, just as the rest of the rotation view is. That presence is what
+    /// tells a never-configured secret apart from one rotation was turned off for,
+    /// so a READ never materialises it, and neither does a write that turns off
+    /// nothing of its own accord ([`schedule_deletion`], which stops the schedule
+    /// of a secret on its way out rather than being asked to turn rotation off).
     ///
     /// [`configure_rotation`]: Secret::configure_rotation
     /// [`cancel_rotation`]: Secret::cancel_rotation
@@ -2080,6 +2510,16 @@ pub struct Secret {
     /// from one, were sealed for the primary's ARN, which is the encryption
     /// context they can only be opened under (see [`envelope::ValueContext`]).
     pub sealed_under: Option<String>,
+    /// The link to the primary another account holds, for a secret created as a
+    /// cross-account replica of it; `None` for every other secret. See
+    /// [`cross_account`].
+    pub cross_account_primary: Option<CrossAccountPrimaryLink>,
+    /// The link to the cross-account replica of this secret another account holds;
+    /// `None` for a secret no such replica was associated with. "A primary secret
+    /// can have at most one cross-account replica"
+    /// (`AssociateCrossAccountReplica`, this service's Smithy model), so there is
+    /// at most one.
+    pub cross_account_replica: Option<CrossAccountReplicaLink>,
     /// The resource-based permission policy document attached to this secret, in
     /// the layout this service reports a policy in (see
     /// [`attached_resource_policy`]); `None` for a secret no policy is attached
@@ -2125,6 +2565,8 @@ impl Secret {
             replicas: Vec::new(),
             replica_of: None,
             sealed_under: None,
+            cross_account_primary: None,
+            cross_account_replica: None,
             resource_policy: None,
             versions: Vec::new(),
         }
@@ -2149,13 +2591,16 @@ impl Secret {
     /// by `RotateSecret` — "to turn on automatic rotation again, call
     /// RotateSecret" — but nothing turns it back on by itself, which is why
     /// [`cancel_deletion`] leaves it off. A secret rotation was never configured
-    /// for is left with no rotation state at all ([`rotation_enabled`]): turning
-    /// off what was never configured decides nothing to report.
+    /// for is left with no rotation state at all ([`rotation_enabled`]): this call
+    /// asks for a deletion, not for rotation to be turned off — only the call the
+    /// model documents as turning rotation off ([`cancel_rotation`]) decides the
+    /// flag for a secret nothing configured rotation for.
     ///
     /// Re-scheduling a secret that is already marked replaces all three, so a
     /// second deletion request measures its window from itself.
     ///
     /// [`cancel_deletion`]: Secret::cancel_deletion
+    /// [`cancel_rotation`]: Secret::cancel_rotation
     /// [`rotation_enabled`]: Secret::rotation_enabled
     pub fn schedule_deletion(
         &mut self,
@@ -2449,7 +2894,10 @@ impl Secret {
     /// rotation schedule after every successful rotation"
     /// (`RotationRulesType$AutomaticallyAfterDays`, this service's Smithy
     /// model), so every event that re-anchors the schedule comes through here
-    /// rather than each computing an instant of its own.
+    /// rather than each computing an instant of its own. What is stamped is the
+    /// instant that rotation has to have happened BY — "The next rotation is
+    /// scheduled to occur on or before this date"
+    /// ([`RotationSchedule::next_rotation_after`]).
     ///
     /// Nothing is due while rotation is off: "If the secret isn't configured for
     /// rotation or rotation has been disabled, Secrets Manager returns null"
@@ -2459,7 +2907,7 @@ impl Secret {
             .rotation_on()
             .then(|| self.rotation_schedule())
             .flatten()
-            .and_then(|schedule| schedule.next_after(anchor));
+            .and_then(|schedule| schedule.next_rotation_after(anchor));
     }
 
     /// The stored rotation rules for the wire.
@@ -2602,6 +3050,11 @@ impl Secret {
     /// already holds a replica OF THIS SECRET is replicated again, which starts
     /// its creation over rather than adding a second entry for the same Region.
     ///
+    /// Replicating is a change TO THIS SECRET — `LastChangedDate` is "the last date
+    /// and time that this secret was modified in any way"
+    /// (`DescribeSecretResponse$LastChangedDate`, this service's Smithy model) — so
+    /// it is stamped, exactly as every other mutation of the secret stamps it.
+    ///
     /// [`settle_replicas`]: Secret::settle_replicas
     pub fn replicate_to(
         &mut self,
@@ -2626,13 +3079,22 @@ impl Secret {
             Some(existing) => *existing = fresh,
             None => self.replicas.push(fresh),
         }
+        self.last_changed_date = at;
     }
 
     /// Stop replicating to `region`, reporting whether a replica was held there.
-    pub fn remove_replica(&mut self, region: &str) -> bool {
+    ///
+    /// Removing a replica is a change to this secret for the same reason adding one
+    /// is, so a removal that took a replica away stamps `LastChangedDate`; one that
+    /// found no replica there changed nothing and stamps nothing.
+    pub fn remove_replica(&mut self, region: &str, at: SystemTime) -> bool {
         let before = self.replicas.len();
         self.replicas.retain(|replica| replica.region != region);
-        self.replicas.len() != before
+        let removed = self.replicas.len() != before;
+        if removed {
+            self.last_changed_date = at;
+        }
+        removed
     }
 
     /// Materialise every replica transition the clock has already made due,
@@ -3055,11 +3517,16 @@ impl Secret {
     /// cleans them up with `UpdateSecretVersionStage`, which is also why the id
     /// is reported back here.
     ///
-    /// A secret rotation was never configured for has no schedule to turn off, so
-    /// this leaves its ROTATION state as it was: the cancel reports the secret,
-    /// and the secret still reports no rotation view at all
-    /// ([`rotation_enabled`]). It is still a write of the secret, so
-    /// `LastChangedDate` moves as it does for any other.
+    /// The call DECIDES whether rotation is on for this secret, so it records the
+    /// flag whatever the secret held before: "To turn off rotation, use
+    /// CancelRotateSecret" (`DescribeSecretResponse$RotationEnabled`, this
+    /// service's Smithy model), and after it rotation is a thing this secret has
+    /// been told to have off — reportable as the boolean false, which is what tells
+    /// a client "rotation is configured but currently off" from "rotation was never
+    /// set up" ([`rotation_enabled`]). A secret rotation was never configured for
+    /// has no schedule to stop and no rotation to cancel, so nothing else about it
+    /// changes. It is still a write of the secret, so `LastChangedDate` moves as it
+    /// does for any other.
     ///
     /// [`rotation_enabled`]: Secret::rotation_enabled
     pub fn cancel_rotation(&mut self, at: SystemTime) -> Option<String> {
@@ -3076,9 +3543,7 @@ impl Secret {
             self.cancelled_rotation_version_id = cancelled.clone();
         }
         self.rotation_stopped = false;
-        if self.rotation_enabled.is_some() {
-            self.rotation_enabled = Some(false);
-        }
+        self.rotation_enabled = Some(false);
         self.next_rotation_date = None;
         self.last_changed_date = at;
         cancelled
@@ -3263,14 +3728,42 @@ impl ComAmazonawsSecretsmanagerSecretsmanagerState {
     /// and never reports a replica as still being created once its span has
     /// elapsed.
     ///
-    /// Nothing is propagated here: a replica holds no copy of its primary to
-    /// bring up to date (see [`replication`]).
+    /// Nothing is propagated to a replica in another Region: it holds no copy of
+    /// its primary to bring up to date (see [`replication`]). A CROSS-ACCOUNT
+    /// replica does hold one, and the copy the clock owes it is made here (see
+    /// [`cross_account`]).
     ///
     /// [`expire_due`]: ComAmazonawsSecretsmanagerSecretsmanagerState::expire_due
     pub fn settle_replicas_due(&mut self, now: SystemTime) {
         for secret in self.secrets.values_mut() {
             secret.settle_replicas(now);
         }
+        // A cross-account link settles the same way, and unlike a replica in
+        // another Region a cross-account replica is a secret of ANOTHER account:
+        // it holds the primary's values as its own, so the copy the clock owes it
+        // is made here too (see [`cross_account`]).
+        self.settle_cross_account_due(now);
+    }
+
+    /// Whether `region` holds the secret a request's `SecretId` addresses, with the
+    /// changes the clock has already made due materialised first.
+    ///
+    /// An operation addressed to ONE secret resolves that secret before it applies a
+    /// rule over the COMBINATION of its other members: such a rule states what change
+    /// the request asks of the secret, and a secret this Region does not hold admits
+    /// no change at all. So a `SecretId` the Region holds no secret for is answered
+    /// `ResourceNotFoundException` ([`SECRET_NOT_FOUND_MESSAGE`]) whatever those
+    /// members say — which is the error CLASS a caller branches on, since a client
+    /// reconciling against a secret that may be gone catches the not-found class and
+    /// would read a parameter refusal as its own request being malformed.
+    ///
+    /// Only such a combination rule waits for this: the validation of ONE member's own
+    /// value — a length, a range, a count, a key's syntax, a document's grammar — is
+    /// decidable from the request alone and still precedes it.
+    pub fn holds_addressed(&mut self, region: &str, secret_id: &str, now: SystemTime) -> bool {
+        self.expire_due(now);
+        self.settle_replicas_due(now);
+        self.resolve(region, secret_id).is_some()
     }
 }
 
@@ -3337,9 +3830,32 @@ mod tests {
     enum Expected {
         /// This span past the instant the schedule is measured from.
         After(Duration),
-        /// The first instant past it, on the minute, that this predicate holds
-        /// for — the test's own reading of the calendar the expression names.
-        FirstMatching(fn(&DateTime<Utc>) -> bool),
+        /// The close of the rotation window the first occurrence past it opens:
+        /// the occurrence is the first instant, on the minute, that the predicate
+        /// holds for — the test's own reading of the calendar the expression names
+        /// — placed by the window the row's rules state.
+        Window(fn(&DateTime<Utc>) -> bool, Window),
+    }
+
+    /// How a row's rotation window places the next rotation, derived here rather
+    /// than read off the implementation: a window the rules bound inside the day — a
+    /// stated `Duration`, or the default hour of a schedule naming several
+    /// occurrences a day — places it at the occurrence, and one running to the end of
+    /// the UTC day places it at the end of that day.
+    enum Window {
+        WithTheDay,
+        AtTheOccurrence,
+    }
+
+    impl Window {
+        /// Where the window a rotation occurrence opened at `opens` puts the next
+        /// rotation.
+        fn close(&self, opens: SystemTime) -> SystemTime {
+            match self {
+                Self::WithTheDay => end_of_day(opens),
+                Self::AtTheOccurrence => opens,
+            }
+        }
     }
 
     impl Expected {
@@ -3348,7 +3864,7 @@ mod tests {
         fn at(&self, anchor: SystemTime) -> SystemTime {
             match self {
                 Self::After(span) => anchor + *span,
-                Self::FirstMatching(holds) => {
+                Self::Window(holds, window) => {
                     let from: DateTime<Utc> = anchor.into();
                     // The expression names instants on the minute, so the search
                     // starts at the first whole minute strictly past `anchor` and
@@ -3361,7 +3877,7 @@ mod tests {
                         + ::chrono::Duration::minutes(1);
                     for _ in 0..60_480 {
                         if holds(&at) {
-                            return at.into();
+                            return window.close(at.into());
                         }
                         at += ::chrono::Duration::minutes(1);
                     }
@@ -3432,15 +3948,16 @@ mod tests {
         SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
     }
 
-    /// RULE: the next due instant is the first instant the stored schedule names
-    /// after the event it is measured from — the call that configured rotation,
-    /// then every later rotation of the secret's value — and it is cleared while
-    /// rotation is off.
+    /// RULE: the next due instant is the instant the rotation the stored schedule
+    /// next makes due has to have happened by — the close of the window the first
+    /// occurrence past the event it is measured from opens — and it is cleared
+    /// while rotation is off.
     ///
     /// The rows differ along how the schedule is stated (an interval in days, a
-    /// `rate()` interval, a `cron()` calendar by weekday and by day of month)
-    /// and so along what re-anchoring it moves the instant to. Every instant is
-    /// the test's own, which is what makes the ANCHOR observable: each event
+    /// `rate()` interval, a `cron()` calendar by weekday with a stated window, by
+    /// day of month, every day, and several times a day) and so along both what
+    /// re-anchoring moves the instant to and how the window closes. Every instant
+    /// is the test's own, which is what makes the ANCHOR observable: each event
     /// below falls on a different day of a stated calendar.
     #[test]
     fn the_next_rotation_date_is_measured_from_the_last_rotation_of_the_value() {
@@ -3465,21 +3982,34 @@ mod tests {
             (
                 "a cron window on one weekday",
                 expression("cron(0 16 ? * SAT *)", Some("3h")),
-                Expected::FirstMatching(|at| {
-                    at.weekday() == Weekday::Sat && at.hour() == 16 && at.minute() == 0
-                }),
+                Expected::Window(
+                    |at| at.weekday() == Weekday::Sat && at.hour() == 16 && at.minute() == 0,
+                    Window::AtTheOccurrence,
+                ),
             ),
             (
                 "a cron schedule on one day of the month",
                 expression("cron(45 6 15 * ? *)", None),
-                Expected::FirstMatching(|at| {
-                    at.day() == 15 && at.hour() == 6 && at.minute() == 45
-                }),
+                Expected::Window(
+                    |at| at.day() == 15 && at.hour() == 6 && at.minute() == 45,
+                    Window::WithTheDay,
+                ),
             ),
             (
                 "a cron schedule every day",
                 expression("cron(0 8 * * ? *)", None),
-                Expected::FirstMatching(|at| at.hour() == 8 && at.minute() == 0),
+                Expected::Window(
+                    |at| at.hour() == 8 && at.minute() == 0,
+                    Window::WithTheDay,
+                ),
+            ),
+            (
+                "a cron schedule several times a day",
+                expression("cron(0 */8 * * ? *)", None),
+                Expected::Window(
+                    |at| at.hour() % 8 == 0 && at.minute() == 0,
+                    Window::AtTheOccurrence,
+                ),
             ),
         ];
 
@@ -3667,16 +4197,19 @@ mod tests {
 
     /// RULE: a `cron()` expression in the wildcard dialect the service's own
     /// schedule-expression reference documents — `L` (last), `W` (nearest
-    /// weekday) and `#` (nth weekday of the month) — is read on the SERVICE's
-    /// grammar: the rules are accepted and stored, and this service computes no
-    /// occurrence from them, rather than the expression being refused for a
-    /// grammar the service does not state.
+    /// weekday) and `#` (nth weekday of the month) — and one carrying a step with
+    /// no start value name occurrences like any other expression: the rules are
+    /// accepted, stored, and make a rotation due on the day the statement names.
     ///
     /// The rows differ along which wildcard the expression carries and which
     /// field carries it; the refusing rows show that a field outside the range
-    /// its place allows is still refused, wildcard or no wildcard.
+    /// its place allows is still refused, wildcard or no wildcard. Which day each
+    /// statement names is pinned where it is read ([`cron_dialect`]); what this
+    /// row asserts is that the rules reach that reading at all.
     #[test]
     fn the_services_own_cron_wildcards_are_read_on_its_own_grammar() {
+        // 2024-02-29T12:00:00Z, a Thursday in a leap year.
+        let anchor = instant(1_709_208_000);
         // (case, an expression in the service's own dialect)
         let dialect: Vec<(&str, &str)> = vec![
             ("the last day of the month", "cron(0 16 L * ? *)"),
@@ -3684,14 +4217,21 @@ mod tests {
             ("the last weekday of the month", "cron(0 8 LW * ? *)"),
             ("the third Friday of the month", "cron(0 10 ? * 6#3 *)"),
             ("the last Friday of the month", "cron(0 10 ? * 6L *)"),
+            ("a step over the hours from the start of the day", "cron(0 /8 ? * SAT *)"),
         ];
         for (case, expression) in dialect {
-            let schedule = parse_rotation_rules(&schedule_rules(expression)).unwrap_or_else(
-                |refusal| panic!("case {case:?}: expected {expression} to be read, got {refusal}"),
-            );
+            let schedule = parse_rotation_rules(&schedule_rules(expression))
+                .unwrap_or_else(|refusal| {
+                    panic!("case {case:?}: expected {expression} to be read, got {refusal}")
+                })
+                .unwrap_or_else(|| {
+                    panic!("case {case:?}: expected {expression} to state a schedule")
+                });
+            let next = schedule.next_after(anchor);
             assert!(
-                schedule.is_none(),
-                "case {case:?}: expected no occurrence computed for {expression}"
+                next.is_some_and(|due| due > anchor),
+                "case {case:?}: expected {expression} to make a rotation due past the anchor, \
+                 got {next:?}"
             );
         }
 

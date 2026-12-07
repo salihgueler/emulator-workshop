@@ -3,12 +3,13 @@
 //! @op TransactGetItems
 //! IMPLEMENTED: reports one `ItemResponse` per `TransactItems` entry, in request order,
 //! each carrying the projected attributes of the stored item behind that `Get`'s `Key` —
-//! "if a requested item could not be retrieved, the corresponding ItemResponse object is
-//! Null, or if the requested item has no projected attributes, the corresponding
-//! ItemResponse object is an empty Map". An `ItemResponse` therefore carries an `Item` only
-//! where the get came to at least one projected pair: a key that holds no item and a
-//! projection that matched no location of the item it FOUND both report the empty
-//! `ItemResponse` ([`crate::state::item_response_item`]).
+//! "Each ItemResponse object contains a Map of the name-value pairs that are the projected
+//! attributes of the requested item [...] or if the requested item has no projected
+//! attributes, the corresponding ItemResponse object is an empty Map". Its OPTIONAL `Item`
+//! member is therefore decided by the PAIRS the read came to: a read that came to at least
+//! one pair reports them, and a read that came to none — a key that held no item, or a
+//! projection that named no location of the item it found — reports the `ItemResponse` with
+//! nothing in it ([`crate::state::item_response_item`]).
 //!
 //! The items are read against the SAME stored items `GetItem` reads, so a transactional
 //! read sees what any earlier write left. An unknown — or not yet `ACTIVE` — table is
@@ -250,6 +251,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let mut responses: Vec<ItemResponse> = Vec::with_capacity(input.transact_items.len());
         let mut keyed: std::collections::BTreeSet<(String, crate::state::ItemKey)> =
             std::collections::BTreeSet::new();
+        // Whether any two elements came to one item of one table, which is a rule about the
+        // TRANSACTION rather than about any one element: it is therefore decided BELOW,
+        // once every element has been resolved against the table it names, so a transaction
+        // that also names a table this region does not hold is refused for that table
+        // whichever element carries it.
+        let mut repeats_an_item = false;
         let mut ledger = crate::state::ReadLedger::default();
         // "The aggregate size of the items in the transaction cannot exceed 4 MB"
         // ([`crate::state::MAX_TRANSACTION_SIZE_BYTES`]), and "DynamoDB rejects the entire
@@ -269,8 +276,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         for (at, (requested, projected)) in
             input.transact_items.iter().zip(&projections).enumerate()
         {
-            let name = crate::state::resolve_table_name_in(&requested.get.table_name, &region)
-                .map_err(lift)?;
+            // A clause about a member of an element names that member's FULL path — the
+            // list, the element's 1-based position in it, the collection step into one
+            // element, the action it states and the leaf member — so a caller can find
+            // WHICH element of the transaction was refused. The frame is this plane's:
+            // a transaction reads the ITEMS of the tables its elements address, so an
+            // ARN-field refusal is that member's own constraint clause
+            // ([`crate::state::resolve_table_name_in_member_clause`]).
+            let name = crate::state::resolve_table_name_in_member_clause(
+                &format!(
+                    "{TRANSACT_ITEMS_MEMBER}.{}.member.{GET_MEMBER}.{}",
+                    at + 1,
+                    crate::state::TABLE_NAME_MEMBER_PATH
+                ),
+                &requested.get.table_name,
+                &region,
+            )
+            .map_err(lift)?;
             // A refusal about the value the `Key` carried is stated as the sentence it
             // is: this is a READ, and a read states a clause about a value it was handed
             // outside the `<N> validation error(s) detected: ` envelope
@@ -323,11 +345,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             let key = table
                 .key_of_transact_key_map(&requested.get.key)
                 .map_err(|refusal| refused_key(at, input.transact_items.len(), refusal))?;
-            if !keyed.insert((name.clone(), key.clone())) {
-                return Err(crate::scaffolded::Scaffolded::validation(
-                    crate::state::DUPLICATE_TRANSACT_ITEM_MESSAGE,
-                ));
-            }
+            repeats_an_item |= !keyed.insert((name.clone(), key.clone()));
             let item = table.items.get(&key).cloned();
             // What this `Get` contributes to the transaction's aggregate: the bytes the
             // item it found stores, and nothing for a key that held none.
@@ -340,8 +358,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             let size = item
                 .as_ref()
                 .map_or(0, |item| table.metered_item_size(item));
-            let units = crate::state::read_capacity_units(size, true)
-                * crate::state::TRANSACTIONAL_CAPACITY_FACTOR;
+            let units = crate::state::transactional_read_units(size);
             // One `Get` is one access of that item's key, charged the units this element
             // billed: attributed once the transaction is settled, because a transaction that
             // is refused served none of its reads ([`crate::state::contributor_insights`]).
@@ -355,20 +372,34 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // "ProjectionExpression - One or more attributes of the specified item to
             // retrieve from the table. [...] If no attribute names are specified, then
             // all attributes of the specified item are returned" (`Get`): what this
-            // element asked for of the item it found. What this element REPORTS is the
-            // `ItemResponse` object, which carries the projected pairs it came to and
-            // states both of the facts that leave it with none as the object with nothing
-            // in it — "if a requested item could not be retrieved, the corresponding
-            // ItemResponse object is Null, or if the requested item has no projected
+            // element asked for of the item it found. What the `ItemResponse` it reports
+            // carries is decided by the PAIRS the read came to: "Each ItemResponse object
+            // contains a Map of the name-value pairs that are the projected attributes of
+            // the requested item", and where "the requested item has no projected
             // attributes, the corresponding ItemResponse object is an empty Map"
-            // (`TransactGetItems$Responses`) — so the `Item` member is carried only where
-            // there is a pair to report ([`crate::state::item_response_item`]).
+            // (`TransactGetItems$Responses`) — so the optional member is there only for a
+            // read that came to at least one pair, and a key that held no item and a
+            // projection that named no location of the item it found both report the
+            // object with nothing in it ([`crate::state::item_response_item`]).
             responses.push(ItemResponse {
                 item: crate::state::item_response_item(crate::state::reported_item(
                     item,
                     projected.as_deref(),
                 )),
             });
+        }
+
+        // "Transaction requests cannot include multiple operations on one item": the rule is
+        // about the whole transaction, so it is answered only once every element has been
+        // resolved against the table it names — a transaction naming a table that is not
+        // there is refused for the missing table, whichever element names it, exactly as the
+        // single-item read of that table would be
+        // ([`crate::state::DUPLICATE_TRANSACT_ITEM_MESSAGE`]). Nothing has been debited yet,
+        // so a transaction refused here read nothing and consumed nothing.
+        if repeats_an_item {
+            return Err(crate::scaffolded::Scaffolded::validation(
+                crate::state::DUPLICATE_TRANSACT_ITEM_MESSAGE,
+            ));
         }
 
         // The aggregate the reads above came to, held to the documented transaction quota:
@@ -390,14 +421,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
 
         // "The entire transaction is rejected" when any part of it cannot be served, so
-        // every table is asked whether it covers its whole share BEFORE any of them is
-        // debited: a refused transaction leaves every budget where it was, exactly as a
-        // refused transactional WRITE does.
-        for (name, units) in &per_table {
+        // every table is asked whether it has capacity BEFORE any of them is debited: a
+        // refused transaction leaves every budget where it was, exactly as a refused
+        // transactional WRITE does.
+        for name in per_table.keys() {
             if let Err(throttle) = store
                 .active_table(&region, name, now)
                 .map_err(lift)?
-                .read_admits(*units, now)
+                .read_admits(now)
             {
                 record_key_activity(&*self.engine, &store, &region, &key_activity, true, now);
                 return Err(
@@ -432,6 +463,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
 /// The input member a projection travels in, which is what its refusals name.
 const PROJECTION_EXPRESSION: &str = "ProjectionExpression";
+
+/// The member list this operation's elements arrive in, as the request validator spells
+/// it in the paths it reports.
+const TRANSACT_ITEMS_MEMBER: &str = "transactItems";
+
+/// The action member one element of this operation states, as that same validator spells
+/// it: `TransactGetItem` models exactly one (`Get`), so every element's path names it.
+const GET_MEMBER: &str = "get";
 
 /// The key activity ONE `Get` of the transaction makes: the table it read, the contributor keys
 /// it addressed, and the units it billed ([`crate::state::contributor_insights`]).

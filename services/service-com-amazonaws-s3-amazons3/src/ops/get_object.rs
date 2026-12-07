@@ -439,13 +439,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the request fails with the HTTP status code 403 Forbidden (access denied)"
         // (`GetObjectRequest$ExpectedBucketOwner`), judged exactly as `HeadObject` and
         // `PutObject` judge it: this emulator serves one account, so the owner of every
-        // bucket it holds is that account. Answered ahead of the store, so a mismatched guard
-        // says nothing about what the bucket holds.
-        if input
-            .expected_bucket_owner
-            .as_deref()
-            .is_some_and(|expected| expected != ::engine::emulator_account_id())
-        {
+        // bucket it holds is that account. Compared only for a bucket this emulator holds, so
+        // a mismatched guard says nothing about what the bucket holds and a bucket that is not
+        // there is answered about its absence below.
+        if crate::service::authorization::names_another_bucket_owner(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
+            input.expected_bucket_owner.as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 crate::state::ACCESS_DENIED_CODE,
                 crate::state::ACCESS_DENIED_STATUS,
@@ -602,6 +602,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // refusals HTTP has for a span that cannot be served. A request naming BOTH named no
         // one span and was refused above, before any of this.
         //
+        // A `Range` is read at all only while the `If-Range` validator this read presented
+        // MATCHES the version it resolved ([`crate::state::range_applies`] carries that rule):
+        // a stale validator leaves the `Range` out of the request entirely, so the WHOLE object
+        // is served under 200 — rather than a slice a resuming client would stitch onto a
+        // prefix it no longer holds, and rather than the 416 the same range would earn if it
+        // applied.
+        //
         // The SPAN is resolved against the version the address resolved to and BEFORE
         // everything else this read is judged by — the key it presents, the conditions it
         // states, the state of the bytes — because that is the order S3 answers in: recorded
@@ -609,7 +616,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // encryption parameters that do not apply to it is the 416 for the span, not the 400
         // for the parameters.
         let total = object.body.len();
-        let span = match (input.part_number, input.range.as_deref()) {
+        let applied_range = input.range.as_deref().filter(|_| {
+            crate::state::range_applies(
+                crate::service::wire::if_range_as_sent(ctx.parts()).as_deref(),
+                &object.etag,
+                object.last_modified,
+            )
+        });
+        let span = match (input.part_number, applied_range) {
             (Some(part_number), _) => match object.part_span(part_number) {
                 Some(span) => Some(span),
                 None => {
@@ -807,6 +821,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The Object Lock state this read reports, rendered once off the version's own
         // record — see the three members below.
         let lock = object.reported_object_lock();
+
+        // The SSE-KMS encryption context this object's data key is bound to, reported on
+        // `x-amz-server-side-encryption-context` the way a HEAD of the same object reports
+        // it ([`super::head_object`]): `GetObjectOutput` declares no member for it
+        // (`smithy_query(query="operation",operation="GetObject")`), so it is recorded for
+        // the serializer to write
+        // ([`crate::service::wire::note_reported_encryption_context`]), and the two reads
+        // cannot disagree about the context the object's bytes were wrapped under.
+        crate::service::wire::note_reported_encryption_context(
+            crate::state::sse_kms::reported_encryption_context(
+                &input.bucket,
+                &input.key,
+                &object.encryption,
+            ),
+        );
 
         Ok(GetObjectOutput {
             // `Content-Length` is the length of the body actually being returned, which for

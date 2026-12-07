@@ -38,7 +38,12 @@
 //!   sends the calls of such a client — and for an API whose resource is named ONLY by its
 //!   endpoint, the address is part of the request. The destination is still this emulator's
 //!   own router; what the endpoint decides is the `Host` and the path the serving service
-//!   reads the addressing off.
+//!   reads the addressing off. An endpoint of the EXECUTION ENVIRONMENT's own loopback
+//!   interface is the one exception, and it is not dispatched at all: the request that
+//!   endpoint's protocol binds is handed back to the runtime
+//!   ([`AwsAccess::sandbox_request`]) for the server the RUN ITSELF is listening with to
+//!   answer, because that is where such an address leads inside a sandbox and nothing of
+//!   that request ever leaves it.
 //! * Only the services in [`APIS`] are reachable, and only the operations their own models
 //!   bind. A token that is not in that table is REFUSED rather than guessed at: the guest
 //!   is told the service is unknown, and nothing is sent.
@@ -94,12 +99,18 @@ const SESSION_TOKEN_HEADER: &str = "x-amz-security-token";
 
 /// The largest input document one call may carry.
 ///
-/// A HOST bound, well above any operation's own input limit and far below what a run's
-/// memory ceiling allows, so a guest cannot turn one invocation into an unbounded request.
-pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+/// A HOST bound, so a guest cannot turn one invocation into an unbounded request. It is far
+/// below what a run's memory ceiling allows and above the largest payload the operations
+/// this seam carries take: an object's own BYTES, which travel as the base64 a JSON document
+/// carries a blob in — a third larger than the bytes themselves — so a document carrying one
+/// part of a multipart upload at the smallest size Amazon S3 accepts for one ("each part
+/// must be at least 5 MB in size, except the last part", `UploadPart`) travels, and so does
+/// the whole of an object a managed transfer sends in one call.
+pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
-/// The largest answer one call may read back, for the same reason.
-pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// The largest answer one call may read back: the same bound in the other direction, because
+/// an object a call writes is an object a later call reads back whole.
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// How many calls one run may make.
 ///
@@ -149,6 +160,60 @@ pub struct Api {
     /// whose answers this seam reads some other way — Amazon S3, whose own client parses them
     /// ([`super::aws_s3`]).
     pub answer_model: Option<&'static super::blob_members::ServiceModel>,
+}
+
+/// Which GENERATION of the AWS SDK the runtime a run happens in bundles.
+///
+/// A managed runtime ships the AWS SDK on its own import path, pinned to the release that
+/// runtime was built with, and an SDK's own generation decides WHICH WIRE its client of a
+/// service speaks: for a service that publishes one API over two of them, a client released
+/// before the move speaks the older wire and goes on being answered there. So this is a fact
+/// about the RUNTIME and not about the called service, which is why it travels on the seam
+/// ([`AwsAccess::bundling`]) rather than in the table of services above.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BundledSdk {
+    /// The current generation: every service is called on the wire its own model declares.
+    #[default]
+    Current,
+    /// A generation released before the AWS SDKs moved the services that had published an AWS
+    /// Query API onto an AWS JSON protocol. Its client of such a service speaks that API's
+    /// form-encoded AWS Query surface — the one those services kept for exactly these clients,
+    /// which is what the query-compatible modifier on their models records — and every other
+    /// service is called on the wire its own model declares.
+    BeforeTheQueryApisMovedToJson,
+}
+
+impl BundledSdk {
+    /// The wire a call to `api` travels on for a run whose runtime bundles this SDK.
+    ///
+    /// The MODEL decides which services have two wires rather than a list of names here: a
+    /// service whose model declares an AWS JSON protocol and carries the query-compatible
+    /// modifier is one that published an AWS Query API first and kept serving it, which is
+    /// exactly the service an SDK of the older generation reaches there.
+    fn wire(self, api: &Api) -> Wire {
+        match (self, &api.protocol) {
+            (
+                Self::BeforeTheQueryApisMovedToJson,
+                Protocol::AwsJson {
+                    query_compatible: true,
+                    ..
+                },
+            ) => Wire::AwsQuery,
+            _ => Wire::AsTheModelDeclares,
+        }
+    }
+}
+
+/// WHICH wire one call travels on, once the SDK generation and the called service are both
+/// known ([`BundledSdk::wire`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wire {
+    /// The protocol the called service's own model declares, which is what every current
+    /// client speaks.
+    AsTheModelDeclares,
+    /// The AWS Query surface of an API published over two wires: a form-encoded `Action`
+    /// answered with an XML document ([`super::query_wire`]).
+    AwsQuery,
 }
 
 /// How a request to one service is bound to HTTP, which its model's protocol trait decides.
@@ -245,6 +310,22 @@ impl Api {
             | Protocol::CloudFormationQuery
             | Protocol::Ec2Query => "application/json".to_string(),
         }
+    }
+}
+
+impl Protocol {
+    /// Whether an answer of this protocol is a document this runtime BUILT out of the output
+    /// members an SDK CLIENT of this crate reported ([`super::sdk_call`]), rather than the body
+    /// the service answered as its protocol wrote it.
+    ///
+    /// A built document is keyed by the output's own member names and states every member in
+    /// the form a JSON body carries one, WHEREVER the wire bound that member, because the
+    /// client has already read the answer's headers and XML into its output — which is what
+    /// decides where such an answer's instants sit
+    /// ([`super::blob_members::AnswerPlan::built_answer_paths`]). The two JSON protocols are
+    /// the ones whose answer this seam reads off the wire itself.
+    fn answer_is_built_here(&self) -> bool {
+        !matches!(self, Self::AwsJson { .. } | Self::RestJson(_))
     }
 }
 
@@ -1291,6 +1372,29 @@ pub const APIS: &[Api] = &[
         },
         answer_model: Some(&ECS_ANSWERS),
     },
+    // `services/service-com-amazonaws-fsx-awssimbaapiservice-v20180301/smithy-model/
+    // com-amazonaws-fsx-awssimbaapiservice-v20180301.json`: awsJson1_1, sigv4Name `fsx`,
+    // endpointPrefix `fsx`, sdkId `FSx`, service shape `AWSSimbaAPIService_v20180301`.
+    //
+    // THE SHARED FILE SYSTEM a workload reads and writes is this service's, and administering
+    // it is scheduled work rather than interactive: a handler takes the point-in-time snapshot
+    // of a volume and the user-initiated backup of a file system a retention schedule calls for
+    // (`CreateSnapshot`, `CreateBackup`), reads what the account holds and what state it is in
+    // (`DescribeFileSystems`, `DescribeVolumes`, `DescribeSnapshots`, `DescribeBackups`) and
+    // tags what it created (`TagResource`) — so a handler that cannot reach this service can
+    // neither protect the data nor report on it.
+    Api {
+        sdk_token: "fsx",
+        signing_name: "fsx",
+        endpoint_prefix: "fsx",
+        model: Some(FSX_MODEL),
+        protocol: Protocol::AwsJson {
+            target_prefix: "AWSSimbaAPIService_v20180301",
+            json_version: "1.1",
+            query_compatible: false,
+        },
+        answer_model: Some(&FSX_ANSWERS),
+    },
 ];
 
 /// Whether `named` and `asked` name the ONE service.
@@ -1537,6 +1641,10 @@ pub(super) const ECS_MODEL: &str = include_str!(
     "../../../../service-com-amazonaws-ecs-amazonec2containerservicev20141113/smithy-model/\
      com-amazonaws-ecs-amazonec2containerservicev20141113.json"
 );
+pub(super) const FSX_MODEL: &str = include_str!(
+    "../../../../service-com-amazonaws-fsx-awssimbaapiservice-v20180301/smithy-model/\
+     com-amazonaws-fsx-awssimbaapiservice-v20180301.json"
+);
 /// THIS service's own model, read the same way as every other entry's: a call a handler makes
 /// to Lambda is bound by the model this crate is generated from, so the surface a running
 /// function reaches is the surface this emulator serves.
@@ -1723,6 +1831,10 @@ static ECR_ANSWERS: super::blob_members::ServiceModel = super::blob_members::Ser
 };
 static ECS_ANSWERS: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
     source: ECS_MODEL,
+    plan: ::std::sync::OnceLock::new(),
+};
+static FSX_ANSWERS: super::blob_members::ServiceModel = super::blob_members::ServiceModel {
+    source: FSX_MODEL,
     plan: ::std::sync::OnceLock::new(),
 };
 
@@ -2082,6 +2194,11 @@ pub struct AwsAccess {
     /// STREAM SOCKET the handler opens itself ([`super::guest_socket`]). `None` where this
     /// emulator vends no such records, and then no address answers at all.
     dialable: Option<DialablePlanes>,
+    /// The name servers this emulator's public hosted zones are DELEGATED to, for a query the
+    /// handler carries to one of them itself ([`super::guest_socket`]) and for the name service
+    /// that resolves the published host ([`super::guest_resolver`]). `None` where this emulator
+    /// vends no such records, and then no published delegation resolves or answers anywhere.
+    authoritative_dns: Option<::service_common::authoritative_dns::AuthoritativeDnsPlane>,
     /// The VPC the function this invocation runs is ATTACHED to
     /// ([`super::vpc_network`]): the private address its traffic leaves from and the addresses
     /// it reaches there. `None` for a function attached to no VPC, which then has no route to
@@ -2101,6 +2218,20 @@ pub struct AwsAccess {
     /// extensions registered in it. `None` for a seam built for no invocation of a function,
     /// where that interface has no environment to answer from.
     sandbox: Option<super::runtime_api::Sandbox>,
+    /// What decides whether a call of this seam LEAVES the network the run happens in — the
+    /// policies of the VPC endpoints a machine's traffic travels through, say
+    /// ([`::service_common::vpc_endpoint_calls`]). `None` for a run with no such control in
+    /// force on it, whose calls are decided by the called service alone.
+    egress: Option<::std::sync::Arc<dyn ::service_common::vpc_endpoint_calls::CallEgress>>,
+    /// WHERE the SQL a Spark program of this run submits is planned and run
+    /// ([`::service_common::spark_runtime::SessionSql`]): the engine the service that submitted
+    /// the program holds, over the catalog the statement's names resolve in and the data behind
+    /// them. `None` for a run that was given no engine — every run that is no Spark program's —
+    /// whose statements are answered by nothing rather than by an engine holding no catalog.
+    session_sql: Option<::std::sync::Arc<dyn ::service_common::spark_runtime::SessionSql>>,
+    /// The GENERATION of the AWS SDK the runtime this run happens in bundles, which decides
+    /// which WIRE a call of it travels on ([`BundledSdk`]).
+    sdk: BundledSdk,
 }
 
 impl AwsAccess {
@@ -2117,11 +2248,70 @@ impl AwsAccess {
             trace_header: None,
             published: None,
             dialable: None,
+            authoritative_dns: None,
             attachment: None,
             endpoint: None,
             client_endpoint: None,
             sandbox: None,
+            egress: None,
+            session_sql: None,
+            sdk: BundledSdk::default(),
         })
+    }
+
+    /// The same access, for a run whose runtime bundles the AWS SDK generation `sdk` — which is
+    /// what decides the WIRE each of its calls travels on ([`BundledSdk`]).
+    ///
+    /// A seam built without one is a run of the current generation, which is what every
+    /// managed runtime shipping a current SDK gives its code.
+    #[must_use]
+    pub fn bundling(mut self, sdk: BundledSdk) -> Self {
+        self.sdk = sdk;
+        self
+    }
+
+    /// The AWS SDK generation this run's runtime bundles.
+    #[must_use]
+    pub fn bundled_sdk(&self) -> BundledSdk {
+        self.sdk
+    }
+
+    /// The same access, with `engine` planning and running the SQL a Spark program of this run
+    /// submits — the engine of the service that submitted it, over its own catalog.
+    ///
+    /// `None` leaves a statement answered by nothing, which is the position every run that
+    /// submits no Spark program is in.
+    #[must_use]
+    pub fn running_statements_on(
+        mut self,
+        engine: Option<::std::sync::Arc<dyn ::service_common::spark_runtime::SessionSql>>,
+    ) -> Self {
+        self.session_sql = engine;
+        self
+    }
+
+    /// The engine the SQL a Spark program of this run submits is planned and run by, where it
+    /// was given one.
+    #[must_use]
+    pub fn session_sql(
+        &self,
+    ) -> Option<&::std::sync::Arc<dyn ::service_common::spark_runtime::SessionSql>> {
+        self.session_sql.as_ref()
+    }
+
+    /// The same access, with `egress` deciding whether a call of it leaves the network the run
+    /// happens in: a call that network does not carry is answered the refusal the called
+    /// service answers it with, and nothing is dispatched for it.
+    ///
+    /// `None` leaves every call to the called service's own decision, which is the position a
+    /// run outside any such network is in.
+    #[must_use]
+    pub fn leaving_through(
+        mut self,
+        egress: Option<::std::sync::Arc<dyn ::service_common::vpc_endpoint_calls::CallEgress>>,
+    ) -> Self {
+        self.egress = egress;
+        self
     }
 
     /// The same access, inside the execution environment `sandbox` holds the state of — the
@@ -2206,6 +2396,42 @@ impl AwsAccess {
     #[must_use]
     pub fn dialing(&self) -> Option<DialablePlanes> {
         self.dialable.clone()
+    }
+
+    /// The API ENDPOINT of this emulator as this execution environment serves it, for the same
+    /// seam: what answers a connection a client library the deployment package SHIPS opens to
+    /// a service's own endpoint host ([`super::guest_service_endpoint`]).
+    ///
+    /// Built from the callback every call of this seam is dispatched through, so a request
+    /// read off such a connection reaches the same router a call made through this seam does.
+    #[must_use]
+    pub fn api_endpoint(&self) -> super::guest_service_endpoint::ApiEndpoint {
+        super::guest_service_endpoint::ApiEndpoint::new(self.callback.clone())
+    }
+
+    /// The same access, reaching the name servers the public hosted zones of this account are
+    /// delegated to against `served` — the records the service that published that delegation
+    /// wrote ([`::service_common::authoritative_dns`]).
+    ///
+    /// `None` leaves every published name-server host resolving nowhere, which is the position
+    /// every such host was in before a service recorded the DNS it answers for them.
+    #[must_use]
+    pub fn asking_the_authoritative_dns(
+        mut self,
+        served: Option<::service_common::authoritative_dns::AuthoritativeDnsPlane>,
+    ) -> Self {
+        self.authoritative_dns = served;
+        self
+    }
+
+    /// The records a DNS query a handler carries itself is answered out of, and the ones the
+    /// published name-server hosts are resolved against, for the seams that do both
+    /// ([`super::guest_socket`], [`super::guest_resolver`]).
+    #[must_use]
+    pub fn authoritative_dns(
+        &self,
+    ) -> Option<::service_common::authoritative_dns::AuthoritativeDnsPlane> {
+        self.authoritative_dns.clone()
     }
 
     /// The same access, with the function ATTACHED to the VPC `attachment` describes — the
@@ -2332,24 +2558,7 @@ impl AwsAccess {
         body: &str,
         within: Duration,
     ) -> Result<Answer, Refusal> {
-        let Some(api) = api_for(service) else {
-            return Err(Refusal::UnknownService);
-        };
-        if !well_formed_operation(operation) {
-            return Err(Refusal::UnknownOperation);
-        }
-        // WHICH operation of that service the name names, under the spelling its own model
-        // gives it ([`super::sdk_model::operation_named`]): the name arrives from an SDK
-        // CLIENT, which derived it from the method the handler called, so a name whose
-        // operation carries an acronym arrives cased as that SDK's naming rule cased it and
-        // not as the service spells it. The model's spelling is what the request carries, and
-        // a name that service's model declares no operation of is one it does not have.
-        let named = super::sdk_model::operation_named(api.sdk_token, operation);
-        let operation = match &named {
-            super::sdk_model::Named::Operation(modelled) => modelled.as_str(),
-            super::sdk_model::Named::Unbound => return Err(Refusal::UnknownOperation),
-            super::sdk_model::Named::Unheld => operation,
-        };
+        let (api, operation) = addressed(service, operation)?;
         if body.len() > MAX_REQUEST_BYTES {
             return Err(Refusal::RequestTooLarge);
         }
@@ -2358,25 +2567,142 @@ impl AwsAccess {
         } else {
             &self.region
         };
-        // Every AWS SDK client generates a value for an input member the service's model marks
-        // as an idempotency token when the caller left it out, and sends it with the request
-        // (`super::idempotency_token`) — so this seam, which is the lower half of every SDK
-        // this runtime supplies, fills one here, before the request is built and signed.
-        let filled = super::idempotency_token::filled(api.sdk_token, operation, body);
-        let body = filled.as_deref().unwrap_or(body);
-        match ::tokio::time::timeout(within, self.dispatched(api, region, operation, body)).await
+        // Whether the NETWORK the run happens in carries this call at all: a control the
+        // account wrote on that network — the policy of a VPC endpoint the traffic travels
+        // through — is decided before anything is dispatched, and a call it does not carry is
+        // answered the refusal the called service answers it with. The decision is the one
+        // reading of such a document this workspace holds, handed what the request itself says.
+        if let Some(refused) = self.egress.as_ref().and_then(|egress| {
+            egress.refusal(api.signing_name, &operation, region, body)
+        }) {
+            return Ok(refusal_answered(&refused));
+        }
+        let body = as_the_client_sends(api, &operation, body);
+        match ::tokio::time::timeout(
+            within,
+            self.dispatched(api, region, &operation, &body),
+        )
+        .await
         {
-            Ok(answer) => answer,
+            // WHERE the answer carries an INSTANT: a JSON protocol carries a timestamp as the
+            // seconds since the epoch, and the SDK the guest calls hands the caller its own
+            // language's instant for one, so the host says which of the answer's values those
+            // are ([`super::blob_members`]). Read HERE, after the dispatch, so every protocol
+            // this seam reaches is served by one reading: a service whose answer is built from
+            // the output members its own client reported ([`super::sdk_call`]) states its
+            // instants in the same form a JSON body carries them in.
+            Ok(Ok(answer)) => Ok(Answer {
+                instants: answer_instants(api, &operation, &answer).await,
+                ..answer
+            }),
+            Ok(refused) => refused,
             Err(_elapsed) => Err(Refusal::TimedOut),
         }
     }
+
+    /// The REQUEST one call travels as, for a call the handler addressed AT THE EXECUTION
+    /// ENVIRONMENT ITSELF: the SDK client was built with an endpoint of the sandbox's own
+    /// loopback interface, where a server the run started holds the port, so the request is
+    /// carried to that server inside the sandbox rather than dispatched anywhere.
+    ///
+    /// Nothing is sent here and nothing is addressed anywhere else: what comes back is the
+    /// request the called service's own protocol binds — its method, its target, its headers
+    /// and its bytes — for the runtime to hand to the server the run itself is listening with
+    /// ([`Self::sandbox_answer`] reads what that server wrote). The client-side work every SDK
+    /// does to an input document is done first, exactly as it is for a dispatched call, so the
+    /// server reads the request the SDK would have sent it.
+    ///
+    /// It is signed as the identity the call is made with — the credentials the client was
+    /// built with, or the session the invocation was given — and left UNSIGNED for a run that
+    /// has no identity of its own: nothing authenticates a request that never leaves the
+    /// execution environment, and this emulator's own credential is never put where guest code
+    /// reads it.
+    pub fn sandbox_request(
+        &self,
+        service: &str,
+        operation: &str,
+        region: &str,
+        body: &str,
+    ) -> Result<SandboxRequest, Refusal> {
+        let (api, operation) = addressed(service, operation)?;
+        if body.len() > MAX_REQUEST_BYTES {
+            return Err(Refusal::RequestTooLarge);
+        }
+        let region = if well_formed_region(region) {
+            region
+        } else {
+            &self.region
+        };
+        let body = as_the_client_sends(api, &operation, body);
+        let built = self.block(built(
+            &self.callback,
+            api,
+            region,
+            &operation,
+            &body,
+            Caller {
+                identity: self.identity.as_ref(),
+                trace_header: self.trace_header.as_deref(),
+                addressed_at: self.client_endpoint.as_ref(),
+                wire: self.sdk.wire(api),
+                unidentified: Unidentified::Unsigned,
+            },
+        ));
+        match built {
+            Ok(request) => Ok(SandboxRequest::of(&request)),
+            Err(Sent::TooLarge) => Err(Refusal::ResponseTooLarge),
+            Err(Sent::NotMade(detail)) => Err(Refusal::NotMade(detail)),
+        }
+    }
+
+    /// The ANSWER one such call reads back: what the server the RUN itself is listening with
+    /// wrote, read the way the called service's own protocol states an answer.
+    ///
+    /// The status, the headers and the bytes are that server's own — nothing of them is
+    /// synthesised here — and what this adds is the reading every answer of this seam gets:
+    /// where the protocol bound each output member, which of the answer's values carry bytes
+    /// or an instant, and which error shape a refusal named.
+    pub fn sandbox_answer(
+        &self,
+        service: &str,
+        operation: &str,
+        status: u16,
+        headers: Vec<(String, String)>,
+        payload: &[u8],
+    ) -> Result<Answer, Refusal> {
+        let (api, operation) = addressed(service, operation)?;
+        let carried = Carried::of(headers);
+        let read = self.block(async {
+            let answer = read(
+                api,
+                &operation,
+                self.sdk.wire(api),
+                status,
+                &carried,
+                payload,
+            )
+            .await?;
+            Ok(Answer {
+                instants: answer_instants(api, &operation, &answer).await,
+                ..answer
+            })
+        });
+        match read {
+            Ok(answer) => Ok(answer),
+            Err(Sent::TooLarge) => Err(Refusal::ResponseTooLarge),
+            Err(Sent::NotMade(detail)) => Err(Refusal::NotMade(detail)),
+        }
+    }
+
     /// Mint the AUTHENTICATION TOKEN a handler presents to a database endpoint that serves
     /// IAM database authentication, for `user` on `host`:`port`.
     ///
     /// Not a call: the SDKs build this token in the client
     /// ([`super::db_auth_token`]), so nothing is dispatched and no service answers. It is
     /// here beside [`call`](Self::call) because the credential it is signed with is the one
-    /// this seam holds, and because the guest reaches both the same way.
+    /// this seam holds — the identity a call of this seam is signed as, so the token's
+    /// credential scope names the very key the run was given — and because the guest reaches
+    /// both the same way.
     ///
     /// `region` is the Region the SDK client the guest built names, honoured when it is a
     /// Region name at all and otherwise replaced by the invocation's own — the same reading
@@ -2396,6 +2722,7 @@ impl AwsAccess {
         };
         self.block(super::db_auth_token::db_auth_token(
                 &self.callback,
+                self.identity.as_ref(),
                 host,
                 port,
                 user,
@@ -2424,6 +2751,8 @@ impl AwsAccess {
                         identity: self.identity.as_ref(),
                         trace_header: self.trace_header.as_deref(),
                         addressed_at: self.client_endpoint.as_ref(),
+                        wire: self.sdk.wire(api),
+                        unidentified: Unidentified::HostCredential,
                     },
                 )
                 .await
@@ -2717,6 +3046,15 @@ pub struct Answer {
     /// of its bytes, and the SDK the guest calls hands over the BYTES, so a handler reads
     /// bytes where it reads bytes on a managed runtime. Empty for an answer carrying none.
     pub blobs: Vec<::serde_json::Value>,
+    /// WHERE in [`Self::body`] the answer carries an INSTANT: one path per value the called
+    /// operation's own model types as a `timestamp` ([`super::blob_members`]), in the same form
+    /// [`Self::blobs`] takes.
+    ///
+    /// A JSON protocol carries a timestamp as the seconds since the epoch, and the SDK the
+    /// guest calls hands the caller its language's own instant for one — a `Date` in JavaScript
+    /// — so a handler reads an instant where it reads one on a managed runtime. Empty for an
+    /// answer carrying none, and for every refusal.
+    pub instants: Vec<::serde_json::Value>,
     /// The member a REST-bound answer binds to the WHOLE body whose shape is a blob the model
     /// does NOT mark `@streaming`, as the base64 of the body's own bytes.
     ///
@@ -2726,6 +3064,113 @@ pub struct Answer {
     /// output whose payload shape is a blob in a streaming body ([`super::aws_sdk_guest`]).
     /// Empty for an answer binding none — which is every answer of an AWS JSON service.
     pub payload_blobs: Vec<String>,
+}
+
+/// The answer a call the NETWORK did not carry is reported with: the called service's own
+/// status, code and sentence, in the two members the SDK the guest calls reads a refusal's code
+/// and message from.
+///
+/// It is an ANSWER rather than a [`Refusal`]: the call was refused by a policy in force on it,
+/// which is the service's own HTTP answer to the request — so the guest's SDK raises the class
+/// that code names, exactly as it does for a refusal the service itself worded. Nothing was
+/// dispatched, so no request id is reported and no member of any output shape is.
+fn refusal_answered(refused: &::service_common::vpc_endpoint_calls::RefusedCall) -> Answer {
+    let document = ::serde_json::json!({
+        "__type": refused.code,
+        "message": refused.message,
+    });
+    Answer {
+        status: refused.status,
+        body: document.to_string(),
+        error_type: Some(refused.code.clone()),
+        query_error_code: None,
+        request_id: None,
+        error_members: ::std::collections::BTreeMap::new(),
+        streams: Vec::new(),
+        blobs: Vec::new(),
+        instants: Vec::new(),
+        payload_blobs: Vec::new(),
+    }
+}
+
+/// WHICH reachable service and operation one call addresses, under the spelling the called
+/// service's own model gives the operation ([`super::sdk_model::operation_named`]).
+///
+/// The name arrives from an SDK CLIENT, which derived it from the method the handler called, so
+/// a name whose operation carries an acronym arrives cased as that SDK's naming rule cased it
+/// and not as the service spells it. The model's spelling is what the request carries, and a
+/// name that service's model declares no operation of is one it does not have.
+fn addressed(service: &str, operation: &str) -> Result<(&'static Api, String), Refusal> {
+    let Some(api) = api_for(service) else {
+        return Err(Refusal::UnknownService);
+    };
+    if !well_formed_operation(operation) {
+        return Err(Refusal::UnknownOperation);
+    }
+    match super::sdk_model::operation_named(api.sdk_token, operation) {
+        super::sdk_model::Named::Operation(modelled) => Ok((api, modelled)),
+        super::sdk_model::Named::Unbound => Err(Refusal::UnknownOperation),
+        super::sdk_model::Named::Unheld => Ok((api, operation.to_string())),
+    }
+}
+
+/// The input document as the SDK CLIENT sends it, which is not always the document the caller
+/// handed it.
+///
+/// Every AWS SDK client generates a value for an input member the service's model marks as an
+/// idempotency token when the caller left it out, and sends it with the request
+/// (`super::idempotency_token`) — so this seam, which is the lower half of every SDK this
+/// runtime supplies, fills one here, before the request is built and signed. And every client
+/// puts a TIMESTAMP a caller handed it in the form the called protocol carries one in, whatever
+/// form the caller had it in (`super::sdk_timestamps`) — the other half of what the client,
+/// rather than the service, does to an input document.
+fn as_the_client_sends(api: &Api, operation: &str, body: &str) -> String {
+    let filled = super::idempotency_token::filled(api.sdk_token, operation, body);
+    let body = filled.as_deref().unwrap_or(body);
+    let in_form = super::sdk_timestamps::in_protocol_form(api.sdk_token, operation, body);
+    in_form.unwrap_or_else(|| body.to_string())
+}
+
+/// ONE request a call addressed at the execution environment ITSELF travels as
+/// ([`AwsAccess::sandbox_request`]): what the runtime hands to the server the run is listening
+/// with, as that server reads a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxRequest {
+    /// The method the called operation is bound to.
+    pub method: String,
+    /// The request target: the path the operation's binding names under the base path the
+    /// client's endpoint carries, with the query where the binding puts one there.
+    pub target: String,
+    /// The headers the request carries, in the order they were put on it.
+    pub headers: Vec<(String, String)>,
+    /// The bytes of its body.
+    pub body: Vec<u8>,
+}
+
+impl SandboxRequest {
+    /// What `request` travels as. The authority it was addressed at travels in its `host`
+    /// header, as it does on the wire, so nothing of the address is lost by carrying the
+    /// target alone.
+    fn of(request: &::http::Request<Vec<u8>>) -> Self {
+        Self {
+            method: request.method().as_str().to_string(),
+            target: request
+                .uri()
+                .path_and_query()
+                .map_or_else(|| "/".to_string(), ToString::to_string),
+            headers: request
+                .headers()
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_string(),
+                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                    )
+                })
+                .collect(),
+            body: request.body().clone(),
+        }
+    }
 }
 
 /// What the CALLER of one dispatch brings to it, beside the operation and the input document:
@@ -2743,6 +3188,27 @@ struct Caller<'a> {
     /// The endpoint the request is addressed at, or `None` to address it at the called
     /// service's own regional endpoint ([`ClientEndpoint`]).
     addressed_at: Option<&'a ClientEndpoint>,
+    /// The WIRE the request travels on, which the SDK generation the run's runtime bundles
+    /// decides ([`BundledSdk::wire`]).
+    wire: Wire,
+    /// What the request is signed with where the run was given NO identity of its own.
+    unidentified: Unidentified,
+}
+
+/// What a request is signed with where the run was given no identity of its own — no session
+/// of the function's execution role was minted, so there is no credential of the CALLER's to
+/// sign as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unidentified {
+    /// The credential the framework hands this emulator's handlers, which is what every
+    /// in-process dispatch presents: the request is carried to this emulator's own router and
+    /// nothing outside this process reads it.
+    HostCredential,
+    /// Nothing — the request travels unsigned. A request carried to a server the RUN ITSELF
+    /// holds is read by guest code, which this emulator's own credential is never put in front
+    /// of; nothing authenticates such a request either, because it never leaves the execution
+    /// environment.
+    Unsigned,
 }
 
 /// Build, sign and dispatch one request, and read the answer back.
@@ -2770,7 +3236,8 @@ enum Sent {
     NotMade(String),
 }
 
-/// The dispatch itself.
+/// The dispatch itself: the request the called service's own protocol binds, carried to this
+/// emulator's router, and the answer read back off what it served.
 async fn sent(
     callback: &EmbeddedEmulator,
     api: &Api,
@@ -2779,10 +3246,51 @@ async fn sent(
     body: &str,
     caller: Caller<'_>,
 ) -> Result<Answer, Sent> {
+    let wire = caller.wire;
+    let request = built(callback, api, region, operation, body, caller).await?;
+    let (parts, body) = request.into_parts();
+    let request = ::http::Request::from_parts(
+        parts,
+        ::aws_smithy_types::body::SdkBody::from(::bytes::Bytes::from(body)),
+    );
+    let request = ::aws_smithy_runtime_api::http::Request::try_from(request)
+        .map_err(|error| Sent::NotMade(error.to_string()))?;
+    let response = ::aws_smithy_runtime_api::client::http::HttpConnector::call(
+        &callback.http_connector(),
+        request,
+    )
+    .await
+    .map_err(|error| Sent::NotMade(error.to_string()))?;
+    let status = response.status().as_u16();
+    let carried = Carried::of(
+        response
+            .headers()
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string())),
+    );
+    let payload = response.body().bytes().ok_or_else(|| {
+        Sent::NotMade("the in-process answer carried a streaming body".to_string())
+    })?;
+    read(api, operation, wire, status, &carried, payload).await
+}
+
+/// The REQUEST one call travels as: bound the way the called service's own protocol binds it,
+/// addressed where the SDK client it was made through addresses it, and signed as the identity
+/// the call is made with.
+async fn built(
+    callback: &EmbeddedEmulator,
+    api: &Api,
+    region: &str,
+    operation: &str,
+    body: &str,
+    caller: Caller<'_>,
+) -> Result<::http::Request<Vec<u8>>, Sent> {
     let Caller {
         identity,
         trace_header,
         addressed_at,
+        wire,
+        unidentified,
     } = caller;
     // WHERE the request is addressed: the endpoint the SDK client was configured with, where
     // it was built with one, and otherwise the called service's own regional endpoint
@@ -2797,12 +3305,34 @@ async fn sent(
     if let Some(trace) = trace_header {
         builder = builder.header(super::trace_context::TRACE_HEADER, trace);
     }
-    let sent_body = match &api.protocol {
-        Protocol::AwsJson {
-            target_prefix,
-            query_compatible,
-            ..
-        } => {
+    let sent_body = match (wire, &api.protocol) {
+        // The AWS QUERY surface of an API published over two wires: the operation travels as
+        // the `Action` field of a form-encoded body with the input laid out in the fields
+        // beside it, and the answer is an XML document ([`super::query_wire`]). It is the SDK
+        // GENERATION this run's runtime bundles that puts the call here, so nothing of the
+        // service's own table above changes.
+        (Wire::AwsQuery, _) => {
+            let input = ::serde_json::from_str::<::serde_json::Value>(body)
+                .unwrap_or(::serde_json::Value::Null);
+            let laid_out = super::query_wire::bound(api.sdk_token, operation, &input)
+                .map_err(Sent::NotMade)?;
+            builder = builder
+                .method("POST")
+                .uri(format!("https://{host}{base_path}/"))
+                .header(
+                    "content-type",
+                    ::service_common::query_wire_form::QUERY_CONTENT_TYPE,
+                );
+            laid_out
+        }
+        (
+            Wire::AsTheModelDeclares,
+            Protocol::AwsJson {
+                target_prefix,
+                query_compatible,
+                ..
+            },
+        ) => {
             builder = builder
                 .method("POST")
                 .uri(format!("https://{host}{base_path}/"))
@@ -2816,7 +3346,7 @@ async fn sent(
             }
             body.as_bytes().to_vec()
         }
-        Protocol::RestJson(rest) => {
+        (Wire::AsTheModelDeclares, Protocol::RestJson(rest)) => {
             // The input document the guest sent is keyed by the operation's own member
             // names; where each belongs on the wire is that service's model's to say.
             let input = ::serde_json::from_str::<::serde_json::Value>(body)
@@ -2837,15 +3367,18 @@ async fn sent(
         // CloudFront's by the one [`super::aws_cloudfront`] holds and Amazon SNS's by the one
         // [`super::aws_sns`] holds, which is where a call to each is dispatched
         // ([`AwsAccess::dispatched`]): no request to them is built here.
-        Protocol::S3Rest
-        | Protocol::CloudFrontRest
-        | Protocol::SesQuery
-        | Protocol::SnsQuery
-        | Protocol::StsQuery
-        | Protocol::IamQuery
-        | Protocol::RdsQuery
-        | Protocol::CloudFormationQuery
-        | Protocol::Ec2Query => {
+        (
+            Wire::AsTheModelDeclares,
+            Protocol::S3Rest
+            | Protocol::CloudFrontRest
+            | Protocol::SesQuery
+            | Protocol::SnsQuery
+            | Protocol::StsQuery
+            | Protocol::IamQuery
+            | Protocol::RdsQuery
+            | Protocol::CloudFormationQuery
+            | Protocol::Ec2Query,
+        ) => {
             return Err(Sent::NotMade(format!(
                 "{} binds its requests with its own protocol rather than with a JSON one",
                 api.sdk_token
@@ -2855,24 +3388,28 @@ async fn sent(
     let mut request = builder
         .body(sent_body)
         .map_err(|error| Sent::NotMade(error.to_string()))?;
-    signed(&mut request, api.signing_name, region, callback, identity)
-        .await
-        .map_err(Sent::NotMade)?;
-    let (parts, body) = request.into_parts();
-    let request = ::http::Request::from_parts(
-        parts,
-        ::aws_smithy_types::body::SdkBody::from(::bytes::Bytes::from(body)),
-    );
-    let request = ::aws_smithy_runtime_api::http::Request::try_from(request)
-        .map_err(|error| Sent::NotMade(error.to_string()))?;
-    let response = ::aws_smithy_runtime_api::client::http::HttpConnector::call(
-        &callback.http_connector(),
-        request,
-    )
-    .await
-    .map_err(|error| Sent::NotMade(error.to_string()))?;
-    let status = response.status().as_u16();
-    let header = |name: &str| response.headers().get(name).map(|value| value.to_string());
+    // SIGNED as the identity the call is made with. A request the run was given no identity for
+    // is signed with the credential the framework hands this emulator's handlers only where
+    // nothing of the request is read by guest code ([`Unidentified`]).
+    if identity.is_some() || matches!(unidentified, Unidentified::HostCredential) {
+        signed(&mut request, api.signing_name, region, callback, identity)
+            .await
+            .map_err(Sent::NotMade)?;
+    }
+    Ok(request)
+}
+
+/// The ANSWER one call reads back: the status, the headers and the bytes whatever served the
+/// request answered with, read the way the called service's own protocol states an answer.
+async fn read(
+    api: &Api,
+    operation: &str,
+    wire: Wire,
+    status: u16,
+    carried_headers: &Carried,
+    payload: &[u8],
+) -> Result<Answer, Sent> {
+    let header = |name: &str| carried_headers.header(name);
     let error_type = header(ERROR_TYPE_HEADER);
     // `<code>;<fault>`: the code is the part a client reports, and the fault is the one the
     // status already says, so only the code is read back.
@@ -2881,23 +3418,56 @@ async fn sent(
         (!code.is_empty()).then(|| code.to_string())
     });
     let request_id = header(REQUEST_ID_HEADER);
-    let payload = response.body().bytes().ok_or_else(|| {
-        Sent::NotMade("the in-process answer carried a streaming body".to_string())
-    })?;
     if payload.len() > MAX_RESPONSE_BYTES {
         return Err(Sent::TooLarge);
     }
     let answered = String::from_utf8_lossy(payload).into_owned();
+    // The refusal an AWS QUERY answer carries, for a call that travelled that wire and was
+    // refused: that wire names the class in its own XML document rather than in the headers an
+    // AWS JSON answer carries it in, so this is where such a refusal's code and message come
+    // from ([`super::query_wire`]).
+    let refused_on_the_query_wire = match (wire, (200..300).contains(&status)) {
+        (Wire::AwsQuery, false) => super::query_wire::refusal(&answered),
+        _ => None,
+    };
+    // The class an SDK raises that refusal as is the error SHAPE the called service declares
+    // for the code the document named, and the code it REPORTS is that legacy code itself —
+    // which is the vocabulary a client of this wire matches on.
+    let (error_type, query_error_code) = match &refused_on_the_query_wire {
+        Some(refused) => (
+            super::query_wire::error_shape(api.sdk_token, &refused.code),
+            Some(refused.code.clone()),
+        ),
+        None => (error_type, query_error_code),
+    };
     // A REST-bound answer carries its output members where that operation's own model says,
     // so what the guest reads back is the output document keyed by those members' own names.
     // A REFUSAL is left exactly as the service worded it: its code and message are the
     // service's own, and the SDK raises them as they are.
-    let body = match (&api.protocol, status) {
-        (Protocol::RestJson(rest), 200..=299) => super::rest_json::read(
+    let body = match (wire, &api.protocol, status) {
+        // An answer of the AWS Query wire is an XML document: a served call's output members
+        // are read back under their own names, and a refusal is stated in the two members the
+        // SDK the guest calls reads a refusal's code and message from.
+        (Wire::AwsQuery, _, 200..=299) => {
+            super::query_wire::read(api.sdk_token, operation, &answered)
+        }
+        (Wire::AwsQuery, _, _) => match &refused_on_the_query_wire {
+            Some(refused) => {
+                let mut document = ::serde_json::Map::new();
+                document.insert("Code".to_string(), refused.code.clone().into());
+                document.insert("Message".to_string(), refused.message.clone().into());
+                for (member, value) in &refused.members {
+                    document.insert(member.clone(), value.clone().into());
+                }
+                ::serde_json::Value::Object(document).to_string()
+            }
+            None => answered,
+        },
+        (_, Protocol::RestJson(rest), 200..=299) => super::rest_json::read(
             rest,
             operation,
             status,
-            &Answered(response.headers()),
+            carried_headers,
             &answered,
         ),
         _ => answered,
@@ -2950,6 +3520,12 @@ async fn sent(
         }
         _ => Vec::new(),
     };
+    // WHERE the answer carries an INSTANT is the called service's own model's to say as well,
+    // and it is read in ONE place for every protocol this seam reaches
+    // ([`AwsAccess::call_within`]), because a service whose answer this seam builds from the
+    // output members its own client reported hands its instants over in the same form a JSON
+    // body carries them in.
+    let instants = Vec::new();
     // WHICH members a REFUSAL carries is the called service's own model's to say too: an error
     // shape is a structure, and a client hands its members to the caller beside the code and the
     // message. Read on a blocking thread for the same reason the answer's blob paths are.
@@ -2959,6 +3535,12 @@ async fn sent(
             let token = api.sdk_token;
             let named = error_type.clone();
             let body = body.clone();
+            // WASM SPIKE: no blocking pool in a WASI module; read the model inline.
+            #[cfg(all(target_family = "wasm", not(emulator_full)))]
+            {
+                refused_members(token, named.as_deref(), &body)
+            }
+            #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
             ::tokio::task::spawn_blocking(move || refused_members(token, named.as_deref(), &body))
                 .await
                 .unwrap_or_default()
@@ -2973,8 +3555,59 @@ async fn sent(
         error_members,
         streams,
         blobs,
+        instants,
         payload_blobs,
     })
+}
+
+/// WHERE the answer of a call to the service `api` names carries an INSTANT: one path per value
+/// `answered` holds that the called operation's own model types as a `timestamp`
+/// ([`super::blob_members`]).
+///
+/// A JSON protocol carries a timestamp as the seconds since the epoch, and every AWS SDK hands
+/// the caller its own language's instant for one, because the model says which members are
+/// timestamps. The answer is read from the same held reading of that model every other question
+/// about the called service is answered from ([`super::sdk_model::client_exports`]).
+///
+/// WHICH walk over the document reads it is the protocol's: an answer this seam BUILT from the
+/// output members an SDK client of this crate reported states every member in the form a JSON
+/// body carries, wherever the wire bound that member, while an answer read off the protocol's
+/// own body carries a member bound elsewhere in that binding's own form
+/// ([`Protocol::answer_is_built_here`]).
+///
+/// Nothing is reported for a REFUSAL: an answer that is not a success carries no output member
+/// at all. The reading runs on a BLOCKING THREAD of the runtime for the reason the blob paths
+/// are read on one: reading a service's model for the first time in this process parses a
+/// document of several megabytes, and the thread this is called on is the RUN's own, whose
+/// faulted pages are what the invocation's memory ceiling is measured from.
+async fn answer_instants(
+    api: &'static Api,
+    operation: &str,
+    answered: &Answer,
+) -> Vec<::serde_json::Value> {
+    if !(200..300).contains(&answered.status) {
+        return Vec::new();
+    }
+    let token = api.sdk_token;
+    let built = api.protocol.answer_is_built_here();
+    let operation = operation.to_string();
+    let body = answered.body.clone();
+    let read = move || {
+        let document =
+            ::serde_json::from_str::<::serde_json::Value>(&body).unwrap_or(::serde_json::Value::Null);
+        let plan = &super::sdk_model::client_exports(token).answer_instants;
+        match built {
+            true => plan.built_answer_paths(&operation, &document),
+            false => plan.answer_paths(&operation, &document),
+        }
+    };
+    // WASM SPIKE: no blocking pool in a WASI module; read the model inline.
+    #[cfg(all(target_family = "wasm", not(emulator_full)))]
+    {
+        read()
+    }
+    #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
+    ::tokio::task::spawn_blocking(read).await.unwrap_or_default()
 }
 
 /// The members the error shape a refusal named declares, as the SDK the guest calls reports
@@ -3051,17 +3684,40 @@ pub(super) async fn signed(
     .await
 }
 
-/// The headers of one answer, as the REST reading above reads them.
-struct Answered<'a>(&'a ::aws_smithy_runtime_api::http::Headers);
+/// The headers of one answer, as the readings above read them.
+///
+/// The name/value pairs the answer carried, in the order they arrived. A header name is
+/// compared the way HTTP compares one — case-insensitively — because an answer read off a
+/// server reaches this with the case that server wrote, while one read off an in-process
+/// dispatch arrives lower-cased.
+#[derive(Debug, Default)]
+pub struct Carried(Vec<(String, String)>);
 
-impl super::rest_json::HeaderSource for Answered<'_> {
+impl Carried {
+    /// The headers `pairs` carries.
+    fn of(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self(pairs.into_iter().collect())
+    }
+
+    /// The value the header `name` carried, or `None` for a header the answer did not carry.
+    /// A header carried more than once is read as the first of them, which is what a reader of
+    /// one value reads.
     fn header(&self, name: &str) -> Option<String> {
-        self.0.get(name).map(str::to_string)
+        self.0
+            .iter()
+            .find(|(carried, _)| carried.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    }
+}
+
+impl super::rest_json::HeaderSource for Carried {
+    fn header(&self, name: &str) -> Option<String> {
+        Self::header(self, name)
     }
 
     fn headers_with(&self, prefix: &str) -> Vec<(String, String)> {
-        // A header name arrives lower-cased whatever case the model's prefix is written in,
-        // so the prefix is matched the way HTTP compares a header name.
+        // A header name is compared the way HTTP compares one, whatever case the model's prefix
+        // is written in and whatever case the answer carried.
         let prefix = prefix.to_ascii_lowercase();
         self.0
             .iter()
@@ -3113,8 +3769,60 @@ fn well_formed_region(region: &str) -> bool {
 mod tests {
     use super::{
         api_for, held_model, reachable_services, well_formed_operation, well_formed_region,
-        ClientEndpoint, APIS,
+        BundledSdk, ClientEndpoint, Protocol, Wire, APIS,
     };
+
+    /// RULE: the SDK GENERATION a run's runtime bundles decides the wire each of its calls
+    /// travels on, and WHICH services have a second wire is their own models' to say — a
+    /// service whose model declares an AWS JSON protocol and carries the query-compatible
+    /// modifier published an AWS Query API first and kept serving it, so an SDK of the
+    /// generation released before that move reaches it there and every other service on the
+    /// protocol its model declares.
+    ///
+    /// Asserted over the WHOLE table of reachable services rather than over one of them, so a
+    /// service added to it is covered by the rule instead of by a list written out here.
+    #[test]
+    fn the_bundled_sdk_decides_the_wire_and_the_model_decides_which_services_have_two() {
+        let mut moved: Vec<&str> = Vec::new();
+        for api in APIS {
+            let two_wires = matches!(
+                api.protocol,
+                Protocol::AwsJson {
+                    query_compatible: true,
+                    ..
+                }
+            );
+            assert_eq!(
+                BundledSdk::Current.wire(api),
+                Wire::AsTheModelDeclares,
+                "case {} with the current SDK: every service is called on the wire its own \
+                 model declares",
+                api.sdk_token
+            );
+            let older = BundledSdk::BeforeTheQueryApisMovedToJson.wire(api);
+            let expected = match two_wires {
+                true => Wire::AwsQuery,
+                false => Wire::AsTheModelDeclares,
+            };
+            assert_eq!(
+                older, expected,
+                "case {} with an SDK from before the query APIs moved to JSON: expected \
+                 {expected:?} for a service whose model {} the query-compatible modifier, got \
+                 {older:?}",
+                api.sdk_token,
+                if two_wires { "carries" } else { "does not carry" }
+            );
+            if two_wires {
+                moved.push(api.sdk_token);
+            }
+        }
+        // The table really holds such services, so the rows above are not all one branch.
+        assert!(
+            moved.contains(&"sqs"),
+            "the table must hold the services that moved off an AWS Query API, and it names \
+             {moved:?}"
+        );
+    }
 
     /// RULE: a service is reached by either spelling of its SDK id — the words run together, as
     /// an SDK client is built from it, and hyphenated, as the JavaScript SDK's client package is

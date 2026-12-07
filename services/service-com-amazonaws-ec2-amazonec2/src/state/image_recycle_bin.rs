@@ -24,11 +24,11 @@
 //! [`super::ComAmazonawsEc2Amazonec2State::has_image_capacity`] while it is held, so
 //! restoring it can never be refused for want of room.
 //!
-//! `RestoreImageFromRecycleBin` is the one operation wired to this store so far.
+//! `RestoreImageFromRecycleBin` and `DeregisterImage` are the operations wired to this store:
 //! [`ComAmazonawsEc2Amazonec2State::recycle_image`] is what puts an AMI in the bin and is
-//! called by `DeregisterImage`, and [`RecycledImageRecord::view`] is the projection
-//! `ListImagesInRecycleBin` reports; both operations are still scaffolds with their own
-//! stub issues, so they are what wires these two up.
+//! called by the deregistration writer ([`super::image_deregistration`]), and
+//! [`RecycledImageRecord::view`] is the projection `ListImagesInRecycleBin` reports, whose
+//! operation is still a scaffold with a stub issue of its own.
 
 use std::time::{Duration, SystemTime};
 
@@ -127,9 +127,11 @@ impl ComAmazonawsEc2Amazonec2State {
         });
         // The UEFI variable store of a permanently deleted AMI goes with it: it is a fact of
         // that image, held beside it under the same id, and nothing can restore the image
-        // any more. Its bytes stay counted for the reason given above.
+        // any more. Its bytes stay counted for the reason given above. The launch permissions
+        // granted on it go the same way: an AMI that is permanently gone can share nothing.
         for image_id in purged {
             self.image_uefi_data.remove(&image_id);
+            self.forget_image_launch_permissions(&image_id);
         }
         self.release_stored_bytes(released);
     }

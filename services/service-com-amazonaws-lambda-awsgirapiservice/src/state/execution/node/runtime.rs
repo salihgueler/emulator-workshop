@@ -36,8 +36,9 @@
 //! * `resolveModule(base, name)` / `moduleSource(id)` — how an `import` is resolved and
 //!   loaded, which is the same resolution `require` performs: a file of this package, or a
 //!   core module this emulator supplies, and nothing else.
-//! * `moduleNotFound(name)` — the error a specifier that resolves to nothing fails with,
-//!   which the host raises from its own resolver.
+//! * `importNotFound(base, name)` — the error an IMPORT of a specifier that resolves to
+//!   nothing fails with, which the host raises from its own resolver (that resolver serves
+//!   `import` alone; a `require` is resolved inside the runtime itself).
 
 /// The JavaScript source of the runtime, evaluated once per invocation in a fresh engine.
 pub(super) const RUNTIME_SOURCE: &str = r##"
@@ -52,6 +53,13 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     var hostModuleSource = globalThis.__hostModuleSource;
     var hostModulePaths = globalThis.__hostModulePaths;
     var hostCoreSource = globalThis.__hostCoreSource;
+    var hostCoreNames = globalThis.__hostCoreNames;
+    var hostWasmValidate = globalThis.__hostWasmValidate;
+    var hostWasmCompile = globalThis.__hostWasmCompile;
+    var hostWasmInstantiate = globalThis.__hostWasmInstantiate;
+    var hostWasmCall = globalThis.__hostWasmCall;
+    var hostWasmGlobal = globalThis.__hostWasmGlobal;
+    var hostWasmSetGlobal = globalThis.__hostWasmSetGlobal;
     var hostEphemeralBytes = globalThis.__hostEphemeralBytes;
     var hostDigest = globalThis.__hostDigest;
     var hostHmac = globalThis.__hostHmac;
@@ -65,6 +73,8 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     var hostResolve = globalThis.__hostResolve;
     var hostRandomHex = globalThis.__hostRandomHex;
     var hostAwsCall = globalThis.__hostAwsCall;
+    var hostAwsSandboxRequest = globalThis.__hostAwsSandboxRequest;
+    var hostAwsSandboxAnswer = globalThis.__hostAwsSandboxAnswer;
     var hostHttpSend = globalThis.__hostHttpSend;
     var hostCompileScript = globalThis.__hostCompileScript;
     var hostZoneOffsetMs = globalThis.__hostZoneOffsetMs;
@@ -76,6 +86,13 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     delete globalThis.__hostModuleSource;
     delete globalThis.__hostModulePaths;
     delete globalThis.__hostCoreSource;
+    delete globalThis.__hostCoreNames;
+    delete globalThis.__hostWasmValidate;
+    delete globalThis.__hostWasmCompile;
+    delete globalThis.__hostWasmInstantiate;
+    delete globalThis.__hostWasmCall;
+    delete globalThis.__hostWasmGlobal;
+    delete globalThis.__hostWasmSetGlobal;
     delete globalThis.__hostEphemeralBytes;
     delete globalThis.__hostDigest;
     delete globalThis.__hostHmac;
@@ -89,6 +106,8 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     delete globalThis.__hostResolve;
     delete globalThis.__hostRandomHex;
     delete globalThis.__hostAwsCall;
+    delete globalThis.__hostAwsSandboxRequest;
+    delete globalThis.__hostAwsSandboxAnswer;
     delete globalThis.__hostHttpSend;
     delete globalThis.__hostCompileScript;
     delete globalThis.__hostZoneOffsetMs;
@@ -192,6 +211,30 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
         for (var index = 0; index < mounts.length; index += 1) {
             if (path.indexOf(mounts[index][0]) === 0) {
                 return packagePath(mounts[index][1], path.slice(mounts[index][0].length));
+            }
+        }
+        return null;
+    }
+
+    // The id of the DIRECTORY an absolute path names, or `null` for a path on no mount of
+    // this function. A mount's own root is a directory in its own right, whose id carries no
+    // tail at all ([`filenameOf`]), so the root of a mount — and a path that collapses to it
+    // — names that root rather than nothing.
+    function directoryIdOfPath(path) {
+        var mounts = [
+            [TASK_ROOT, ''],
+            [LAYER_ROOT, LAYER_PREFIX],
+            [RUNTIME_ROOT, RUNTIME_PREFIX]
+        ];
+        for (var index = 0; index < mounts.length; index += 1) {
+            var mount = mounts[index][0];
+            var prefix = mounts[index][1];
+            if (path === mount) {
+                return prefix;
+            }
+            if (path.indexOf(mount + '/') === 0) {
+                var id = packagePath(prefix, path.slice(mount.length + 1));
+                return id === null ? prefix : id;
             }
         }
         return null;
@@ -610,13 +653,82 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
         return held;
     }
 
-    function moduleNotFound(request) {
+    // Whether a specifier names a PATH rather than a package: the resolution reads a specifier
+    // that begins with `.` or `/`, or that is a `file:` url, as a path of one of this
+    // function's mounts, and every other one as a bare package specifier ([`resolveRequest`]).
+    function pathSpecifier(request) {
+        return request.charAt(0) === '.' || request.charAt(0) === '/'
+            || request.indexOf(FILE_URL_PREFIX) === 0;
+    }
+
+    // The PACKAGE a bare specifier names, which is what node names as the package it could not
+    // find: the one the resolution itself looked for ([`packageSpecifier`]), the subpath after
+    // it being inside that package.
+    function packageOf(request) {
+        var named = packageSpecifier(request);
+        return named === null ? request : named.name;
+    }
+
+    // The absolute path a specifier names as seen from the module `base` is of, for the
+    // failure of an import that resolved to nothing: node names the file it looked for, not
+    // the specifier as written. A specifier that names nothing inside this function's mounts
+    // is reported as it was written, because there is no path of this function to name.
+    function importedPath(base, request) {
+        var baseId = idOfEngineName(base);
+        var directory = baseId === null ? '' : directoryOf(baseId);
+        var id = packagePath(directory, request);
+        return id === null ? request : filenameOf(id);
+    }
+
+    // The module an import was written IN, as the path node names it by in that import's
+    // failure: the importing file itself, and the name the engine knows it by when it is of
+    // no mount of this function.
+    function importerPath(base) {
+        var baseId = idOfEngineName(base);
+        if (baseId !== null) {
+            return filenameOf(baseId);
+        }
+        var named = String(base);
+        return named.indexOf(FILE_URL_PREFIX) === 0
+            ? named.slice(FILE_URL_PREFIX.length)
+            : named;
+    }
+
+    // The failure an IMPORT that resolves to nothing fails with, which is a different error
+    // from the one a `require` of the same specifier throws ([`requireNotFound`]): the ES
+    // module resolver reports `ERR_MODULE_NOT_FOUND` — "Cannot find package '<name>' imported
+    // from <importer>" for a bare specifier, naming the package that is nowhere, and "Cannot
+    // find module '<path>' imported from <importer>" for a path specifier, naming the file it
+    // looked for — and `ERR_UNKNOWN_BUILTIN_MODULE` for a `node:` name no runtime supplies.
+    // None of them is a `MODULE_NOT_FOUND`, so an import that fails this way is reported as
+    // the error it is rather than under the class a failed require is reported under.
+    //
+    // `base` is the importing module as the engine names it, which is where the import was
+    // written; `request` is the specifier as written.
+    function importNotFound(base, request) {
         var refused = takeUnexported();
         if (refused !== null) {
             return packageNotExported(refused);
         }
-        var error = new Error("Cannot find module '" + request + "'");
-        error.code = 'MODULE_NOT_FOUND';
+        var importer = importerPath(base);
+        var error;
+        if (String(request).indexOf('node:') === 0) {
+            error = new Error('No such built-in module: ' + request);
+            error.code = 'ERR_UNKNOWN_BUILTIN_MODULE';
+            return error;
+        }
+        if (pathSpecifier(String(request))) {
+            error = new Error(
+                "Cannot find module '" + importedPath(base, request)
+                    + "' imported from " + importer
+            );
+        } else {
+            error = new Error(
+                "Cannot find package '" + packageOf(String(request))
+                    + "' imported from " + importer
+            );
+        }
+        error.code = 'ERR_MODULE_NOT_FOUND';
         return error;
     }
 
@@ -635,9 +747,9 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     // module. The stack is what tells a caller WHERE the missing module was asked for, so a
     // packaging error can be told apart from a handler-name one.
     //
-    // An `import` that resolves to nothing fails with [`moduleNotFound`] instead: a module
+    // An `import` that resolves to nothing fails with [`importNotFound`] instead: a module
     // the engine's own loader resolves is reached through no require chain, so there is no
-    // require stack to name.
+    // require stack to name, and node's module resolver words that failure its own way.
     function requireNotFound(request, frames) {
         var refused = takeUnexported();
         if (refused !== null) {
@@ -1055,8 +1167,10 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
     // formatted text carries — a multi-line `console.log`, the stack of an error. That is
     // what tells it apart from a write the handler made straight to `process.stdout`, which
     // the platform frames by its lines.
-    function writeLine(level, args) {
-        var text = util.format.apply(null, Array.prototype.slice.call(args));
+    function writeLine(level, args, line) {
+        var text = line === undefined
+            ? util.format.apply(null, Array.prototype.slice.call(args))
+            : String(line);
         if (state === null || state.requestId === null || state.requestId === undefined) {
             hostRecord(text + '\n');
             return;
@@ -1169,16 +1283,11 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
         return state !== null && state.logFormat === JSON_LOG_FORMAT;
     }
 
-    var console = {
-        log: function () { writeLine('INFO', arguments); },
-        info: function () { writeLine('INFO', arguments); },
-        debug: function () { writeLine('DEBUG', arguments); },
-        dir: function () { writeLine('INFO', arguments); },
-        warn: function () { writeLine('WARN', arguments); },
-        error: function () { writeLine('ERROR', arguments); },
-        trace: function () { writeLine('TRACE', arguments); }
-    };
-    globalThis.console = console;
+    // The console of this runtime is the `console` core module's own surface — its whole
+    // documented method set, which is also what a `Console` a handler builds over its own
+    // streams carries — writing through the record channel above, which is what makes
+    // `require('console') === console` hold here as it does on node.
+    globalThis.console = requireId(CORE_PREFIX + 'console').__recordWith(writeLine);
 
     // ---------------------------------------------------------------- timers
 
@@ -1330,6 +1439,14 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             var installWebGlobals = globalThis.__installWebGlobals;
             delete globalThis.__installWebGlobals;
             installWebGlobals(requireFrom('', [RUNTIME_ENTRY]));
+        }
+        // The `WebAssembly` namespace ([`super::wasm_global`]), installed the same way and
+        // for the same reason: a managed runtime holds that name on the global object, so a
+        // module BODY that compiles a WebAssembly module finds it there.
+        if (typeof globalThis.__installWebAssembly === 'function') {
+            var installWebAssembly = globalThis.__installWebAssembly;
+            delete globalThis.__installWebAssembly;
+            installWebAssembly(requireFrom('', [RUNTIME_ENTRY]));
         }
         // "Error.stackTraceLimit ... The default value is 10": the number of frames an
         // error's own stack carries, which `NODE_OPTIONS` can set.
@@ -2430,7 +2547,9 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             awsRequestId: input.requestId,
             logGroupName: environment.AWS_LAMBDA_LOG_GROUP_NAME,
             logStreamName: environment.AWS_LAMBDA_LOG_STREAM_NAME,
-            identity: undefined,
+            identity: input.cognitoIdentity === null || input.cognitoIdentity === undefined
+                ? undefined
+                : input.cognitoIdentity,
             clientContext: input.clientContext === null ? undefined : input.clientContext,
             tenantId: input.tenantId === null ? undefined : input.tenantId,
             getRemainingTimeInMillis: function () {
@@ -2677,6 +2796,28 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
         });
     }
 
+    // Whether this execution environment has already been STOOD UP: the process object, the
+    // globals and the runtime's own options are the ENVIRONMENT's, installed once, and a
+    // warm invocation served in it inherits them exactly as it inherits the modules the
+    // environment has loaded and the timers its event loop still holds.
+    var stoodUp = false;
+
+    // What a WARM invocation re-exports into the environment it is served in: the variables
+    // the platform sets per invocation (the invocation's own trace header among them) reach the
+    // handler through `process.env`, so the process object the environment stood up with is
+    // updated rather than replaced — a handler that held on to `process.env` reads this
+    // invocation's values from it.
+    function rebindEnvironment(input) {
+        var environment = globalThis.process === undefined ? null : globalThis.process.env;
+        if (environment === null || environment === undefined) {
+            return;
+        }
+        var names = Object.keys(input.environment);
+        for (var index = 0; index < names.length; index += 1) {
+            environment[names[index]] = input.environment[names[index]];
+        }
+    }
+
     function start(inputJson) {
         var input = JSON.parse(inputJson);
         state = {
@@ -2700,16 +2841,23 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
             // ([`callHandler`]).
             invocation: null
         };
-        nodeMajor = input.nodeMajor;
-        installProcess(input);
-        installGlobals();
-        installAwsLambda();
-        // The runtime's own options are applied before any module of the package is
-        // loaded, because one of them decides which module is loaded first.
-        var refused = applyNodeOptions(input.environment.NODE_OPTIONS);
-        if (refused !== null) {
-            settle(refused);
-            return;
+        if (!stoodUp) {
+            nodeMajor = input.nodeMajor;
+            installProcess(input);
+            installGlobals();
+            installAwsLambda();
+            // The runtime's own options are applied before any module of the package is
+            // loaded, because one of them decides which module is loaded first. They are the
+            // ENVIRONMENT's: a module `--require` preloaded is loaded once, where a managed
+            // runtime loads it, and not again for every invocation served here.
+            var refused = applyNodeOptions(input.environment.NODE_OPTIONS);
+            if (refused !== null) {
+                settle(refused);
+                return;
+            }
+            stoodUp = true;
+        } else {
+            rebindEnvironment(input);
         }
         Promise.resolve().then(function () {
             return invoke(input);
@@ -2754,11 +2902,71 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
         reportUnhandledRejection: reportUnhandledRejection,
         resolveModule: resolveModule,
         moduleSource: moduleSource,
-        // The error a specifier that resolves to nothing fails with, which is the one a
-        // `require` of it throws: the host raises it from its own resolver, so an `import`
-        // that resolves to nothing fails the way a `require` of the same specifier does.
-        moduleNotFound: moduleNotFound,
+        // The error an IMPORT that resolves to nothing fails with, which the ES module
+        // resolver words its own way ([`importNotFound`]): the host raises it from its own
+        // resolver, which serves `import` alone — a `require` that resolves to nothing throws
+        // [`requireNotFound`] inside the runtime, where the require chain it names is.
+        importNotFound: importNotFound,
+        // The WebAssembly engine the `WebAssembly` global stands on ([`super::wasm`]), whose
+        // answers are documents for the same reason every other host answer is: the host's
+        // engine surface is a string in and a string out.
+        wasmValidate: function (hex) {
+            return hostWasmValidate(hex) === true;
+        },
+        wasmCompile: function (entry, hex) {
+            return JSON.parse(hostWasmCompile(entry, hex));
+        },
+        wasmInstantiate: function (handle) {
+            return JSON.parse(hostWasmInstantiate(handle));
+        },
+        wasmCall: function (handle, name, args) {
+            return JSON.parse(hostWasmCall(handle, name, args));
+        },
+        wasmGlobal: function (handle, name) {
+            return JSON.parse(hostWasmGlobal(handle, name));
+        },
+        wasmSetGlobal: function (handle, name, written) {
+            return JSON.parse(hostWasmSetGlobal(handle, name, written));
+        },
         requireId: requireId,
+        // The `require` the `node:module` core module hands a program that asks for one
+        // ([`super::core_modules`]'s `module`): THE require a module at `filename` is given,
+        // resolving from that file's own directory, so a specifier it answers is resolved
+        // against the same mounts and through the same lookup every other module's is. It is
+        // no new reach: the path names a directory of this function's own mounts or nothing
+        // at all, and `null` is what a filename that is no absolute path of them is answered
+        // with — the refusal node words for it is the module's to raise.
+        createRequire: function (filename) {
+            var named = typeof filename === 'string' ? filename : '';
+            if (named.indexOf(FILE_URL_PREFIX) === 0) {
+                named = named.slice(FILE_URL_PREFIX.length);
+            }
+            if (named === '' || named.charAt(0) !== '/') {
+                return null;
+            }
+            // A path naming a file is required FROM the directory that file is in, which is
+            // also what a path written with a trailing separator names. The require it builds
+            // is a MODULE OF ITS OWN with no parent, so a specifier it cannot resolve names
+            // that one file as its whole require stack — nothing required it.
+            var cut = named.lastIndexOf('/');
+            var directory = cut <= 0 ? '/' : named.slice(0, cut);
+            var id = directoryIdOfPath(directory);
+            if (id === null) {
+                return null;
+            }
+            return requireFrom(id, [named]);
+        },
+        // Whether a specifier names a module this runtime SUPPLIES, which is the loader's
+        // own resolution of it: the same answer under the bare and the `node:` spelling.
+        isBuiltinModule: function (request) {
+            return typeof request === 'string' && coreName(request) !== null;
+        },
+        // The names of the core modules this runtime supplies, which is what
+        // `module.builtinModules` reports.
+        builtinModules: function () {
+            var named = hostCoreNames();
+            return named === null || named === undefined ? [] : named;
+        },
         // A FRESH instance of a module of this function's own mounts, which is what a
         // WORKER's entry point is: a worker shares no module cache with the thread that
         // started it, so the module is compiled and run again — with its own `module` and
@@ -2928,6 +3136,25 @@ pub(super) const RUNTIME_SOURCE: &str = r##"
                 typeof credentials === 'string' ? credentials : '',
                 typeof endpoint === 'string' ? endpoint : ''
             );
+        },
+        // The two halves of ONE call made through a client the handler built with an endpoint
+        // of THIS EXECUTION ENVIRONMENT, at a port a server of this run is listening on: the
+        // host binds the request the called service's protocol states and reads the answer
+        // back, and the runtime carries the request to that server itself — nothing of such a
+        // call is addressed anywhere outside the sandbox. The credentials and the endpoint the
+        // CLIENT was built with travel for the reason they travel on a dispatched call.
+        awsSandboxRequest: function (service, operation, region, body, credentials, endpoint) {
+            return hostAwsSandboxRequest(
+                service,
+                operation,
+                region,
+                body,
+                typeof credentials === 'string' ? credentials : '',
+                typeof endpoint === 'string' ? endpoint : ''
+            );
+        },
+        awsSandboxAnswer: function (service, operation, status, headers, body) {
+            return hostAwsSandboxAnswer(service, operation, status, headers, body);
         },
         // The ONE request the `http` and `https` core modules send: the host decides which
         // addresses are reachable, signs the request and dispatches it.

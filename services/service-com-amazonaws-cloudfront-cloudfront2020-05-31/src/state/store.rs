@@ -329,16 +329,10 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
             Some(tenant.id.as_str()) != except_tenant_id && tenant.serves_domain(domain)
         });
         served_by_tenant
-            || self.distributions.values().any(|distribution| {
-                distribution
-                    .config
-                    .aliases
-                    .as_ref()
-                    .and_then(|aliases| aliases.items.as_deref())
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|alias| same_domain(alias, domain))
-            })
+            || self
+                .distributions
+                .values()
+                .any(|distribution| distribution.declares_alias(domain))
     }
 
     /// Whether the DNS record this service can read for `domain` points at
@@ -364,32 +358,120 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
         }
     }
 
+    /// Whether the DNS record this service can read for `domain` points at the routing
+    /// endpoint of the connection group `connection_group_id` names.
+    ///
+    /// This is what "the domain's DNS points to this distribution tenant" asks: a tenant is
+    /// reached through the connection group it is routed through, so the endpoint the name
+    /// has to resolve to is that group's. A call that names no group, and a group this store
+    /// does not hold, resolve to no endpoint at all, so nothing points there.
+    pub fn domain_points_at_connection_group(
+        &self,
+        domain: &str,
+        connection_group_id: Option<&str>,
+    ) -> bool {
+        let routing_endpoint = connection_group_id
+            .and_then(|id| self.connection_group(id))
+            .map(|group| group.routing_endpoint.as_str());
+        self.domain_points_at_routing_endpoint(domain, routing_endpoint)
+    }
+
+    /// Release `domain` from every CloudFront resource of this account that holds it apart
+    /// from the distribution tenant `tenant_id`, so the tenant that just claimed it is the
+    /// one it routes to.
+    ///
+    /// This is the MOVE `OnDomainTakeover` asks for: "`allow` – CloudFront moves the domain
+    /// to this distribution tenant when the domain's DNS points to this distribution
+    /// tenant." A domain routes to at most one CloudFront resource
+    /// ([`Self::domain_in_use`]), so moving it to one resource is releasing it from the
+    /// others: the name is dropped from the `Domains` of every other distribution tenant
+    /// that holds it and from the alternate domain names of every distribution that declares
+    /// it, compared as DNS names are.
+    ///
+    /// Each record the move changes is versioned exactly as any other change to that record
+    /// is — a freshly minted token, `LastModifiedTime` of `now`, and the non-terminal status
+    /// again, since the configuration it now runs under has to reach the edge locations — so
+    /// the token a caller holding the released resource matched on no longer satisfies an
+    /// `If-Match` against it. A distribution's propagation deadline is not restarted, for the
+    /// reason [`Self::apply_config`] states.
+    ///
+    /// The records to change are named BEFORE any of them is written, so the walk is over
+    /// the store as it stood when the move began and no version token is minted for a record
+    /// the move does not touch.
+    pub fn move_domain_to_tenant(&mut self, domain: &str, tenant_id: &str, now: SystemTime) {
+        let released_tenants: Vec<String> = self
+            .distribution_tenants
+            .values()
+            .filter(|tenant| tenant.id != tenant_id && tenant.holds_domain(domain))
+            .map(|tenant| tenant.id.clone())
+            .collect();
+        let released_distributions: Vec<String> = self
+            .distributions
+            .values()
+            .filter(|distribution| distribution.declares_alias(domain))
+            .map(|distribution| distribution.id.clone())
+            .collect();
+        for id in released_tenants {
+            let etag = self.next_etag();
+            if let Some(tenant) = self.distribution_tenants.get_mut(&id) {
+                tenant.domains.retain(|held| !held.is(domain));
+                tenant.last_modified_time = now;
+                tenant.etag = etag;
+                tenant.status = STATUS_IN_PROGRESS.to_string();
+                tenant.deployed_due = now + PROPAGATION_DELAY;
+            }
+        }
+        for id in released_distributions {
+            let etag = self.next_etag();
+            if let Some(distribution) = self.distributions.get_mut(&id) {
+                distribution.release_alias(domain);
+                distribution.last_modified_time = now;
+                distribution.etag = etag;
+                distribution.status = STATUS_IN_PROGRESS.to_string();
+                distribution.deployed_due = distribution.deployed_due.max(now);
+            }
+        }
+    }
+
     /// Whether `tenant`'s `domain` is ACTIVE: whether a viewer asking for it reaches the
     /// tenant.
     ///
     /// `DomainResult$Status` is "whether the domain is active or inactive", and a viewer
-    /// reaches a distribution tenant at one of its domains only when BOTH halves of the path
-    /// to it are in place:
+    /// reaches a distribution tenant at one of its domains only when every half of the path
+    /// to it is in place:
     ///
     /// * the domain resolves to the routing endpoint of the connection group the tenant is
     ///   routed through ([`Self::domain_points_at_routing_endpoint`]) — until the DNS record
     ///   points there, the viewer never arrives at CloudFront at all, which is exactly the
     ///   configuration `VerifyDnsConfiguration` exists to troubleshoot;
-    /// * and the domain is served over a certificate that has been issued, so the handshake
-    ///   for that name completes ([`StoredDistributionTenant::serves_domain`]).
+    /// * the domain is served over a certificate that has been issued, so the handshake
+    ///   for that name completes ([`StoredDistributionTenant::serves_domain`]);
+    /// * and the addresses the domain is served on exist. A domain bound
+    ///   [`SERVE_ON_ANYCAST_IP_LIST_ONLY`] is routed to the tenant "only when [requests]
+    ///   arrive on the Anycast static IPs of the distribution tenant's connection group",
+    ///   and CloudFront "treats requests that arrive on other IP addresses as requests for
+    ///   an unknown domain" — so while that group names no Anycast static IP list there are
+    ///   no addresses a request for the domain can arrive on and nothing reaches the tenant
+    ///   at it. A domain served on [`SERVE_ON_ANY`] is reached "regardless of the IP address
+    ///   that they arrive on" and asks nothing of the group.
     ///
-    /// Neither follows from writing the association down, so a domain a create or an update
-    /// has just associated is [`DOMAIN_STATUS_INACTIVE`]: the association is a claim on the
-    /// name, and the name becomes active once it is validated and served. The DNS half is
-    /// read from this service's own DNS view, which holds records only for the names
-    /// CloudFront MINTS ([`Self::resolved_cloudfront_endpoint`]) — a name in a customer's
-    /// zone is published by DNS this emulator neither runs nor reaches, so a tenant's domain
-    /// stays inactive until it is pointed at a CloudFront endpoint this service answers for.
+    /// Neither of the first two follows from writing the association down, so a domain a
+    /// create or an update has just associated is [`DOMAIN_STATUS_INACTIVE`]: the association
+    /// is a claim on the name, and the name becomes active once it is validated and served.
+    /// The DNS half is read from this service's own DNS view, which holds records only for
+    /// the names CloudFront MINTS ([`Self::resolved_cloudfront_endpoint`]) — a name in a
+    /// customer's zone is published by DNS this emulator neither runs nor reaches, so a
+    /// tenant's domain stays inactive until it is pointed at a CloudFront endpoint this
+    /// service answers for.
     pub fn domain_is_active(&self, tenant: &StoredDistributionTenant, domain: &str) -> bool {
-        let routing_endpoint = self
-            .connection_group(&tenant.connection_group_id)
-            .map(|group| group.routing_endpoint.as_str());
+        let group = self.connection_group(&tenant.connection_group_id);
+        let routing_endpoint = group.map(|group| group.routing_endpoint.as_str());
+        let arrival_addresses_exist = tenant
+            .domain(domain)
+            .is_none_or(|held| !held.anycast_ips_only())
+            || group.is_some_and(|group| group.anycast_ip_list_id.is_some());
         tenant.serves_domain(domain)
+            && arrival_addresses_exist
             && self.domain_points_at_routing_endpoint(domain, routing_endpoint)
     }
 
@@ -449,13 +531,7 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
             });
         };
         for distribution in self.distributions.values() {
-            let aliases = distribution
-                .config
-                .aliases
-                .as_ref()
-                .and_then(|aliases| aliases.items.as_deref())
-                .unwrap_or_default();
-            for alias in aliases {
+            for alias in distribution.aliases() {
                 if domains_conflict(alias, requested) {
                     push(
                         alias,
@@ -466,9 +542,9 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
             }
         }
         for tenant in self.distribution_tenants.values() {
-            for domain in &tenant.domains {
-                if domains_conflict(domain, requested) {
-                    push(domain, DISTRIBUTION_RESOURCE_TYPE_TENANT, &tenant.id);
+            for held in &tenant.domains {
+                if domains_conflict(&held.domain, requested) {
+                    push(&held.domain, DISTRIBUTION_RESOURCE_TYPE_TENANT, &tenant.id);
                 }
             }
         }
@@ -1545,6 +1621,26 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
             ));
         }
 
+        // A multi-tenant distribution's configuration is a TEMPLATE: the members that
+        // address the origin may name one of the parameters its `TenantConfig` declares, and
+        // nothing else may. A reference to a parameter the configuration does not declare —
+        // or any reference at all in a configuration that serves traffic directly, into which
+        // nothing is ever substituted — names a value CloudFront could never substitute, so
+        // it is refused before any distribution is created carrying it, and BEFORE the
+        // `TenantConfig` member rule below: of a configuration that is wrong in both ways,
+        // the templated member is what the service answers.
+        if let Some(message) = tenant_parameter_refusal(&config) {
+            return Err(CreateRefusal::InvalidArgument(message));
+        }
+
+        // `TenantConfig` is the member only a multi-tenant distribution's configuration
+        // carries, and its parameter definitions are what a tenant's values are admitted by,
+        // so whether the configuration may carry the member at all — and whether the schemas
+        // it declares admit anything — is decided before anything is created.
+        if let Some(message) = tenant_config_refusal(&config) {
+            return Err(CreateRefusal::InvalidArgument(message));
+        }
+
         // A multi-tenant distribution serves its tenants, not its own traffic: the members
         // the model documents as standard-distribution-only — or as a connection group's to
         // carry — are no members of its configuration, so one that states any of them is
@@ -1553,16 +1649,6 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
             return Err(CreateRefusal::InvalidArgument(
                 multi_tenant_direct_only_message(member),
             ));
-        }
-
-        // A multi-tenant distribution's configuration is a TEMPLATE: the members that
-        // address the origin may name one of the parameters its `TenantConfig` declares, and
-        // nothing else may. A reference to a parameter the configuration does not declare —
-        // or any reference at all in a configuration that serves traffic directly, which
-        // declares none — names a value CloudFront could never substitute, so it is refused
-        // before any distribution is created carrying it.
-        if let Some(message) = tenant_parameter_refusal(&config) {
-            return Err(CreateRefusal::InvalidArgument(message));
         }
 
         // A caller reference identifies ONE distribution for its whole life, and what it
@@ -1626,11 +1712,13 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
         }
 
         let id = self.allocate_distribution_id();
-        // The domain name a VIEWER is handed: the address of the listener this
-        // distribution's edge is served on, so a client that dials what it was told reaches
-        // this distribution ([`EdgeEndpoint`]). A distribution with no listener of its own —
-        // a multi-tenant one, which reports no domain at all, and a create on an engine that
-        // vends no listeners — carries the name CloudFront's own zone would give it.
+        // The domain name a VIEWER is handed: the authority of the listener this distribution's
+        // edge is served on ([`EdgeEndpoint`]) — a host carrying the port it answers on — so a
+        // client that composes `https://<DomainName>/<object>` from it, or points a DNS record
+        // at it, reaches this distribution. A distribution this emulator has no address to give
+        // — a multi-tenant one, which reports no domain of its own at all
+        // ([`StoredDistribution::reported_domain_name`]), and a create on an engine that vends
+        // no listeners — carries the name CloudFront's own zone would give it.
         let domain_name = match &edge_endpoint {
             Some(endpoint) => endpoint.authority().to_string(),
             None => self.allocate_domain_name(),
@@ -1670,8 +1758,9 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
             replayed: false,
         };
         self.caller_references.insert(caller_reference, id.clone());
-        // The listener now has a distribution to serve, and its handle is held for as long
-        // as that distribution is: dropping it closes the port.
+        // A listener this distribution was given now has a distribution to serve, and its
+        // handle is held for as long as that distribution is: dropping it closes the port, and
+        // with it the address that distribution published.
         if let Some(endpoint) = edge_endpoint {
             endpoint.serves(&id);
             self.edge_endpoints.insert(id.clone(), endpoint);
@@ -1996,6 +2085,18 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
         }
     }
 
+    /// The account's default connection group, or `None` while it has none.
+    ///
+    /// At most one group carries [`StoredConnectionGroup::is_default`] — the ONE this service
+    /// creates by itself ([`Self::default_connection_group`]) — so at most one answers. A
+    /// READ, so nothing is created by asking: the create is owed to the call that NEEDS a
+    /// group, not to the one that looks for it.
+    pub fn existing_default_connection_group(&self) -> Option<&StoredConnectionGroup> {
+        self.connection_groups
+            .values()
+            .find(|group| group.is_default)
+    }
+
     /// The id of the account's default connection group, creating the group on the first
     /// call that needs one — which is what "CloudFront will automatically create a default
     /// connection group for you" means. Every later call reads that one id back, and the
@@ -2017,7 +2118,7 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
         now: SystemTime,
         endpoint: Option<EdgeEndpoint>,
     ) -> String {
-        if let Some(group) = self.connection_groups.values().find(|group| group.is_default) {
+        if let Some(group) = self.existing_default_connection_group() {
             return group.id.clone();
         }
         let id = self.allocate_connection_group_id();
@@ -2042,6 +2143,9 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
             ipv6_enabled: DEFAULT_CONNECTION_GROUP_IPV6_ENABLED,
             enabled: DEFAULT_CONNECTION_GROUP_ENABLED,
             is_default: true,
+            // Nothing asked for a viewer fallback either, so the automatic group names no
+            // distribution to answer a viewer that arrives without SNI.
+            viewer_fallback_distribution_id: None,
             status: STATUS_IN_PROGRESS.to_string(),
             deployed_due: now + PROPAGATION_DELAY,
             created_time: now,
@@ -2212,16 +2316,42 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
         )
     }
 
+    /// The `host:port` the listener this distribution's edge was given answers on, or `None`
+    /// for a distribution that was given none — one minted on an engine that vends no
+    /// listeners.
+    ///
+    /// This is the address the distribution PUBLISHES as its `DomainName`
+    /// ([`Self::create_distribution`] stores it): a client that can dial nothing else of this
+    /// emulator reaches the edge there, and the edge resolves a request that arrives on it to
+    /// the one distribution the listener was opened for ([`crate::state::edge_endpoint`]).
+    pub fn edge_listener_authority(&self, distribution_id: &str) -> Option<&str> {
+        self.edge_endpoints
+            .get(distribution_id)
+            .map(EdgeEndpoint::authority)
+    }
+
     /// Allocate the domain name a distribution is served on: a generated label under
     /// `cloudfront.net`, in the lowercase DNS labels take.
     ///
+    /// The one rendering of the name CloudFront's own zone would give a resource, for the one
+    /// case where this emulator has no address of its own to publish for it: an engine that
+    /// vends no listener (see [`Self::create_distribution`] and
+    /// [`Self::minted_routing_endpoint`]). A resource this emulator opened a listener for
+    /// publishes that listener's address instead, because a published value is one a client
+    /// DIALS and nothing resolves this zone to this process
+    /// (see [`crate::state::edge_endpoint`]).
+    ///
     /// What a distribution REPORTS is [`StoredDistribution::reported_domain_name`]: a
     /// multi-tenant distribution has no domain of its own, so it reports the placeholder
-    /// instead of the label allocated here.
+    /// instead of what was allocated here.
     ///
     /// A connection group's `RoutingEndpoint` is "also known as the DNS name ... such as
-    /// `d111111abcdef8.cloudfront.net`" — the same generated name in the same shape, so it
-    /// is drawn from here too rather than from a second rendering of the mint.
+    /// `d111111abcdef8.cloudfront.net`" — the same generated name in the same shape, so a group
+    /// that is given no address of its own takes its endpoint from here rather than from a
+    /// second rendering of the mint. A group this emulator opened a listener for publishes that
+    /// listener's `host:port` instead ([`Self::minted_routing_endpoint`]): a viewer reaches a
+    /// TENANT by the domain IT addressed, so the group's own member is the address that
+    /// viewer points the tenant's domain at and dials.
     pub fn allocate_domain_name(&mut self) -> String {
         let label = self.mint(ID_BODY_LEN).to_lowercase();
         format!("d{label}{CLOUDFRONT_DOMAIN_SUFFIX}")
@@ -2298,9 +2428,20 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
     ///
     /// The stored configuration becomes the one submitted with the service's own members
     /// resolved into it ([`resolve_distribution_config`]), `LastModifiedTime` becomes
-    /// `now`, the version token is freshly minted, and the distribution goes back to
-    /// [`STATUS_IN_PROGRESS`] with a new propagation deadline — the new configuration has
-    /// to reach the edge locations before it is deployed again.
+    /// `now`, the version token is freshly minted, and the distribution reports
+    /// [`STATUS_IN_PROGRESS`] to the caller that made this call: the answer to the write is
+    /// where the transient status is observed, as it is for a create.
+    ///
+    /// The propagation deadline is NOT restarted by the write — it stays the one the record
+    /// already carried, and for a record whose deadline has passed, a distribution that is
+    /// already deployed, the configuration is owed at the instant it was applied, which is
+    /// `now`. So the first read a caller makes after a write reports the terminal status
+    /// ([`StoredDistribution::settle`] materialises it): a configuration this store has
+    /// already applied is not reported as still propagating by a later call, or a caller
+    /// driving a workflow of several writes and polling `GetDistribution` for `Deployed`
+    /// between them would wait out one poll interval per write for a propagation that has
+    /// finished. A distribution still inside the propagation its CREATE owes it keeps that
+    /// deadline, since that record has never reached the edge locations at all.
     ///
     /// `None` when the store holds no such distribution, checked BEFORE the mint so a
     /// version token is never spent on a distribution that is not there.
@@ -2324,7 +2465,7 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
         stored.last_modified_time = now;
         stored.etag = etag;
         stored.status = STATUS_IN_PROGRESS.to_string();
-        stored.deployed_due = now + PROPAGATION_DELAY;
+        stored.deployed_due = stored.deployed_due.max(now);
         Some(stored)
     }
 
@@ -2427,12 +2568,15 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
         } = update;
         // The certificate covers the domains the tenant holds AFTER this update, so it is
         // minted from the effective list rather than from the one the record carried.
-        let certificate_domains = domains.clone().unwrap_or_else(|| {
-            self.distribution_tenants
-                .get(id)
-                .map(|tenant| tenant.domains.clone())
-                .unwrap_or_default()
-        });
+        let certificate_domains = domains
+            .as_deref()
+            .map(tenant_domain_names)
+            .unwrap_or_else(|| {
+                self.distribution_tenants
+                    .get(id)
+                    .map(StoredDistributionTenant::domain_names)
+                    .unwrap_or_default()
+            });
         let etag = self.next_etag();
         let managed_certificate = managed_certificate_request
             .map(|request| self.request_managed_certificate(request, &certificate_domains, now));
@@ -2710,6 +2854,7 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
         anycast_ip_list_id: Option<String>,
         enabled: Option<bool>,
         ipv6_enabled: Option<bool>,
+        viewer_fallback: Option<ViewerFallback>,
         now: SystemTime,
     ) -> Option<&StoredConnectionGroup> {
         if !self.connection_groups.contains_key(id) {
@@ -2725,6 +2870,13 @@ impl ComAmazonawsCloudfrontCloudfront20200531State {
         }
         if let Some(ipv6_enabled) = ipv6_enabled {
             stored.ipv6_enabled = ipv6_enabled;
+        }
+        // A stated `ViewerFallback` REPLACES what the group held, down to one that names no
+        // distribution, which describes no fallback and so leaves the group with none
+        // ([`viewer_fallback_distribution_id`]).
+        if let Some(fallback) = viewer_fallback {
+            stored.viewer_fallback_distribution_id =
+                viewer_fallback_distribution_id(Some(&fallback)).map(str::to_string);
         }
         stored.status = STATUS_IN_PROGRESS.to_string();
         stored.deployed_due = now + PROPAGATION_DELAY;

@@ -181,10 +181,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         else {
             return Err(
                 DeleteOriginAccessControlErrorModeled::NoSuchOriginAccessControl(
-                    // Whether the `Id` could be an identifier of THIS resource kind decides
-                    // which of the one code's two sentences the refusal carries
-                    // ([`crate::state::ComAmazonawsCloudfrontCloudfront20200531State::unresolved_origin_access_control`]).
-                    store.unresolved_origin_access_control(&input.id),
+                    // A value written in the alphabet CloudFront writes an entity identifier
+                    // in is resolved against the STORE, and one the account holds no control
+                    // under is the control that is absent; a value written outside that
+                    // alphabet was never an identifier of this mint, so it is the identifier
+                    // this route reports it cannot read
+                    // ([`crate::state::unresolved_origin_access_control_id`] words both).
+                    crate::state::unresolved_origin_access_control_id(&input.id),
                 )
                 .into(),
             );

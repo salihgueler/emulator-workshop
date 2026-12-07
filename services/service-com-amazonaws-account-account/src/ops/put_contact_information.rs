@@ -182,6 +182,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
+        // The account this call acts on. An absent `AccountId` is the standalone
+        // call on the caller's own account; a PRESENT one names a member account
+        // of the caller's organization, which the caller's own account is not —
+        // so naming it is the modelled authorization refusal. That decision is
+        // taken WHOLE before this handler decides anything of its own about
+        // another input member, so a request that is both an account-target
+        // refusal and carries a contact structure this service would refuse
+        // answers the authorization refusal — and before anything is written.
+        // Its own refusal stands between the two halves of the account-target
+        // composition, so the halves are called in order
+        // (`state::target_account_id`, then
+        // `state::ComAmazonawsAccountAccountState::creatable_account_mut`)
+        // rather than as `target_account_or_create`: the rule, and its two
+        // refusals, are the same ones.
+        let account_id = match crate::state::target_account_id(input.account_id.as_deref()) {
+            Ok(account_id) => account_id,
+            Err(denied) => {
+                return Err(PutContactInformationErrorModeled::AccessDeniedException(denied).into())
+            }
+        };
+
         // Every modelled constraint on this input — the required members of
         // `ContactInformation`, their lengths, the phone number's pattern and
         // `AccountId`'s `^\d{12}$` — was already refused at the boundary. What
@@ -194,26 +215,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         {
             return Err(PutContactInformationErrorModeled::ValidationException(invalid).into());
         }
-
-        // The account this call acts on. An absent `AccountId` is the standalone
-        // call on the caller's own account; a PRESENT one names a member account
-        // of the caller's organization, which the caller's own account is not —
-        // so naming it is the modelled authorization refusal, decided before
-        // anything is written.
-        let account_id = match crate::state::target_account_id(input.account_id.as_deref()) {
-            Ok(account_id) => account_id,
-            Err(denied) => {
-                return Err(PutContactInformationErrorModeled::AccessDeniedException(denied).into())
-            }
-        };
         let now = ::std::time::SystemTime::now();
         let mut store = state.lock();
-        let Some(account) = store.account_mut(&account_id, now) else {
-            return Err(PutContactInformationErrorModeled::AccessDeniedException(
-                crate::state::account_store_full(&account_id),
-            )
-            .into());
-        };
+        let account = store
+            .creatable_account_mut(&account_id, now)
+            .map_err(PutContactInformationErrorModeled::AccessDeniedException)?;
         // One primary contact per account: the put replaces the whole structure,
         // so a member the request leaves out is absent afterwards rather than
         // carried over from an earlier put or from the contact the record was

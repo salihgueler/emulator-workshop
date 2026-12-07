@@ -38,8 +38,12 @@
 //! * A refusal is thrown as an instance of the error class the service's own model names for
 //!   it, with the `$metadata` the answer carried — the shape a v3 client throws — so a
 //!   handler that catches one by its class or by its name reads the emulated service's own
-//!   answer. The MEMBERS that error shape declares stand on the thrown error beside its
-//!   message, because an error shape is a structure like any other: a handler reads
+//!   answer. A refusal naming a shape that model declares NO class for is thrown as the
+//!   service's own base exception, under the code the answer reported; for a service whose
+//!   refusals carry the legacy query vocabulary beside the modelled shape, that code is the
+//!   legacy one its answer's own header named, which is the vocabulary a consumer of such a
+//!   service matches on. The MEMBERS that error shape declares stand on the thrown error
+//!   beside its message, because an error shape is a structure like any other: a handler reads
 //!   `error.CancellationReasons`, or whichever members its model gives that class, the way it
 //!   reads a command's own output.
 //! * The names a package exports are the ones the SDK's own package for that service
@@ -50,9 +54,24 @@
 //! * A service whose protocol this seam does not bind, and an operation name that is not
 //!   one, are REFUSED: the call is reported as not made rather than answered with a
 //!   made-up success.
+//! * A client built with an endpoint of its OWN EXECUTION ENVIRONMENT — a loopback address, at
+//!   a port a server of this run is listening on ([`super::node::core_modules`]'s `http`) — has
+//!   its calls carried to THAT server, inside the sandbox: an endpoint the client was built
+//!   with is where every AWS SDK sends such a client's calls, and nothing of a request
+//!   addressed at the environment's own loopback leaves it, so no service's endpoint is put
+//!   over the one the handler chose and nothing authenticates it. The request is still the one
+//!   the called service's protocol binds and the answer is still read the way that protocol
+//!   states one ([`super::aws_api::AwsAccess::sandbox_request`]), so a handler that serves
+//!   itself a canned answer reads it through the very deserializer a dispatched call's answer
+//!   is read through.
 //! * A `Date` a handler puts on a timestamp member travels as the seconds since the epoch
 //!   an AWS JSON protocol carries a timestamp as, which is the form a v3 client sends one
-//!   in — not the ISO text a `Date` reports itself as.
+//!   in — not the ISO text a `Date` reports itself as. An answer's own timestamp members come
+//!   back the other way round: a member the called service's model types as a timestamp is
+//!   handed over as the `Date` a v3 client materialises from the epoch seconds the answer
+//!   carried ([`super::blob_members`] says WHICH of an answer's values those are), so a handler
+//!   reads `d instanceof Date`, `d.getTime()` and `d.toISOString()` off one exactly as it does
+//!   on a managed runtime.
 //! * Nothing here is the containment. Which services can be reached, the bounds on a call
 //!   and the signature it carries are all host code's ([`super::aws_api`], [`super::node`]).
 
@@ -217,6 +236,7 @@ fn client_name(token: &str) -> String {
         ("ecr", "ECR"),
         ("eks", "EKS"),
         ("efs", "EFS"),
+        ("fsx", "FSx"),
         ("rds", "RDS"),
         ("rds-data", "RDSData"),
         ("sfn", "SFN"),
@@ -324,6 +344,42 @@ function errorClass(name) {
     return Thrown;
 }
 
+// The classes a refusal carrying NO DOCUMENT is thrown as, by the status it answered.
+//
+// An answer with no body names no error shape — a `HEAD` "returns a generic 400 Bad Request,
+// 403 Forbidden, or 404 Not Found HTTP status code. A message body isn't included, so you can't
+// determine the exception beyond these HTTP response codes" (`HeadBucket`'s own documentation) —
+// so what such a refusal carries in place of a shape is the STATUS itself. A v3 client has no
+// shape to name the error it throws after and names it after that status: its reason phrase as
+// one word, which is the name a handler branches on (`error.name === 'NotFound'` for the probe
+// of something that is not there). Source: the three statuses that sentence names, each under
+// its own reason phrase.
+var STATUS_CLASSES = { '400': 'BadRequest', '403': 'Forbidden', '404': 'NotFound' };
+
+// The class ONE refusal is thrown as: the error shape it named, or — for a refusal that named
+// no shape because its answer carried no document — the class its status stands for above. A
+// status none of them covers is left exactly as the answer named it rather than renamed here.
+function statusClass(named) {
+    var held = STATUS_CLASSES[named];
+    return held === undefined ? named : held;
+}
+
+// The shape one of a refusal's carriers names: an error shape travels as `<shape>` or as
+// `<namespace>#<shape>`, and the name a client reports is the shape's own. A carrier the
+// answer did not fill names nothing.
+function shapeNamed(carried) {
+    return carried === undefined || carried === null
+        ? ''
+        : String(carried).split('#').pop().split(':')[0].trim();
+}
+
+// Whether this package has a CLASS for `name`: the error shapes the called service's own model
+// declares are the classes the SDK's package for it exports ([`exports`]), and a refusal naming
+// one of them is the one a v3 client throws a modelled class for.
+function declaresError(name) {
+    return name !== '' && ERRORS.indexOf(name) >= 0;
+}
+
 // The error a v3 client throws for a service's refusal: an instance of the class the error
 // shape names, its message, and the metadata of the answer that carried them.
 function serviceError(answered) {
@@ -333,32 +389,49 @@ function serviceError(answered) {
     } catch (error) {
         document = {};
     }
-    // A v3 client reports the MODELED name — the error shape the answer's own document names
-    // in `__type` — and falls back to the error type of the response's header for an error
-    // the document names none for, which is what an unmodeled refusal is. The legacy query
-    // code a query-compatible service answers beside the shape is NOT what this client
-    // reports: its error classes are the model's shapes, which is what
-    // `instanceof QueueDoesNotExist` answers for.
-    var code = document.__type === undefined || document.__type === null
-        ? (answered.errorType === null || answered.errorType === undefined
-            ? '__SERVICE_EXCEPTION__'
-            : answered.errorType)
-        : document.__type;
-    // An error shape travels as `<shape>` or `<namespace>#<shape>`; the name a client
-    // reports is the shape's own.
-    var named = String(code).split('#').pop().split(':')[0];
+    // WHICH error the refusal is: the shape the answer's own document names in `__type`, else
+    // the one the answer's error-type header named, else — for an answer carrying no document
+    // at all — the class its status stands for.
+    var named = shapeNamed(document.__type);
+    if (named === '') {
+        named = shapeNamed(answered.errorType);
+    }
+    var shape = statusClass(named);
+    // A refusal of a QUERY-COMPATIBLE service carries TWO error vocabularies: the modern
+    // Smithy shape in the document and the LEGACY code in the answer's own header. This
+    // client's error classes are the called model's shapes, so a refusal naming one of them is
+    // thrown as that class under that name — which is what `instanceof QueueDoesNotExist`
+    // answers for. A refusal naming a shape the model declares NO class for has none to throw:
+    // such a refusal is the base exception, under the legacy code the header carried, which is
+    // the vocabulary a consumer of a query-compatible service matches on.
+    var legacy = typeof answered.queryErrorCode === 'string' ? answered.queryErrorCode.trim() : '';
     var message = document.message === undefined
         ? (document.Message === undefined ? '' : document.Message)
         : document.message;
-    var Thrown = errorClass(named);
-    var error = new Thrown({
+    var options = {
         message: message,
         $metadata: {
             httpStatusCode: answered.status,
             requestId: answered.requestId === undefined ? undefined : answered.requestId
         },
         $fault: answered.status >= 500 ? 'server' : 'client'
-    });
+    };
+    var error;
+    if (declaresError(shape)) {
+        // The class the shape names, which carries that shape as its own name — so a handler
+        // reads one name off the error and off its class.
+        error = new (errorClass(shape))(options);
+    } else {
+        // No class of this package names this refusal, so the base exception carries the code
+        // the answer REPORTED: the legacy one where the answer carried it, else the shape its
+        // own document named. An answer naming neither leaves the base exception's own name.
+        error = new ServiceException(options);
+        if (legacy !== '') {
+            error.name = legacy;
+        } else if (shape !== '') {
+            error.name = shape;
+        }
+    }
     // The MEMBERS the refusal's own error shape declares stand on the error a v3 client throws:
     // an error shape is a structure like any other, so a handler reads
     // `error.CancellationReasons` — or whichever members its model gives that class — the way it
@@ -502,12 +575,12 @@ function collectedBody(base64Text) {
     return bytes;
 }
 
-// Every OTHER value an answer carries BYTES in is handed over as the byte array a v3 client
-// gives a caller for a blob member, decoded from the base64 a JSON protocol travels it as.
-// `path` is the keys and indices that reach the one value from the document's root, as the
-// runtime read them out of the called operation's own model; a path this document does not
-// hold, or a value that is not that text, is left exactly as it arrived.
-function materialiseBytes(document, path) {
+// The value ONE path reaches, replaced by what `convert` makes of it. `path` is the keys and
+// indices that reach that value from the document's root, as the runtime read them out of the
+// called operation's own model; a path this document does not hold is left alone, and so is a
+// value `convert` answers `undefined` for — one that did not arrive in the form the protocol
+// carries that kind of value in.
+function materialise(document, path, convert) {
     if (!Array.isArray(path) || path.length === 0) {
         return;
     }
@@ -522,16 +595,70 @@ function materialiseBytes(document, path) {
         return;
     }
     var last = path[path.length - 1];
-    if (typeof held[last] === 'string') {
-        held[last] = new Uint8Array(globalThis.Buffer.from(held[last], 'base64'));
+    var made = convert(held[last]);
+    if (made !== undefined) {
+        held[last] = made;
     }
 }
+
+// Every OTHER value an answer carries BYTES in is handed over as the byte array a v3 client
+// gives a caller for a blob member, decoded from the base64 a JSON protocol travels it as.
+function materialiseBytes(document, path) {
+    materialise(document, path, function (held) {
+        return typeof held === 'string'
+            ? new Uint8Array(globalThis.Buffer.from(held, 'base64'))
+            : undefined;
+    });
+}
+
+// Every value an answer carries an INSTANT in is handed over as the `Date` a v3 client gives a
+// caller for a member its service's model types as a timestamp: an AWS JSON protocol carries one
+// as the SECONDS since the epoch — whole or fractional — which is that many thousand
+// milliseconds, rounded to the millisecond a `Date` holds. A number WRITTEN AS TEXT is read the
+// same way, because that is how an SDK reads a number off a value that is one. A member whose
+// own trait states the ISO text instead carries that text. A value in neither form is left
+// exactly as it arrived rather than handed over as an invalid date.
+function materialiseInstant(document, path) {
+    materialise(document, path, function (held) {
+        var seconds = epochSeconds(held);
+        if (seconds !== null) {
+            return Number.isFinite(seconds) ? new Date(Math.round(seconds * 1000)) : undefined;
+        }
+        if (typeof held !== 'string') {
+            return undefined;
+        }
+        var parsed = new Date(held);
+        return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+    });
+}
+
+// The SECONDS since the epoch a value states, or `null` for a value that states no number at
+// all: a number states its own, and so does text that is a number and nothing else.
+function epochSeconds(held) {
+    if (typeof held === 'number') {
+        return held;
+    }
+    if (typeof held !== 'string') {
+        return null;
+    }
+    var text = held.trim();
+    return /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?$/.test(text) ? Number(text) : null;
+}
+
+// A call this runtime did not make at all is raised INSIDE the client, before any request is
+// sent, so it is classified as what it is — the SDK's own refusal to make the call — and never
+// under a name a SERVICE answers a request with: no service judged this call, so no code of any
+// service's model describes it, and a caller that read one would retry or re-resolve
+// credentials against a condition no request and no credential can change. The name is the one
+// the runtime's other bundled SDK gives the same condition ([`super::aws_sdk_guest`]), so one
+// condition carries one classification whichever language the handler is written in.
+var CALL_NOT_MADE = 'SdkCallNotMade';
 
 function notMade(answered) {
     var error = new Error(answered.detail === undefined || answered.detail === null
         ? 'The request was not made: ' + answered.outcome
         : answered.detail);
-    error.name = 'UnrecognizedClientException';
+    error.name = CALL_NOT_MADE;
     if (answered.outcome === 'unknown_service') {
         error.name = 'NotImplemented';
         error.message = 'This emulator makes no call to ' + SERVICE
@@ -682,6 +809,175 @@ function addressedAt(endpoint) {
     return '';
 }
 
+// The hosts that name THIS EXECUTION ENVIRONMENT, as the `http` core module reads them: a
+// request addressed at one of them is answered by a server of this run listening on the port it
+// names, the way a loopback connection is answered by the process that bound the port.
+var LOOPBACK = ['localhost', '127.0.0.1', '::1', '[::1]', '0.0.0.0'];
+
+// The port each scheme is spoken on when an address states none, as the schemes define them.
+var SCHEME_PORT = { 'http:': '80', 'https:': '443' };
+
+// WHETHER the endpoint a client was built with is one THIS EXECUTION ENVIRONMENT serves
+// ITSELF — a loopback address, at a port a server of this run is listening on under that
+// scheme — answered as where to carry the request, and `null` for every other endpoint.
+//
+// Such an address is the sandbox's own: on a managed runtime nothing outside the execution
+// environment reaches it, and nothing of the request leaves the environment, so the request is
+// carried to that server and to nothing else. The port space it is read from is the ONE space
+// the `http` and `https` modules hold between them, so this reads a server exactly where a
+// request those modules send would find one.
+function sandboxServer(endpoint) {
+    var at = /^(https?):\/\/([^\/?#]*)(?:[\/?#]|$)/i.exec(String(endpoint).trim());
+    if (at === null) {
+        return null;
+    }
+    var protocol = at[1].toLowerCase() + ':';
+    var authority = at[2];
+    var colon = authority.lastIndexOf(':');
+    var named = colon > 0 && authority.indexOf(']') < colon
+        ? authority.slice(0, colon)
+        : authority;
+    var port = colon > 0 && authority.indexOf(']') < colon
+        ? authority.slice(colon + 1)
+        : SCHEME_PORT[protocol];
+    if (LOOPBACK.indexOf(named.toLowerCase()) < 0) {
+        return null;
+    }
+    var held = require('http').__ports[port];
+    // A server speaks the scheme of the module it was created with, and a request under the
+    // other scheme is no request that server answers.
+    if (held === undefined || held._protocol !== protocol) {
+        return null;
+    }
+    return { protocol: protocol, hostname: named, port: port };
+}
+
+// ONE call made through a client built with an endpoint of this execution environment: the
+// request the called service's own protocol binds is carried to the server of this run that
+// holds the port, and what that server wrote is what the answer is read from. Nothing of it is
+// addressed anywhere else, and no answer is synthesised — a request the server never answered
+// is reported as the failure a sender reads off one.
+function sendInSandbox(served, sent, resolve, reject) {
+    var built;
+    try {
+        built = JSON.parse(host().awsSandboxRequest(
+            SERVICE,
+            sent.operation,
+            sent.region,
+            sent.input,
+            sent.credentials,
+            sent.endpoint
+        ));
+    } catch (error) {
+        reject(error);
+        return;
+    }
+    if (built.outcome !== 'built') {
+        reject(notMade(built));
+        return;
+    }
+    var headers = {};
+    built.headers.forEach(function (pair) { headers[pair[0]] = pair[1]; });
+    var sending = require(served.protocol === 'https:' ? 'https' : 'http').request({
+        protocol: served.protocol,
+        hostname: served.hostname,
+        port: served.port,
+        path: built.target,
+        method: built.method,
+        headers: headers
+    }, function (answer) {
+        var chunks = [];
+        answer.on('data', function (chunk) { chunks.push(chunk); });
+        answer.on('end', function () {
+            var read;
+            try {
+                read = JSON.parse(host().awsSandboxAnswer(
+                    SERVICE,
+                    sent.operation,
+                    answer.statusCode,
+                    JSON.stringify(headerPairs(answer.rawHeaders)),
+                    globalThis.Buffer.concat(chunks).toString('base64')
+                ));
+            } catch (error) {
+                reject(error);
+                return;
+            }
+            delivered(read, resolve, reject);
+        });
+    });
+    sending.on('error', function (error) { reject(error); });
+    sending.end(globalThis.Buffer.from(built.body, 'base64'));
+}
+
+// The headers one answer carried, as the name/value pairs the host reads them from: a node
+// program reads them off an incoming message as the flat list of every name and value in the
+// order they arrived (`rawHeaders`), which is what a repeated header is carried as.
+function headerPairs(raw) {
+    var pairs = [];
+    var carried = Array.isArray(raw) ? raw : [];
+    for (var at = 0; at + 1 < carried.length; at += 2) {
+        pairs.push([String(carried[at]), String(carried[at + 1])]);
+    }
+    return pairs;
+}
+
+// WHAT one call resolves or rejects with, read off the answer the host reported: the refusal of
+// a call that was not made, the error class the service's own model names for a refusal it
+// answered, and otherwise the output document — with every value the called operation's model
+// types as bytes or as an instant handed over the way a v3 client hands one over.
+//
+// ONE reading for every call of this client, whichever side served it: a call dispatched into
+// this emulator and one carried to a server of this run both answer the document this reads.
+function delivered(answered, resolve, reject) {
+    if (answered.outcome !== 'answered') {
+        reject(notMade(answered));
+        return;
+    }
+    if (answered.status >= 400) {
+        reject(serviceError(answered));
+        return;
+    }
+    var document = {};
+    try {
+        document = answered.body === '' ? {} : JSON.parse(answered.body);
+    } catch (error) {
+        document = {};
+    }
+    var streams = answered.streams === undefined || answered.streams === null
+        ? []
+        : answered.streams;
+    streams.forEach(function (member) {
+        if (typeof document[member] === 'string') {
+            document[member] = streamedBody(document[member]);
+        }
+    });
+    var blobs = answered.blobs === undefined || answered.blobs === null
+        ? []
+        : answered.blobs;
+    blobs.forEach(function (path) {
+        materialiseBytes(document, path);
+    });
+    var collected = answered.payloadBlobs === undefined || answered.payloadBlobs === null
+        ? []
+        : answered.payloadBlobs;
+    collected.forEach(function (member) {
+        if (typeof document[member] === 'string') {
+            document[member] = collectedBody(document[member]);
+        }
+    });
+    var instants = answered.instants === undefined || answered.instants === null
+        ? []
+        : answered.instants;
+    instants.forEach(function (path) {
+        materialiseInstant(document, path);
+    });
+    document.$metadata = {
+        httpStatusCode: answered.status,
+        requestId: answered.requestId === undefined ? undefined : answered.requestId
+    };
+    resolve(document);
+}
+
 Client.prototype.send = function (command) {
     var self = this;
     return new Promise(function (resolve, reject) {
@@ -691,61 +987,43 @@ Client.prototype.send = function (command) {
             return;
         }
         var region = typeof self.inRegion === 'string' ? self.inRegion : '';
+        var sent;
+        try {
+            sent = {
+                operation: operation,
+                region: region,
+                input: JSON.stringify(sentInput(command.input === undefined ? {} : command.input)),
+                credentials: signedWith(self.builtWith),
+                endpoint: addressedAt(self.config.endpoint)
+            };
+        } catch (error) {
+            reject(error);
+            return;
+        }
+        // An endpoint the client was built with is where the SDK sends its calls, and an
+        // endpoint of THIS EXECUTION ENVIRONMENT is served inside it: such a call is carried to
+        // the server of this run that holds the port, with no endpoint of any service put over
+        // the one the handler chose.
+        var served = sandboxServer(sent.endpoint);
+        if (served !== null) {
+            sendInSandbox(served, sent, resolve, reject);
+            return;
+        }
         var answered;
         try {
             answered = JSON.parse(host().awsCall(
                 SERVICE,
                 operation,
                 region,
-                JSON.stringify(sentInput(command.input === undefined ? {} : command.input)),
-                signedWith(self.builtWith),
-                addressedAt(self.config.endpoint)
+                sent.input,
+                sent.credentials,
+                sent.endpoint
             ));
         } catch (error) {
             reject(error);
             return;
         }
-        if (answered.outcome !== 'answered') {
-            reject(notMade(answered));
-            return;
-        }
-        if (answered.status >= 400) {
-            reject(serviceError(answered));
-            return;
-        }
-        var document = {};
-        try {
-            document = answered.body === '' ? {} : JSON.parse(answered.body);
-        } catch (error) {
-            document = {};
-        }
-        var streams = answered.streams === undefined || answered.streams === null
-            ? []
-            : answered.streams;
-        streams.forEach(function (member) {
-            if (typeof document[member] === 'string') {
-                document[member] = streamedBody(document[member]);
-            }
-        });
-        var blobs = answered.blobs === undefined || answered.blobs === null
-            ? []
-            : answered.blobs;
-        blobs.forEach(function (path) {
-            materialiseBytes(document, path);
-        });
-        var collected = answered.payloadBlobs === undefined || answered.payloadBlobs === null
-            ? []
-            : answered.payloadBlobs;
-        collected.forEach(function (member) {
-            if (typeof document[member] === 'string') {
-                document[member] = collectedBody(document[member]);
-            }
-        });
-        document.$metadata = {
-            httpStatusCode: answered.status,
-            requestId: answered.requestId === undefined ? undefined : answered.requestId
-        };
-        resolve(document);
+        delivered(answered, resolve, reject);
     });
 };
 

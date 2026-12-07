@@ -370,11 +370,20 @@ pub fn reads_standard_input(arguments: &[String]) -> bool {
 /// What a call the object store refused reports, as the CLI words a service's refusal: "An
 /// error occurred (<code>) when calling the <operation> operation: <message>".
 pub fn store_answered<E: ProvideErrorMetadata>(operation: &str, error: &E) -> String {
-    format!(
-        "An error occurred ({}) when calling the {operation} operation: {}",
+    service_answered(
+        operation,
         error.code().unwrap_or("Unknown"),
-        error.message().unwrap_or_default()
+        error.message().unwrap_or_default(),
     )
+}
+
+/// The SAME sentence for a refusal a caller holds as its code and its message rather than as a
+/// client's error — a call a CONTROL on the caller's own network refused before it was made
+/// ([`crate::vpc_endpoint_calls`]), which the CLI reports exactly as it reports one the service
+/// answered: the command made a request of the service, and what it tells its caller is the code
+/// and the sentence that request came back with.
+pub fn service_answered(operation: &str, code: &str, message: &str) -> String {
+    format!("An error occurred ({code}) when calling the {operation} operation: {message}")
 }
 
 /// The CLI's LOW-LEVEL command group for the object store: `aws s3api`, which "gives access to
@@ -549,14 +558,20 @@ pub fn requested_api(arguments: &[String]) -> Option<ApiCall> {
 
 /// Write `contents` as the object at `address` through the low-level command, and answer what
 /// the CLI prints for it: the response document, as the members the service answered.
-pub async fn put_object_api(
+/// Write `bytes` as the object at `address` through the low-level command, and answer what the
+/// CLI prints for it: the response document, as the members the service answered.
+///
+/// The form every transfer of a session whose storage holds BYTES is carried in, beside
+/// [`get_object_api_bytes`]; [`put_object_api`] is this one with the caller's text as those
+/// bytes.
+pub async fn put_object_api_bytes(
     client: &::aws_sdk_s3::Client,
     address: &ObjectAddress,
-    contents: &str,
+    bytes: &[u8],
     content_type: Option<&str>,
     max_bytes: usize,
 ) -> Result<String, String> {
-    if contents.len() > max_bytes {
+    if bytes.len() > max_bytes {
         return Err(format!(
             "The file is past the {max_bytes} bytes one transfer carries."
         ));
@@ -565,9 +580,7 @@ pub async fn put_object_api(
         .put_object()
         .bucket(&address.bucket)
         .key(&address.key)
-        .body(::aws_sdk_s3::primitives::ByteStream::from(
-            contents.as_bytes().to_vec(),
-        ));
+        .body(::aws_sdk_s3::primitives::ByteStream::from(bytes.to_vec()));
     if let Some(content_type) = content_type {
         request = request.content_type(content_type);
     }
@@ -578,13 +591,30 @@ pub async fn put_object_api(
     Ok(printed_document(&[("ETag", written.e_tag().map(ToString::to_string))]))
 }
 
-/// Read the object at `address` through the low-level command: its bytes, and what the CLI
+/// [`put_object_api_bytes`] with `contents` as the bytes written, for a caller whose own storage
+/// holds text.
+pub async fn put_object_api(
+    client: &::aws_sdk_s3::Client,
+    address: &ObjectAddress,
+    contents: &str,
+    content_type: Option<&str>,
+    max_bytes: usize,
+) -> Result<String, String> {
+    put_object_api_bytes(client, address, contents.as_bytes(), content_type, max_bytes).await
+}
+
+/// Read the object at `address` through the low-level command: its BYTES, and what the CLI
 /// prints for the call — the metadata members the service answered.
-pub async fn get_object_api(
+///
+/// An object is BYTES, and so is the file a transfer lands in on a machine whose storage holds
+/// bytes, so this is the form every transfer of such a session is carried in; a caller whose own
+/// storage holds TEXT reads [`get_object_api`] instead, which is this and the reading that the
+/// bytes are text.
+pub async fn get_object_api_bytes(
     client: &::aws_sdk_s3::Client,
     address: &ObjectAddress,
     max_bytes: usize,
-) -> Result<(String, String), String> {
+) -> Result<(Vec<u8>, String), String> {
     let read = client
         .get_object()
         .bucket(&address.bucket)
@@ -610,7 +640,21 @@ pub async fn get_object_api(
             "The object is past the {max_bytes} bytes one transfer carries."
         ));
     }
-    let text = String::from_utf8(bytes.to_vec())
+    Ok((bytes.to_vec(), document))
+}
+
+/// Read the object at `address` through the low-level command: its bytes, and what the CLI
+/// prints for the call — the metadata members the service answered.
+///
+/// [`get_object_api_bytes`] for a caller whose own storage holds TEXT: an object that is not text
+/// is no file of such a storage, so it is reported as a transfer that wrote none.
+pub async fn get_object_api(
+    client: &::aws_sdk_s3::Client,
+    address: &ObjectAddress,
+    max_bytes: usize,
+) -> Result<(String, String), String> {
+    let (bytes, document) = get_object_api_bytes(client, address, max_bytes).await?;
+    let text = String::from_utf8(bytes)
         .map_err(|_| "The object is not text, so no file was written.".to_string())?;
     Ok((text, document))
 }
@@ -639,50 +683,59 @@ pub async fn head_object_api(
 /// ANSWERED and no others — a member it answered nothing for is absent, never filled in — as
 /// the pretty-printed JSON the CLI's default output format is.
 ///
-/// The format is the CLI's rather than any one service's, so the sibling command groups print
-/// what their calls answered through this one spelling of it ([`crate::aws_sns_cli`]).
+/// The RENDERING is the workspace's one rendering of that format
+/// ([`crate::aws_cli_options::printed_answer`]); what this spelling adds is the member LIST a
+/// group whose response members are known states, which it builds the document out of. So every
+/// command group prints an answer in the same format whichever spelling it uses
+/// ([`crate::aws_sns_cli`]).
 #[must_use]
 pub fn printed_document(members: &[(&str, Option<String>)]) -> String {
-    let answered: ::serde_json::Map<String, ::serde_json::Value> = members
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .clone()
-                .map(|value| ((*name).to_string(), ::serde_json::Value::String(value)))
-        })
-        .collect();
-    if answered.is_empty() {
-        return String::new();
-    }
-    ::serde_json::to_string_pretty(&::serde_json::Value::Object(answered)).unwrap_or_default()
+    crate::aws_cli_options::printed_answer(
+        &answered_document(members),
+        crate::aws_cli_options::OutputFormat::Json,
+    )
 }
 
-/// What the CLI prints for one call in its `text` format: the values the service ANSWERED, in
-/// the order the response states them, separated by tabs — "the output is formatted as multiple
-/// lines of tab-separated string values" (AWS CLI, controlling command output) — where a member
-/// it answered nothing for is absent rather than filled in.
+/// What the CLI prints for one call in its `text` format: the values the service ANSWERED,
+/// separated by tabs — "the output is formatted as multiple lines of tab-separated string values"
+/// (AWS CLI, controlling command output) — where a member it answered nothing for is absent rather
+/// than filled in.
 ///
-/// Beside [`printed_document`] for the same reason: the format is the CLI's rather than any one
-/// service's, so every command group that prints an answer prints it through these two.
+/// Beside [`printed_document`] for the same reason, and through the same one rendering of the
+/// format.
 #[must_use]
 pub fn printed_values(members: &[(&str, Option<String>)]) -> String {
-    members
-        .iter()
-        .filter_map(|(_, value)| value.clone())
-        .collect::<Vec<String>>()
-        .join("\t")
+    crate::aws_cli_options::printed_answer(
+        &answered_document(members),
+        crate::aws_cli_options::OutputFormat::Text,
+    )
 }
 
-/// The object at `address`, as the text a transfer carries — read whole and bounded by
+/// The response document a group's member list IS: the members the service answered, each as the
+/// text it answered, and no entry at all for one it answered nothing for.
+pub(crate) fn answered_document(members: &[(&str, Option<String>)]) -> ::serde_json::Value {
+    ::serde_json::Value::Object(
+        members
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .clone()
+                    .map(|value| ((*name).to_string(), ::serde_json::Value::String(value)))
+            })
+            .collect(),
+    )
+}
+
+/// The object at `address`, as the BYTES a transfer carries — read whole and bounded by
 /// `max_bytes`, which is the caller's bound on what one transfer takes into this process.
 ///
-/// `Err` carries what the CLI would report about the transfer: the store's own refusal, an
-/// object past that bound, or one that is not text.
-pub async fn get_object_text(
+/// `Err` carries what the CLI would report about the transfer: the store's own refusal, or an
+/// object past that bound.
+pub async fn get_object_bytes(
     client: &::aws_sdk_s3::Client,
     address: &ObjectAddress,
     max_bytes: usize,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     let read = client
         .get_object()
         .bucket(&address.bucket)
@@ -704,18 +757,29 @@ pub async fn get_object_text(
             "The object is past the {max_bytes} bytes one transfer carries."
         ));
     }
-    String::from_utf8(bytes.to_vec())
+    Ok(bytes.to_vec())
+}
+
+/// The object at `address`, as the text a transfer carries — [`get_object_bytes`] for a caller
+/// whose own storage holds TEXT, so an object that is not text is a transfer that wrote no file.
+pub async fn get_object_text(
+    client: &::aws_sdk_s3::Client,
+    address: &ObjectAddress,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let bytes = get_object_bytes(client, address, max_bytes).await?;
+    String::from_utf8(bytes)
         .map_err(|_| "The object is not text, so no file was written.".to_string())
 }
 
-/// Write `contents` as the object at `address`, up to the caller's `max_bytes`.
-pub async fn put_object_text(
+/// Write `bytes` as the object at `address`, up to the caller's `max_bytes`.
+pub async fn put_object_write(
     client: &::aws_sdk_s3::Client,
     address: &ObjectAddress,
-    contents: &str,
+    bytes: &[u8],
     max_bytes: usize,
 ) -> Result<(), String> {
-    if contents.len() > max_bytes {
+    if bytes.len() > max_bytes {
         return Err(format!(
             "The file is past the {max_bytes} bytes one transfer carries."
         ));
@@ -724,13 +788,22 @@ pub async fn put_object_text(
         .put_object()
         .bucket(&address.bucket)
         .key(&address.key)
-        .body(::aws_sdk_s3::primitives::ByteStream::from(
-            contents.as_bytes().to_vec(),
-        ))
+        .body(::aws_sdk_s3::primitives::ByteStream::from(bytes.to_vec()))
         .send()
         .await
         .map(|_written| ())
         .map_err(|error| store_answered("PutObject", &error))
+}
+
+/// [`put_object_write`] with `contents` as the bytes written, for a caller whose own storage
+/// holds text.
+pub async fn put_object_text(
+    client: &::aws_sdk_s3::Client,
+    address: &ObjectAddress,
+    contents: &str,
+    max_bytes: usize,
+) -> Result<(), String> {
+    put_object_write(client, address, contents.as_bytes(), max_bytes).await
 }
 
 /// Copy the object at `source` to `destination`, in the store itself — the one transfer whose

@@ -42,13 +42,13 @@
 //! ([`INIT_PHASE_LIMIT`]), which is waited out beside the handler's `Timeout` and charged to
 //! neither the deadline the run is stopped at nor the time the handler is told it has left.
 //!
-//! WHICH invocations pay that phase is the engine's. Under the Python interpreter an
-//! environment is initialized once per [`warm_pool::EnvironmentKey`] and then serves
-//! invocation after invocation, exactly as Lambda keeps one: the invocation that finds no
-//! environment of its own standing pays the initialization, and every invocation a standing
-//! environment serves is the handler's run alone ([`warm_pool`]). Under the node engine every
-//! invocation still initializes an environment of its own, because that runtime settles an
-//! invocation inside the context it was started in.
+//! WHICH invocations pay that phase is the POOL's reading, and it is the same for both
+//! engines: an environment is initialized once per [`warm_pool::EnvironmentKey`] and then
+//! serves invocation after invocation, exactly as Lambda keeps one — the invocation that finds
+//! no environment of its own standing pays the initialization, and every invocation a standing
+//! environment serves is the handler's run alone ([`warm_pool`]). That reuse is also what makes
+//! the state a handler leaves behind be there for the next invocation, down to the timers it
+//! scheduled and did not wait for.
 //!
 //! The engines of the runs in flight hold at most [`MAX_CONCURRENT_RUN_MEMORY_MB`] of memory
 //! between them, so what the handlers of this process take of the host is bounded however
@@ -117,16 +117,26 @@ mod guest_mount;
 /// for the same reason: that source is built with this one's macro too.
 mod guest_ephemeral;
 
+/// The NETWORK FILE SYSTEMS that runtime serves beside both: the Amazon EFS access points the
+/// function's `FileSystemConfigs` mount, whose files are held by the service that owns them.
+/// Declared with the two above and before the runtime, for the same reason: that source is
+/// built with this one's macro too.
+mod guest_file_system;
+
 /// The runtime the handler runs under, in the language the handler is written in.
 mod bootstrap;
 
 /// The AWS SDK call seam a running handler reaches the rest of this emulator through.
 pub mod aws_api;
-pub use aws_api::AwsAccess;
+pub use aws_api::{AwsAccess, BundledSdk};
 
 /// What an SDK client fills into a call's input itself: the members the called service's model
 /// marks as an idempotency token.
 mod idempotency_token;
+
+/// What an SDK client CONVERTS in a call's input itself: a timestamp member, into the form the
+/// called service's protocol carries one in.
+mod sdk_timestamps;
 
 /// The HTTP seam a running handler reaches it through when it signs and sends a request of
 /// its own.
@@ -134,6 +144,10 @@ pub mod guest_http;
 
 /// The RUNTIME API that seam answers at the address `AWS_LAMBDA_RUNTIME_API` names.
 pub mod runtime_api;
+
+/// The INSTANCE METADATA SERVICE it answers at the link-local address a node's own facts are
+/// published at: the token a read presents, and the environment's own placement.
+pub mod instance_metadata;
 
 /// The TLS layer of the standard library a running Python handler imports, supplied beside
 /// the socket interface it is built on.
@@ -144,6 +158,11 @@ pub mod guest_tls;
 // WASM SPIKE: no sockets in the browser build; see `guest_socket_wasm.rs`.
 #[cfg_attr(target_family = "wasm", path = "execution/guest_socket_wasm.rs")]
 pub mod guest_socket;
+
+/// The API ENDPOINT of this emulator, as the execution environment serves it: where a
+/// service's own endpoint host resolves, and what answers a connection a function's own client
+/// library opens there.
+pub mod guest_service_endpoint;
 
 /// The waiting interface of that same standard library — the `select` module a handler, or a
 /// client library it vendors, imports beside the socket interface.
@@ -157,9 +176,38 @@ pub mod guest_signal;
 /// handler, a client library it vendors, or the frozen `asyncio` imports.
 pub mod guest_process;
 
+/// The DATABASE interface of that same standard library — the `sqlite3` module a handler
+/// imports — and the in-process SQLite engine its statements run on.
+pub mod guest_sqlite;
+
+/// The TIME ZONE interface of that same standard library — the `zoneinfo` package a handler
+/// imports — and the IANA database its zones are read from.
+pub mod guest_zoneinfo;
+
+/// The COMPRESSION interface of that same standard library — the `bz2` and `lzma` modules a
+/// handler imports — and the libraries whose streams they read and write.
+pub mod guest_compression;
+
+/// The CONNECTED PAIRS a run holds inside this process, which the socket interface answers for
+/// `socketpair` and the waiting interface reports readiness on.
+pub mod guest_pipes;
+
+/// The CONFIGURATION interface of that same standard library — the `sysconfig` module a
+/// handler, or a module of the library itself, imports to ask about the installation.
+pub mod guest_sysconfig;
+
+/// The THREAD POOL of that same standard library — the `concurrent.futures`
+/// `ThreadPoolExecutor` a handler hands its work to — whose work items are performed on the
+/// invocation's own thread.
+pub mod guest_executor;
+
 /// What a call of that interface PERFORMS: one program of the execution environment, resolved
 /// against its own `PATH` and mounts and run over its filesystem in this process.
 pub mod guest_child_process;
+
+/// The THREADS an invocation's own code starts, run on the invocation's own thread inside a
+/// slice of its own budget.
+mod guest_thread;
 
 /// The Amazon S3 half of that seam, whose own protocol binds a request per operation.
 mod aws_s3;
@@ -215,7 +263,14 @@ mod sdk_call;
 /// Binding one of those calls to HTTP for a service whose protocol is `restJson1`.
 pub mod rest_json;
 
-/// WHICH values of an answered call carry BYTES, which the called service's own model says.
+/// Binding one of those calls to the AWS QUERY wire — the surface an API published over two
+/// wires keeps for the SDK generations released before it moved — and reading that wire's XML
+/// answer back.
+mod query_wire;
+
+/// WHICH values of an answered call an SDK MATERIALISES rather than hand over as the text or
+/// the number the wire carried — its bytes and its instants — which the called service's own
+/// model says.
 pub mod blob_members;
 
 /// The AUTHENTICATION TOKEN the SDK mints in the CLIENT for a handler connecting to a
@@ -445,10 +500,12 @@ pub fn run_memory_claim_mb(memory_size: i32) -> u32 {
 ///
 /// This is the HOST's ceiling, not the function's: a `Timeout` of up to 900 seconds would
 /// otherwise hold a request open for a quarter of an hour. The span the run is JUDGED against
-/// is the function's own clamped `Timeout` ([`run_budget`]) — which is what a run that outlasts
-/// it is reported to have run past — while this is the host time it may really take, so a
-/// handler configured for a longer span is still stopped here. A WAIT the handler asks for is
-/// spent inside that span and really passes on this host, up to [`GUEST_WAIT_HOST_SPAN`].
+/// is the function's own clamped `Timeout` ([`run_budget`]) — which is what a run that really
+/// spends it is reported to have run past — while this is the host time it may really take, so
+/// a handler configured for a longer span is still stopped here, under the bound that ended it
+/// ([`stop_at_a_fallen_deadline`]) rather than under a timeout it never reached. A WAIT the
+/// handler asks for is spent inside that span and really passes on this host, up to
+/// [`GUEST_WAIT_HOST_SPAN`].
 ///
 /// The wait a caller makes runs from the moment this invocation holds the memory to run in —
 /// beside the initialization of the execution environment the handler is called in, which is
@@ -482,11 +539,9 @@ pub const GUEST_WAIT_HOST_SPAN: Duration = Duration::from_secs(20);
 /// follows it is the handler's own run. This is the span that setup is allowed, over and above
 /// the `Timeout` the handler itself is given.
 ///
-/// It bounds ONE initialization, not every invocation: under the Python interpreter the
-/// environment is built for the invocation that finds none standing and then serves the
-/// invocations after it, each of which is the handler's run alone ([`warm_pool`]); under the
-/// node engine every invocation initializes an environment of its own and so is bounded by
-/// this span as well as by its `Timeout`.
+/// It bounds ONE initialization, not every invocation: the environment is built for the
+/// invocation that finds none standing, and the invocations after it are each the handler's
+/// run alone ([`warm_pool`]).
 pub const INIT_PHASE_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long this emulator may spend STANDING UP the execution environment an invocation runs
@@ -506,6 +561,24 @@ pub const INIT_PHASE_LIMIT: Duration = Duration::from_secs(10);
 /// on: building an interpreter takes a fraction of it on an idle host and far more of it on one
 /// running every other suite of a build beside it.
 pub const ENVIRONMENT_BUILD_SPAN: Duration = Duration::from_secs(60);
+
+/// How long ONE run may sit SUSPENDED on a callback of the durable execution it is the run of,
+/// in all.
+///
+/// A durable execution's wait for something OUTSIDE itself is the execution's and not the
+/// invocation's: the execution suspends until a client signals the callback or the window it was
+/// configured with closes, which is why that span is charged to neither the function's `Timeout`
+/// nor [`HOST_WAIT_CEILING`] ([`python::Bounds::suspend`]). What the suspension does hold is an
+/// execution environment of THIS PROCESS, so how long this emulator keeps one open for a
+/// callback nobody has signalled is bounded here.
+///
+/// EMULATOR-CHOSEN, like [`HOST_WAIT_CEILING`] beside it: no published span says how long a
+/// durable execution may wait for a callback — `CallbackOptions$TimeoutSeconds` is the caller's
+/// own window and `DurableConfig$ExecutionTimeout` reaches a year — so this is what a run is
+/// given before the wait becomes a wait of its own and the run's bounds end it. It is generous
+/// against the windows a client configures for work it is waiting on, and far shorter than the
+/// span either of those members admits.
+pub const CALLBACK_SUSPENSION_CEILING: Duration = Duration::from_secs(600);
 
 /// How long after its budget is spent a run is still waited for before it is abandoned.
 pub const ABANDON_GRACE: Duration = Duration::from_secs(2);
@@ -723,6 +796,11 @@ pub struct Invocation {
     pub client_context: Option<String>,
     /// The `TenantId` the caller sent.
     pub tenant_id: Option<String>,
+    /// The AMAZON COGNITO IDENTITY this invocation was made BY, resolved off the credential
+    /// the invoking call was signed with ([`super::caller_cognito_identity`]), and `None` for
+    /// an invocation made by a credential no identity pool vended — which is what the runtime
+    /// reports as a `context.identity` carrying no identity at all.
+    pub cognito_identity: Option<crate::state::InvocationIdentity>,
     /// This invocation's request id.
     pub request_id: String,
     /// The X-Ray TRACE CONTEXT this invocation runs with, which the run reports in
@@ -751,6 +829,30 @@ pub struct Invocation {
     /// ([`MAX_STREAMED_RESPONSE_BYTES`]) and a streamed answer is not bounded by what one
     /// buffered response carries.
     pub streamed: bool,
+    /// The FILE SYSTEMS this invocation's execution environment MOUNTS: each Amazon EFS access
+    /// point the function's `FileSystemConfigs` name, resolved to the access point's own root
+    /// directory, the identity requests through it are made as, and the files behind it
+    /// ([`super::file_system_mounts`]).
+    ///
+    /// Resolved by the CALLER, where the rest of the invocation is assembled, and carried here
+    /// because the run happens on a thread of its own. Empty for a function that configures no
+    /// file system, and for one whose configuration names an access point this emulator's
+    /// Amazon EFS does not hold — such a path is then no path of the execution environment at
+    /// all.
+    ///
+    /// [`super::MountDenied`] for a function whose execution role may not MOUNT the file
+    /// system it configured: no execution environment can be built for such an invocation, so
+    /// the run never happens and the mount failure is what the calling operation answers
+    /// ([`Unrunnable::FileSystemUnmountable`]).
+    pub file_systems: Result<Vec<super::FileSystemMount>, super::MountDenied>,
+    /// Whether this invocation's execution environment is RESTORED FROM A SNAPSHOT: the
+    /// function applies SnapStart and the version executed is a published one
+    /// ([`super::restores_from_a_snapshot`]).
+    ///
+    /// It is what gives the environment a RESTORE PHASE, which is the phase the runtime API's
+    /// restore endpoint belongs to ([`runtime_api`]): an environment initialized from the
+    /// deployment package has none, and that endpoint is no route of its interface.
+    pub restored_from_a_snapshot: bool,
     /// The AWS/Lambda series this invocation is metered on once it has RUN — what its run
     /// took, and the failure it came to ([`super::metrics::InvocationMetrics`]) — or `None`
     /// for a run metered nowhere.
@@ -777,6 +879,13 @@ pub enum Unrunnable {
     NoHandler,
     /// The bytes it holds are not a readable archive.
     PackageUnreadable(String),
+    /// The function's execution role may not MOUNT the Amazon EFS file system its
+    /// `FileSystemConfigs` named, so the execution environment this invocation would have run
+    /// in could not be built at all ([`super::file_system_mounts`]).
+    FileSystemUnmountable {
+        /// The access point the configuration named, as the refusal names it.
+        access_point_arn: String,
+    },
     /// Too many handlers are already running, or too many runs have been abandoned.
     Overloaded(String),
     /// The run could not be started or driven at all. Never a guest failure.
@@ -798,6 +907,16 @@ pub struct Invoked {
     pub log_events: Vec<LogEvent>,
     /// How long the run took.
     pub duration: Duration,
+    /// How much of the span the handler asked to WAIT for no time of this host passed over,
+    /// so the EXECUTION this invocation is lasted that much longer than
+    /// [`Invoked::duration`] ([`outcome::Finished::unwaited`]).
+    ///
+    /// It is what an invocation still holds the function's concurrency for once its run has
+    /// answered ([`super::execution_slot::hold_for_the_rest_of_the_execution`]): the slot an
+    /// admitted invocation takes is held until that invocation is done, and an execution is
+    /// done when the span it spent against the function's `Timeout` is over. Zero for a run
+    /// this host waited out in full.
+    pub unwaited: Duration,
     /// The WRITES a response-streaming handler made, in order — empty for a handler that
     /// returned a value instead. A streaming caller is delivered one chunk per entry, so
     /// the chunk boundaries it sees are the handler's own.
@@ -809,6 +928,16 @@ pub struct Invoked {
     /// Absent for every other run, where the payload IS the document; see
     /// [`Invoked::error_document`].
     pub stream_failure: Option<Vec<u8>>,
+    /// WHICH bound the PLATFORM ended this run at, for a run it ended, and `None` for one
+    /// the handler itself completed — one that returned, streamed or raised, whose outcome
+    /// is its own answer rather than a classification of the platform's.
+    ///
+    /// It is the same reading the answer's own `errorType` is rendered from
+    /// ([`stopped_class`]), kept beside the answer because a caller that has to tell a run
+    /// the platform STOPPED from a handler that failed cannot read it back out of the
+    /// document's text: the run of a durable execution is settled on the one or the other
+    /// ([`super::durable_run::run_outcome`]).
+    pub stopped: Option<Stop>,
 }
 
 impl Invoked {
@@ -870,6 +999,20 @@ pub async fn run_invocation(
     let Some(handler) = invocation.handler.clone() else {
         return Err(Unrunnable::NoHandler);
     };
+    // The file systems this invocation's environment MOUNTS, which is part of BUILDING that
+    // environment: a function whose execution role may not mount the file system it configured
+    // has no environment to run in at all, so nothing is run and the caller is answered the
+    // mount failure rather than a result no handler produced
+    // ([`super::file_system_mounts`]). Taken OUT of the invocation rather than copied out of
+    // it: the handles travel on to the run below, and nothing else reads the field.
+    let file_systems = match ::std::mem::replace(&mut invocation.file_systems, Ok(Vec::new())) {
+        Ok(mounts) => mounts,
+        Err(denied) => {
+            return Err(Unrunnable::FileSystemUnmountable {
+                access_point_arn: denied.access_point_arn,
+            })
+        }
+    };
     // The AWS SDK a managed runtime ships reads the invocation's own tracing context out of
     // the environment and stamps it on every request it makes, so the seam the handler calls
     // through carries this invocation's header ([`aws_api::AwsAccess::tracing`]). That is
@@ -878,6 +1021,29 @@ pub async fn run_invocation(
     if let Some(header) = invocation.trace.as_ref().map(|trace| trace.header.clone()) {
         invocation.aws = invocation.aws.take().map(|aws| aws.tracing(header));
     }
+    // WHICH execution environments this invocation may be served in: the ones built for this
+    // function version at this revision, in this Region, for this tenant and for this kind of
+    // initialization ([`warm_pool`]). An invocation that finds one of them standing is served
+    // in it and pays no initialization; one that finds none builds its own.
+    let environment_key = warm_pool::EnvironmentKey {
+        function_name: invocation.function_name.clone(),
+        executed_version: invocation.executed_version.clone(),
+        region: invocation.region.clone(),
+        code_revision: invocation.code_revision.clone(),
+        runtime: invocation.runtime.clone().unwrap_or_default(),
+        handler: handler.clone(),
+        memory_size: invocation.memory_size,
+        architecture: invocation.architecture.clone(),
+        initialization_type: invocation.initialization_type,
+        // An invocation is served only in an environment built for the tenant it names, so
+        // nothing a handler left in the interpreter for one tenant is reachable from
+        // another's invocation.
+        tenant_id: invocation.tenant_id.clone(),
+    };
+    // The METADATA SESSION of that environment: the token it was handed and the ones its own
+    // metadata service issues, which every invocation served in it reads that service through
+    // ([`instance_metadata::session_of`]).
+    let metadata_session = instance_metadata::session_of(&environment_key);
     // The RUNTIME API this run addresses is served from the EXECUTION ENVIRONMENT's own state
     // ([`runtime_api`]): the extensions registered in it, against the function it is running.
     // The environment is this invocation's, so the state is too, and the facts the Extensions
@@ -887,7 +1053,20 @@ pub async fn run_invocation(
         function_version: invocation.executed_version.clone(),
         handler: handler.clone(),
         account_id: account_of(&invocation.invoked_function_arn),
-    });
+        // WHERE this environment is running, which is what its own metadata service publishes
+        // to a handler inside it ([`instance_metadata`]): the Region the invocation was
+        // addressed to, and the architecture the function is configured to run on.
+        region: invocation.region.clone(),
+        architecture: invocation.architecture.clone(),
+        // Whether this environment was RESTORED FROM A SNAPSHOT, which is what decides
+        // whether its runtime API has a restore phase to serve at all ([`runtime_api`]).
+        restored_from_a_snapshot: invocation.restored_from_a_snapshot,
+    })
+    // The METADATA SESSION it reads that service through is the ENVIRONMENT's, not this one
+    // invocation's: a session token stays good for the lifetime it was issued for however many
+    // invocations the environment that minted it goes on to serve, which is what a handler that
+    // mints one outside its own body relies on ([`instance_metadata::session_of`]).
+    .in_environment(Arc::clone(&metadata_session));
     invocation.aws = invocation.aws.take().map(|aws| aws.in_sandbox(sandbox));
 
     // A host already holding as many runs past their budget as it keeps threads for starts
@@ -1098,7 +1277,7 @@ pub async fn run_invocation(
     })?
     .map_err(|error| Unrunnable::Internal(format!("the run memory is gone: {error}")))?;
 
-    let budget = run_budget(
+    let mut budget = run_budget(
         invocation.timeout,
         invocation.memory_size,
         invocation.ephemeral_storage_mb,
@@ -1106,33 +1285,35 @@ pub async fn run_invocation(
         // ([`Invocation::streamed`]).
         invocation.streamed,
     );
-    let heap_bytes = run_heap_bytes(invocation.memory_size);
+    // The run of a DURABLE EXECUTION is bounded by the EXECUTION's own timeout instead of by
+    // the function's: `DurableConfig$ExecutionTimeout` is "the maximum time (in seconds) that
+    // a durable execution can run before timing out. This timeout applies to the entire
+    // durable execution, not individual function invocations" — and this run IS that whole
+    // execution, because every wait, step and callback its handler takes is spent inside it
+    // ([`durable_sdk_guest`]). So what the run may spend is what is LEFT of that timeout, and
+    // the span one invocation of the function is allowed never ends an execution that still
+    // fits inside its own: an execution that outlives its `ExecutionTimeout` is ended by that
+    // timeout, as the `TIMED_OUT` it owes ([`super::DurableExecutionRecord::materialize`]).
+    // A durable function whose configuration names no timeout bounds its runs by the
+    // function's `Timeout` as every other invocation is bounded.
+    if let Some(left) = durable
+        .as_ref()
+        .and_then(|journal| journal.execution_timeout_left(SystemTime::now()))
+    {
+        budget.wall_clock = left;
+    }
     let started = SystemTime::now();
+    // Whether this invocation is the run of a DURABLE EXECUTION, which is what decides the
+    // span its wait below allows for a run sitting SUSPENDED on a callback of that execution
+    // ([`CALLBACK_SUSPENSION_CEILING`]). Read before the journal travels onto the run's own
+    // thread.
+    let runs_a_durable_execution = durable.is_some();
     let request_id = invocation.request_id.clone();
     let reported = invocation.clone();
     let (sender, receiver) = ::tokio::sync::oneshot::channel();
     let lifecycle = Arc::new(AtomicU8::new(RUN_RUNNING));
     let thread_lifecycle = Arc::clone(&lifecycle);
-    let environment = runtime_environment(&invocation, started);
-    // WHICH execution environments this invocation may be served in: the ones built for this
-    // function version at this revision, in this Region, for this tenant and for this kind of
-    // initialization ([`warm_pool`]). An invocation that finds one of them standing is served
-    // in it and pays no initialization; one that finds none builds its own.
-    let environment_key = warm_pool::EnvironmentKey {
-        function_name: invocation.function_name.clone(),
-        executed_version: invocation.executed_version.clone(),
-        region: invocation.region.clone(),
-        code_revision: invocation.code_revision.clone(),
-        runtime: invocation.runtime.clone().unwrap_or_default(),
-        handler: handler.clone(),
-        memory_size: invocation.memory_size,
-        architecture: invocation.architecture.clone(),
-        initialization_type: invocation.initialization_type,
-        // An invocation is served only in an environment built for the tenant it names, so
-        // nothing a handler left in the interpreter for one tenant is reachable from
-        // another's invocation.
-        tenant_id: invocation.tenant_id.clone(),
-    };
+    let environment = runtime_environment(&invocation, started, &metadata_session);
     let job = move || {
             // The two claims this run holds for as long as its own memory is live, moved
             // ONTO this thread so they go back when the thread ends rather than when the
@@ -1150,43 +1331,30 @@ pub async fn run_invocation(
                 lifecycle: thread_lifecycle,
             };
             let event = event_text(&invocation.payload);
-            let finished = match engine {
-                // The run happens in an execution environment of this function version
-                // ([`warm_pool::serve`]): the one already standing when there is one, which
-                // is what makes a warm invocation the handler's own run and nothing besides.
-                Engine::Python => warm_pool::serve(
-                    &environment_key,
-                    warm_pool::Served {
-                        modules: Arc::new(modules),
-                        handler: handler.clone(),
-                        environment,
-                        architecture: invocation.architecture.clone(),
-                        event,
-                        request_id: invocation.request_id.clone(),
-                        invoked_function_arn: invocation.invoked_function_arn.clone(),
-                        client_context: invocation.client_context.clone(),
-                        tenant_id: invocation.tenant_id.clone(),
-                        budget,
-                        aws: invocation.aws.clone(),
-                        durable,
-                    },
-                ),
-                Engine::Node => node::run(&node::Run {
-                    modules: &modules,
-                    handler: &handler,
-                    runtime: invocation.runtime.as_deref().unwrap_or_default(),
-                    architecture: &invocation.architecture,
-                    environment: &environment,
-                    event: event.as_deref(),
-                    request_id: &invocation.request_id,
-                    invoked_function_arn: &invocation.invoked_function_arn,
-                    client_context: invocation.client_context.as_deref(),
-                    tenant_id: invocation.tenant_id.as_deref(),
+            // The run happens in an execution environment of this function version
+            // ([`warm_pool::serve`]): the one already standing when there is one, which is
+            // what makes a warm invocation the handler's own run and nothing besides — and
+            // what makes the state its handler left behind, including the timers it scheduled
+            // and did not wait for, be there for the invocation that follows.
+            let finished = warm_pool::serve(
+                &environment_key,
+                warm_pool::Served {
+                    modules: Arc::new(modules),
+                    handler: handler.clone(),
+                    environment,
+                    architecture: invocation.architecture.clone(),
+                    event,
+                    request_id: invocation.request_id.clone(),
+                    invoked_function_arn: invocation.invoked_function_arn.clone(),
+                    client_context: invocation.client_context.clone(),
+                    tenant_id: invocation.tenant_id.clone(),
+                    cognito_identity: invocation.cognito_identity.clone(),
                     budget,
-                    heap_bytes,
-                    aws: invocation.aws.as_ref(),
-                }),
-            };
+                    aws: invocation.aws.clone(),
+                    durable,
+                    file_systems,
+                },
+            );
             let _ = sender.send(finished);
     };
     #[cfg(not(all(target_family = "wasm", not(emulator_full))))]
@@ -1227,7 +1395,17 @@ pub async fn run_invocation(
         // UP ([`ENVIRONMENT_BUILD_SPAN`]): that work is charged to neither phase, so a wait
         // that did not allow for it would give up on a run whose own bounds had not been
         // reached — the very failure the function's configuration never asked for.
-        .saturating_add(ENVIRONMENT_BUILD_SPAN);
+        .saturating_add(ENVIRONMENT_BUILD_SPAN)
+        // And, for the run of a DURABLE EXECUTION, the span that execution may sit SUSPENDED
+        // on a callback of itself ([`CALLBACK_SUSPENSION_CEILING`]): that span is the
+        // execution's rather than the run's, so a wait that did not allow for it would give up
+        // on a run whose handler is still waiting for a callback a client may yet signal —
+        // and the completion of the execution would be reported as a run nothing finished.
+        .saturating_add(if runs_a_durable_execution {
+            CALLBACK_SUSPENSION_CEILING
+        } else {
+            Duration::ZERO
+        });
     // The accounting of a run that outlives the caller is a GUARD rather than a branch, so
     // it happens however this invocation ends: the wait running out, the caller's request
     // being cancelled while it is suspended (which drops this future at the await below),
@@ -1478,6 +1656,9 @@ fn answered(
         log_events: log_delivery::events(&log.records, log.opened, started, finished.elapsed),
         log: log.text(),
         duration: finished.elapsed,
+        // What the run asked to wait for that no host time passed over: the span of this
+        // execution that is still to pass now the run has answered.
+        unwaited: finished.unwaited,
         chunks: match &finished.completion {
             Completion::Streamed { chunks, .. } => {
                 chunks.iter().map(|chunk| chunk.clone().into_bytes()).collect()
@@ -1498,6 +1679,11 @@ fn answered(
                 &failure.stack_trace,
                 engine,
             )),
+            _ => None,
+        },
+        // WHICH bound ended the run, for a run the platform ended at one of them.
+        stopped: match &finished.completion {
+            Completion::Stopped(stop) => Some(*stop),
             _ => None,
         },
     }
@@ -1569,6 +1755,25 @@ fn platform_error_class(completion: &Completion) -> Option<&'static str> {
         Completion::Stopped(stop) => Some(stopped_class(*stop)),
         Completion::Internal(_) => Some(RUNTIME_INTERNAL_ERROR),
         Completion::Returned(_) | Completion::Streamed { .. } | Completion::Raised { .. } => None,
+    }
+}
+
+/// Which bound ended a run whose DEADLINE has fallen: `spent` is how much of its own span the
+/// run has had, and `configured` the span its function's `Timeout` allows it.
+///
+/// The deadline a run is judged against is that configured span held to the most of this host's
+/// own time one run may take ([`HOST_WAIT_CEILING`], applied by [`run_clock::Clock::host_span`]),
+/// so for a function configured for longer than that ceiling the deadline that falls is this
+/// EMULATOR's bound rather than the function's. The two are reported differently — a run stopped
+/// at its `Timeout` is reported under the sandbox's timeout class and states the span it ran past
+/// ([`stopped_message`]), while a run this emulator gave up on is reported as the bound it is
+/// ([`Stop::HostCeiling`]) — so the bound a run is reported to have been stopped on is the one
+/// that really ended it, and no handler is said to have outlasted a span it never reached.
+fn stop_at_a_fallen_deadline(spent: Duration, configured: Duration) -> Stop {
+    if spent >= configured {
+        Stop::Deadline
+    } else {
+        Stop::HostCeiling
     }
 }
 
@@ -2189,7 +2394,11 @@ fn credential_variables(
 /// credential in it is the session of the function's own execution role
 /// ([`credential_variables`]) — never the credential the framework hands this emulator's
 /// handlers.
-fn runtime_environment(invocation: &Invocation, started: SystemTime) -> BTreeMap<String, String> {
+fn runtime_environment(
+    invocation: &Invocation,
+    started: SystemTime,
+    metadata: &instance_metadata::MetadataSession,
+) -> BTreeMap<String, String> {
     let mut environment = invocation.variables.clone();
     let reserved: &[(&str, String)] = &[
         ("AWS_LAMBDA_FUNCTION_NAME", invocation.function_name.clone()),
@@ -2228,6 +2437,16 @@ fn runtime_environment(invocation: &Invocation, started: SystemTime) -> BTreeMap
             "AWS_LAMBDA_RUNTIME_API",
             runtime_api::RUNTIME_API_ADDRESS.to_string(),
         ),
+        // The host and port of the METADATA endpoint the execution environment publishes to
+        // the handler running in it, beside the runtime API above: the address a handler that
+        // discovers which Region and zone it is running in reads its own placement from
+        // ([`instance_metadata`]). A handler is told the address rather than having to know
+        // one, which is what the variable is for, and it is the address this emulator really
+        // answers that interface on.
+        (
+            "AWS_LAMBDA_METADATA_API",
+            instance_metadata::METADATA_API_ADDRESS.to_string(),
+        ),
         ("LAMBDA_TASK_ROOT", "/var/task".to_string()),
         ("LAMBDA_RUNTIME_DIR", "/var/runtime".to_string()),
         (
@@ -2244,6 +2463,22 @@ fn runtime_environment(invocation: &Invocation, started: SystemTime) -> BTreeMap
     ];
     for (name, value) in reserved {
         environment.insert((*name).to_string(), value.clone());
+    }
+    // The TOKEN this execution environment was handed for that endpoint, which a read of it
+    // has to present ([`instance_metadata`]): the environment is given the credential rather
+    // than having to ask for one, exactly as it is given the address above. An environment
+    // this process could mint no token for names none, so a handler reads no value that is not
+    // a token.
+    match metadata.environment_token() {
+        Some(token) => {
+            environment.insert(
+                "AWS_LAMBDA_METADATA_TOKEN".to_string(),
+                token.to_string(),
+            );
+        }
+        None => {
+            environment.remove("AWS_LAMBDA_METADATA_TOKEN");
+        }
     }
     // The two variables the structured format brings with it, which a function on the
     // default plain-text format carries NEITHER of: the FORMAT the runtime renders this
@@ -2485,12 +2720,15 @@ mod tests {
             payload: Vec::new(),
             client_context: None,
             tenant_id: None,
+            cognito_identity: None,
             request_id: "11111111-2222-3333-4444-555555555555".to_string(),
             trace: None,
             initialization_type: crate::state::execution_slot::INITIALIZATION_TYPE_ON_DEMAND,
             aws: None,
             logs: None,
+            file_systems: Ok(Vec::new()),
             metrics: None,
+            restored_from_a_snapshot: false,
             streamed: false,
         }
     }
@@ -2667,6 +2905,7 @@ mod tests {
                 init_duration: None,
                 log_stream: None,
                 elapsed: budget.wall_clock,
+                unwaited: Duration::ZERO,
                 max_memory_bytes: None,
             };
             let invoked = answered(
@@ -2738,6 +2977,7 @@ mod tests {
                     init_duration: None,
                     log_stream: None,
                     elapsed: budget.wall_clock,
+                    unwaited: Duration::ZERO,
                     max_memory_bytes: None,
                 };
                 let invoked = answered(
@@ -2778,6 +3018,72 @@ mod tests {
         }
     }
 
+    /// RULE: the bound a run whose DEADLINE has fallen is reported to have been stopped on is
+    /// the bound that really ended it — the function's own `Timeout` only for a run that had
+    /// the whole span its configuration allows it, and this emulator giving up on the host time
+    /// one run may take for a run stopped before it reached that span.
+    ///
+    /// The rows differ along how much of the configured span the run had when the deadline
+    /// fell: none of it, part of it, all of it, and past it — spanning both sides of the one
+    /// bound, with the span itself at each published end of what a `Timeout` may be
+    /// (`FunctionConfiguration$Timeout`, `@range(min: 1)`, "Function timeout: 900 seconds").
+    #[test]
+    fn a_fallen_deadline_names_the_bound_that_really_ended_the_run() {
+        // (case, how much of its own span the run had, what its `Timeout` allows, the bound)
+        let rows: &[(&str, Duration, Duration, Stop)] = &[
+            (
+                "a run stopped before it had any of its span",
+                Duration::ZERO,
+                Duration::from_secs(900),
+                Stop::HostCeiling,
+            ),
+            (
+                "a run stopped at the host ceiling, far inside its span",
+                HOST_WAIT_CEILING,
+                Duration::from_secs(900),
+                Stop::HostCeiling,
+            ),
+            (
+                "a run stopped one second inside its span",
+                Duration::from_secs(899),
+                Duration::from_secs(900),
+                Stop::HostCeiling,
+            ),
+            (
+                "a run that had the whole span its configuration allows",
+                Duration::from_secs(900),
+                Duration::from_secs(900),
+                Stop::Deadline,
+            ),
+            (
+                "a run that waited past the span its configuration allows",
+                Duration::from_secs(1_200),
+                Duration::from_secs(900),
+                Stop::Deadline,
+            ),
+            (
+                "the smallest span a function may be configured for, spent",
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Stop::Deadline,
+            ),
+            (
+                "a span inside the host ceiling, spent",
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                Stop::Deadline,
+            ),
+        ];
+        for (case, spent, configured, expected) in rows {
+            let actual = stop_at_a_fallen_deadline(*spent, *configured);
+            assert_eq!(
+                actual, *expected,
+                "case {case:?}: a run that had {spent:?} of the {configured:?} its \
+                 configuration allows must be stopped on {expected:?}, got {actual:?}"
+            );
+        }
+    }
+
     /// The request id the error document names is the INVOCATION's only for a failure the
     /// invocation was bound to: one the runtime raised while it was still RESOLVING the
     /// handler names none — one row per error class a runtime reports for each phase, per
@@ -2815,6 +3121,7 @@ mod tests {
                     init_duration: None,
                     log_stream: None,
                     elapsed: Duration::ZERO,
+                    unwaited: Duration::ZERO,
                     max_memory_bytes: None,
                 };
                 let invoked = answered(
@@ -2869,6 +3176,7 @@ mod tests {
                     init_duration: None,
                     log_stream: None,
                     elapsed: Duration::ZERO,
+                    unwaited: Duration::ZERO,
                     max_memory_bytes: None,
                 };
                 let invoked = answered(
@@ -2943,6 +3251,7 @@ mod tests {
                 init_duration: None,
                 log_stream: None,
                 elapsed: Duration::ZERO,
+                unwaited: Duration::ZERO,
                 max_memory_bytes: None,
             };
             let invoked = answered(
@@ -2994,16 +3303,16 @@ mod tests {
     }
 
     /// Every frame of the stack a Python run's error document carries is ONE frame as the
-    /// runtime renders it: its location line, which names the source FILE by path, and the
-    /// source line at that location — with no fine-grained error-location anchors under it.
-    /// One row per shape of stack, including one that reaches a module the RUNTIME itself
-    /// supplies, whose frame names that module's file under the runtime's own library
-    /// directory rather than the bare module name it was compiled under.
+    /// runtime renders it: its location line, and — for a module a FILE of the execution
+    /// environment holds — the source line at that location, with no fine-grained
+    /// error-location anchors under it. One row per shape of stack, including one that reaches
+    /// a module of the standard library this runtime serves FROZEN, whose frame names that
+    /// frozen module and stands on no source text at all.
     #[test]
     fn a_reported_frame_is_a_location_and_its_source_line() {
-        // The library directory of the runtime the probe function is configured with, where
-        // a managed runtime keeps the standard library it ships.
-        let library = "/var/lang/lib/python3.12/";
+        // The module of the standard library the third row's failure is taken inside, as the
+        // frame of a frozen module names it.
+        let frozen = "<frozen os>";
         let cases: &[(&str, &str, usize, Option<&str>)] = &[
             (
                 "a subscript of a key the event does not hold",
@@ -3023,7 +3332,7 @@ mod tests {
                 "import os\n\n\
                  def handler(event, context):\n    return os.environ[\"ABSENT\"]\n",
                 2,
-                Some(library),
+                Some(frozen),
             ),
         ];
         for (case, source, least, within) in cases {
@@ -3050,9 +3359,17 @@ mod tests {
                              {frame:?}"
                         )
                     });
+                let names_a_file = file.starts_with('/') && file.ends_with(".py");
+                let names_a_frozen_module = file.starts_with('<') && file.ends_with('>');
                 assert!(
-                    file.starts_with('/') && file.ends_with(".py"),
-                    "case {case}: frame {index} must name a source file by path, got {file:?}"
+                    names_a_file || names_a_frozen_module,
+                    "case {case}: frame {index} must name a source file by path or the frozen \
+                     module it stands in, got {file:?}"
+                );
+                assert!(
+                    names_a_file || lines.len() == 1,
+                    "case {case}: frame {index} stands in {file:?}, which no file holds, so it \
+                     carries no source text, got {frame:?}"
                 );
                 for line in lines.iter().skip(1) {
                     let marks = line.trim();
@@ -3065,10 +3382,10 @@ mod tests {
                 }
             }
             if let Some(within) = within {
-                let expected = format!("  File \"{within}");
+                let expected = format!("  File \"{within}\", line ");
                 assert!(
                     frames.iter().any(|frame| frame.starts_with(&expected)),
-                    "case {case}: expected a frame naming a source file in {within:?}, got \
+                    "case {case}: expected a frame standing in {within:?}, got \
                      {frames:?}"
                 );
             }
@@ -3085,7 +3402,11 @@ mod tests {
         }];
         // The environment a run of the probe function really sees, which is where the
         // runtime reads the library directory of its own modules from.
-        let environment = runtime_environment(&probe_invocation(), SystemTime::UNIX_EPOCH);
+        let environment = runtime_environment(
+            &probe_invocation(),
+            SystemTime::UNIX_EPOCH,
+            &instance_metadata::MetadataSession::new(),
+        );
         let finished = ::std::thread::Builder::new()
             .stack_size(RUN_STACK_BYTES)
             .spawn(move || {
@@ -3099,6 +3420,7 @@ mod tests {
                     invoked_function_arn: "arn:aws:lambda:us-west-2:000000000000:function:probe",
                     client_context: None,
                     tenant_id: None,
+                    cognito_identity: None,
                     budget: run_budget(
                         5,
                         MIN_MEMORY_SIZE_MB as i32,
@@ -3107,6 +3429,7 @@ mod tests {
                     ),
                     aws: None,
                     durable: None,
+                    file_systems: &[],
                 })
             })
             .expect("a run thread")
@@ -3216,8 +3539,10 @@ mod tests {
                 log: "L".repeat(size),
                 log_events: Vec::new(),
                 duration: Duration::ZERO,
+                unwaited: Duration::ZERO,
                 chunks: Vec::new(),
                 stream_failure: None,
+                stopped: None,
             };
             let decoded = ::base64::Engine::decode(
                 &::base64::engine::general_purpose::STANDARD,
@@ -3242,7 +3567,11 @@ mod tests {
         invocation
             .variables
             .insert("SECRET".to_string(), "value".to_string());
-        let environment = runtime_environment(&invocation, SystemTime::UNIX_EPOCH);
+        let environment = runtime_environment(
+            &invocation,
+            SystemTime::UNIX_EPOCH,
+            &instance_metadata::MetadataSession::new(),
+        );
         let cases: &[(&str, &str)] = &[
             ("SECRET", "value"),
             ("AWS_LAMBDA_FUNCTION_NAME", "probe"),
@@ -3447,7 +3776,11 @@ mod tests {
                     missing.to_string(),
                 );
             }
-            let environment = runtime_environment(&invocation, SystemTime::UNIX_EPOCH);
+            let environment = runtime_environment(
+                &invocation,
+                SystemTime::UNIX_EPOCH,
+                &instance_metadata::MetadataSession::new(),
+            );
             let published = environment
                 .get(xray_daemon::DAEMON_ADDRESS_VARIABLE)
                 .map(String::as_str)

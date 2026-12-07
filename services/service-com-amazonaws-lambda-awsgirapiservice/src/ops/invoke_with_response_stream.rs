@@ -69,7 +69,7 @@
 //! * **Output:** `StatusCode` (`@httpResponseCode`), `ExecutedVersion` (`@httpHeader
 //!   X-Amz-Executed-Version`), `EventStream` (`@streaming` union, `@httpPayload`),
 //!   `ResponseStreamContentType` (`@httpHeader Content-Type`)
-//! * **Errors:** the 40 the operation declares, carried on
+//! * **Errors:** the 42 the operation declares, carried on
 //!   [`InvokeWithResponseStreamErrorModeled`] below with the status the model gives each.
 
 #[allow(unused_imports)]
@@ -80,7 +80,7 @@ use std::sync::Arc;
 use aws_smithy_runtime_api::http::{Request as RtRequest, Response as RtResponse, StatusCode};
 use aws_smithy_types::body::SdkBody;
 use service_common::event_stream::{
-    error_response, event_stream_response, frame_event, EventStreamOperation,
+    error_response, event_stream_response, frame_event, frame_payload_event, EventStreamOperation,
 };
 use smithy_server_runtime::{BoxFuture, OperationContext, ServerHttpProtocol, Service};
 
@@ -121,6 +121,8 @@ pub enum InvokeWithResponseStreamErrorModeled {
     ResourceConflictException(ResourceConflictException),
     ResourceNotFoundException(ResourceNotFoundException),
     ResourceNotReadyException(ResourceNotReadyException),
+    RuntimeAliasDeletedException(RuntimeAliasDeletedException),
+    RuntimeVersionDeletedException(RuntimeVersionDeletedException),
     S3FilesMountConnectivityException(S3FilesMountConnectivityException),
     S3FilesMountFailureException(S3FilesMountFailureException),
     S3FilesMountTimeoutException(S3FilesMountTimeoutException),
@@ -135,6 +137,19 @@ pub enum InvokeWithResponseStreamErrorModeled {
     TooManyRequestsException(TooManyRequestsException),
     UnsupportedMediaTypeException(UnsupportedMediaTypeException),
 }
+
+// The shapes this operation reads a request through and writes its frames from are
+// hand-authored, in `src/ops/types/invoke_with_response_stream_types.rs`, because the
+// scaffold generator declines this operation and renders no types module for it. It also
+// renders no DECLARATION of one: the generated `ops/types/mod.rs` names only the modules the
+// generator itself writes, and every model update rewrites that file. So the hand-authored
+// module is declared HERE, from the operation's own file — the one file a model update never
+// touches — and the shapes are in scope for this module exactly as the generated ones are.
+// The path is relative to `src/ops/`, because this module is itself declared with a `#[path]`
+// attribute by the generated `ops/mod.rs`.
+#[path = "types/invoke_with_response_stream_types.rs"]
+mod response_stream_shapes;
+pub use response_stream_shapes::*;
 
 /// This operation's error channel. Wrapping the modeled enum is what lets it refuse a bad
 /// request the model has no error for (`Scaffolded::validation`) and state the one path it
@@ -318,6 +333,13 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
             input.qualifier.as_deref(),
         );
 
+        // WHO this invocation is made by, as the runtime reports it to the handler in
+        // `context.identity`: the Amazon Cognito identity the credential this request was
+        // signed with was vended to, and `None` for a credential no identity pool vended
+        // (`crate::state::caller_cognito_identity`). Read with no store guard held, like
+        // every other fact of the request.
+        let cognito_identity = crate::state::caller_cognito_identity(&*self.engine, ctx, now);
+
         // The store guard lives in THIS block and no longer: everything the run needs is
         // copied out of the record here, and the run below happens with no guard held.
         let (mut invocation, function_name, metered, kms_key_arn, stopped, qualifier) = {
@@ -353,20 +375,16 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
         let payload = input.payload.as_deref().unwrap_or_default();
         // "Up to 3,583 bytes of base64-encoded data about the invoking client to pass to
         // the function in the context object": the handler is given the DECODED document,
-        // and a value that is not base64 is refused rather than passed on as itself.
+        // and a value carrying no such document — one that is not base64, or whose base64 is
+        // no JSON object — is refused rather than passed on as itself
+        // (`crate::state::invocation_client_context`).
         let client_context = match input.client_context.as_deref() {
             None => None,
-            Some(encoded) => match ::base64::Engine::decode(
-                &::base64::engine::general_purpose::STANDARD,
-                encoded,
-            )
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            {
+            Some(encoded) => match crate::state::client_context_document(encoded) {
                 Some(decoded) => Some(decoded),
                 None => {
                     return Err(invalid_request_content(
-                        "ClientContext is not valid base64-encoded data.".to_string(),
+                        crate::state::INVALID_CLIENT_CONTEXT_MESSAGE.to_string(),
                     ))
                 }
             },
@@ -453,7 +471,7 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
             handler: resolved_config.handler.clone(),
             code_revision: record
                 .serving_revision_of(&executed_version, &resolved_config.revision_id),
-            variables: resolved_config.environment.clone(),
+            variables: resolved_config.environment.clone().unwrap_or_default(),
             memory_size: resolved_config.memory_size,
             ephemeral_storage_mb: resolved_config.ephemeral_storage_mb,
             timeout: resolved_config.timeout,
@@ -470,6 +488,7 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
             payload: payload.to_vec(),
             client_context,
             tenant_id: input.tenant_id.clone(),
+            cognito_identity,
             // The run's own id, minted here with the rest of what the run needs. It is
             // stated as the invocation this answer names once the invocation is ADMITTED
             // below, so a request refused instead keeps a response id of its own (see
@@ -498,6 +517,15 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
                 &function_name,
                 &record.vpc_network_interface_ids,
             ),
+            // The FILE SYSTEMS the run mounts: each Amazon EFS access point the function's
+            // `FileSystemConfigs` name, resolved to the access point's own root directory and
+            // the files behind it (`crate::state::file_system_mounts`).
+            file_systems: crate::state::mounted_file_systems(
+                &*self.engine,
+                &region,
+                &resolved_config,
+                now,
+            ),
             // Where the run's log is delivered, and what the function's execution role may
             // do there (`crate::state::execution::log_delivery`).
             logs: Some(crate::state::log_target(
@@ -511,6 +539,13 @@ impl<Eng: Send + Sync + 'static> InvokeWithResponseStream<Eng> {
                 &*self.engine,
                 &metered,
             )),
+            // Whether the execution environment this invocation runs in is RESTORED FROM A
+            // SNAPSHOT, which is what gives it a restore phase at all
+            // (`crate::state::restores_from_a_snapshot`).
+            restored_from_a_snapshot: crate::state::restores_from_a_snapshot(
+                resolved_config.snap_start_apply_on.as_deref(),
+                &executed_version,
+            ),
             // This operation IS the response-streaming delivery, so the run answers under
             // that delivery's own quota rather than the buffered one
             // (`crate::state::execution::MAX_STREAMED_RESPONSE_BYTES`).
@@ -686,28 +721,16 @@ fn streamed_response(
 /// bytes the handler produced ARE the frame's payload — not a member of a JSON object
 /// inside it — and the frame announces them as the opaque bytes they are. That binding is
 /// what the framework's event serializer does not express (it renders the whole event
-/// structure as JSON, which would base64-encode the blob into a member), so this frame is
-/// written here, through the same event-stream encoder.
+/// structure as JSON, which would base64-encode the blob into a member), which is why the
+/// shared event-stream seam carries its own writer for an already-encoded payload and this
+/// frame is written through that one rather than through a copy here.
 fn framed_payload_chunk(payload: &[u8]) -> Result<Vec<u8>, String> {
-    let message = ::aws_smithy_types::event_stream::Message::new(payload.to_vec())
-        .add_header(::aws_smithy_types::event_stream::Header::new(
-            ":message-type",
-            ::aws_smithy_types::event_stream::HeaderValue::String("event".into()),
-        ))
-        .add_header(::aws_smithy_types::event_stream::Header::new(
-            ":event-type",
-            ::aws_smithy_types::event_stream::HeaderValue::String(PAYLOAD_CHUNK_EVENT.into()),
-        ))
-        .add_header(::aws_smithy_types::event_stream::Header::new(
-            ":content-type",
-            ::aws_smithy_types::event_stream::HeaderValue::String(
-                PAYLOAD_CHUNK_CONTENT_TYPE.into(),
-            ),
-        ));
-    let mut framed = Vec::new();
-    ::aws_smithy_eventstream::frame::write_message_to(&message, &mut framed)
-        .map_err(|error| error.to_string())?;
-    Ok(framed)
+    frame_payload_event(
+        PAYLOAD_CHUNK_EVENT,
+        PAYLOAD_CHUNK_CONTENT_TYPE,
+        payload.to_vec(),
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// How a key that cannot decrypt a function's environment variables is answered: the
@@ -783,6 +806,18 @@ fn unrunnable(why: crate::state::Unrunnable) -> InvokeWithResponseStreamError {
                 r#type: None,
                 message: Some(format!("The deployment package could not be read: {why}")),
             })
+            .into()
+        }
+        // The execution role is not granted the call a client mounts an Amazon EFS file system
+        // with, so the execution environment could not be built at all and the modelled mount
+        // failure is what this invocation is answered (`crate::state::file_system_mounts`).
+        crate::state::Unrunnable::FileSystemUnmountable { access_point_arn } => {
+            InvokeWithResponseStreamErrorModeled::EFSMountFailureException(
+                EFSMountFailureException {
+                    r#type: None,
+                    message: Some(crate::state::mount_failure_message(&access_point_arn)),
+                },
+            )
             .into()
         }
         // The capacity that was full is the host's pool of run slots, which stands in for the

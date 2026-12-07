@@ -17,10 +17,16 @@
 //!
 //! * NO SOCKET IS OPENED, on any path. The destination is a data plane this emulator itself
 //!   opened, which the service that opened it recorded under the address it published
-//!   ([`::service_common::dialable_data_planes`]), or the DNS of the VPC the function is
+//!   ([`::service_common::dialable_data_planes`]), the DNS of the VPC the function is
 //!   ATTACHED to, which answers at its port over a connection as well as over a datagram
-//!   ([`VpcAttachment::carry_dns_connection`]) — and a connection to either is a PIPE whose
-//!   other end that plane's own protocol handler, or that resolver, is serving in this process,
+//!   ([`VpcAttachment::carry_dns_connection`]), a NAME SERVER a public hosted zone of this
+//!   account is delegated to, which the service that published that delegation answers for in
+//!   process ([`::service_common::authoritative_dns`]), or the API ENDPOINT of this emulator
+//!   itself ([`super::guest_service_endpoint`]), which is what a client library the deployment
+//!   package SHIPS dials once it has resolved a service's endpoint host — and a connection to
+//!   any of them is a
+//!   PIPE whose other end that plane's own protocol handler, that server, or this emulator's
+//!   own router is serving in this process,
 //!   exactly as a request a handler sends over HTTP is carried by the in-process callback. So
 //!   the whole of what a run can reach is what a service put in that register and the resolver
 //!   of its own VPC, nothing it opens leaves this process, no host port is dialled and no name
@@ -29,11 +35,15 @@
 //!   connect to. An address neither answers at is answered the way a host answers one — a
 //!   refused connection for an address of this machine, no route for an address of another
 //!   host, an unresolvable name for a name — and nothing is opened for it.
-//! * The guest holds no descriptor and no socket object of the host: what it is handed is a
+//! * The guest holds no descriptor and no socket object OF THE HOST: what it is handed is a
 //!   HANDLE, which is valid for the invocation that opened it and names a connection this
-//!   module owns. Every connection an invocation opened is closed when that invocation ends
-//!   ([`Sockets::release`]), so no connection outlives the run that opened it and no later
-//!   invocation of the same execution environment can read one.
+//!   module owns. A socket of the guest is watched by a descriptor of THIS RUNTIME's own table
+//!   instead ([`super::guest_pipes`], shared with the connected pairs a run opens in process),
+//!   so the waiting interface a client library multiplexes its connections with
+//!   ([`super::guest_select`]) can watch one — and what it reports readiness from is this
+//!   module's own connections. Every connection an invocation opened is closed when that
+//!   invocation ends ([`Sockets::release`]), so no connection outlives the run that opened it
+//!   and no later invocation of the same execution environment can read one.
 //! * Every bound is the host's: how many connections one invocation may open, how many bytes
 //!   it may carry each way, how much one read may return, and how long any one call may wait
 //!   — which is clamped to what the RUN has left of its deadline, so no socket call outlasts
@@ -50,11 +60,12 @@
 
 use ::std::collections::BTreeMap;
 use ::std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use ::std::time::Duration;
+use ::std::time::{Duration, Instant};
 
 use ::base64::Engine as _;
 use ::emulator_server::ListenerConn;
 use ::serde_json::{json, Value};
+use ::service_common::authoritative_dns::AuthoritativeDnsPlane;
 use ::service_common::dialable_data_planes::{DialablePlanes, Dialed};
 use ::service_common::vpc_private_dns::{QueryAdmission, PROTOCOL_TCP};
 use ::tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -64,13 +75,18 @@ use super::vpc_network::VpcAttachment;
 
 /// How many connections ONE invocation may hold open at a time.
 ///
-/// A handler opens a session per data plane it talks to, and a few at once is what a client
-/// pool holds; a run that asks for more is refused as a host out of descriptors refuses one.
-const MAX_OPEN_CONNECTIONS: usize = 8;
+/// A handler opens a session per data plane it talks to, and a CLIENT LIBRARY holds one
+/// connection per node of the cluster it was pointed at beside the one it bootstrapped on —
+/// so a handler driving a producer, a consumer and an administrative client of the same
+/// cluster holds several at once. A run that asks for more is refused as a host out of
+/// descriptors refuses one.
+const MAX_OPEN_CONNECTIONS: usize = 32;
 
 /// How many connections ONE invocation may open in total, held where no guest code can reach
-/// it: a run cannot open connections without end, however many it closes.
-const MAX_CONNECTIONS_PER_RUN: usize = 64;
+/// it: a run cannot open connections without end, however many it closes. Sized above
+/// [`MAX_OPEN_CONNECTIONS`] by the same reasoning, because a client library that loses a
+/// connection opens another rather than failing.
+const MAX_CONNECTIONS_PER_RUN: usize = 256;
 
 /// How many bytes ONE invocation may carry in each direction, across every connection it
 /// opened. The same ceiling as the answer one AWS SDK call may read back
@@ -106,6 +122,21 @@ const EPHEMERAL_PORT_LAST: u16 = 60999;
 /// besides ([`clamped`]).
 const WAIT_CEILING: Duration = Duration::from_secs(30);
 
+/// How much of a connection's wire ONE look at it takes off, while readiness is being read or
+/// waited for ([`Sockets::ready`]): what is taken comes off the wire and STANDS on the
+/// connection until the guest reads it, so this is how much one look may buffer per
+/// connection.
+const READY_CHUNK_BYTES: usize = 64 * 1024;
+
+/// How long ONE look at a connection waits for a byte to arrive on it, while a wait for
+/// readiness is being spent.
+///
+/// A wait names several connections and this host reads one at a time, so the wait is spent in
+/// slices of this length across them: short enough that a byte arriving on the LAST connection
+/// of a wait is seen about as soon as one arriving on the first, long enough that a wait of a
+/// second is a few hundred looks rather than tens of thousands.
+const READY_SLICE: Duration = Duration::from_millis(10);
+
 /// How many bytes may be in flight on each half of the pipe a query to the VPC's own DNS runs
 /// on ([`dns_connection`]): one whole DNS message and the two-byte length prefix framing it
 /// (RFC 1035 §4.2.2), which is the largest message that prefix can count — so neither end has
@@ -115,6 +146,7 @@ const DNS_PIPE_BYTES: usize = u16::MAX as usize + 2;
 // The numbers a host answers these failures with, as a Python program reads them off
 // `errno`: what a client branches on to tell a refused connection from a reset one.
 const EBADF: i32 = 9;
+const EAGAIN: i32 = 11;
 const EMFILE: i32 = 24;
 const ENETUNREACH: i32 = 101;
 const ECONNRESET: i32 = 104;
@@ -176,6 +208,19 @@ struct Connection {
     wire: Option<ListenerConn>,
     /// Whether a TLS session is negotiated on it.
     secured: bool,
+    /// What has come off the wire and the guest has NOT read yet, oldest byte first.
+    ///
+    /// A client that multiplexes its connections asks which of them has something for a read
+    /// before it reads one ([`Sockets::ready`]), and the only way to learn that of a byte
+    /// stream is to take what has arrived off it — so what a readiness reading takes stands
+    /// here until the read that asked for it, and a read is served from here before the wire
+    /// is touched. Nothing is lost and nothing is read twice: the bytes a reading took are the
+    /// bytes the next read is given.
+    standing: Vec<u8>,
+    /// Whether the plane has closed its end of this connection, which is the end of file a
+    /// read sees. Kept, because that end of file is reached once and every later read of the
+    /// connection sees it too.
+    ended: bool,
     /// The task answering the OTHER end, for a connection this seam itself serves — the DNS of
     /// the function's own VPC ([`dns_connection`]) — and `None` for a connection whose other end
     /// a data plane's own handler serves. It is ABORTED when the connection is dropped
@@ -196,6 +241,38 @@ impl Drop for Connection {
 }
 
 impl Connection {
+    /// Whether this connection has something for a read RIGHT NOW: bytes standing on it, or
+    /// the end of file the plane closing its end left.
+    fn arrived(&self) -> bool {
+        !self.standing.is_empty() || self.ended
+    }
+
+    /// Take at most `size` of the bytes standing on this connection.
+    fn take(&mut self, size: usize) -> Vec<u8> {
+        let taken = size.min(self.standing.len());
+        self.standing.drain(..taken).collect()
+    }
+
+    /// Take what has arrived off the WIRE and leave it standing on this connection, waiting no
+    /// longer than `waiting`, and answer how many bytes that was.
+    ///
+    /// Zero bytes is the plane's end of file, which is recorded rather than read again: every
+    /// later read of the connection sees that same end of file.
+    fn fill(
+        &mut self,
+        runtime: &Handle,
+        waiting: Duration,
+        size: usize,
+    ) -> Result<usize, Failure> {
+        let mut buffer = vec![0_u8; size];
+        let read = self.read(runtime, &mut buffer, waiting)?;
+        match read {
+            0 => self.ended = true,
+            read => self.standing.extend_from_slice(&buffer[..read]),
+        }
+        Ok(read)
+    }
+
     /// Read what has arrived, up to `buffer`'s length, waiting no longer than `waiting`.
     ///
     /// Zero bytes is the plane's end of file, which is what a client of a closed connection
@@ -359,6 +436,17 @@ impl Failure {
         }
     }
 
+    /// A NON-BLOCKING call with nothing to answer yet: the socket the guest made it on is one
+    /// a program put in non-blocking mode, so the call says there is nothing right now instead
+    /// of waiting for there to be. The wording a host answers one with.
+    fn would_block() -> Self {
+        Self {
+            kind: "wouldblock",
+            errno: Some(EAGAIN),
+            message: "Resource temporarily unavailable".to_string(),
+        }
+    }
+
     /// A name nothing resolves: no resolver of this runtime holds an address for it.
     ///
     /// The wording a host answers one with, which names neither the name asked about nor this
@@ -450,21 +538,57 @@ impl Failure {
     }
 }
 
+/// WHAT a socket call of one invocation can REACH, read off the invocation's own seam: the data
+/// planes this emulator has opened and the addresses they answer at, the name servers it answers
+/// for, and the VPC the function is ATTACHED to.
+///
+/// One value rather than three parameters, because every call of this seam is decided by the same
+/// three readings together: WHERE a connection may be opened, WHAT a name resolves to and WHICH
+/// address a datagram is answered at.
+#[derive(Clone, Copy, Default)]
+pub struct Reachable<'a> {
+    /// The register of the planes this emulator has opened and the addresses they answer at;
+    /// `None` where the engine vends none, and then no address answers at all — the position
+    /// every address was in before a service opened a plane.
+    pub dialing: Option<&'a DialablePlanes>,
+    /// The register of the name servers this emulator answers for — the hosts a public hosted
+    /// zone's delegation set publishes ([`::service_common::authoritative_dns`]); `None` where
+    /// the engine vends none, and then no published delegation resolves or answers anywhere.
+    pub served: Option<&'a AuthoritativeDnsPlane>,
+    /// The VPC this invocation's function is ATTACHED to ([`super::vpc_network`]); `None` for a
+    /// function attached to none, which then has no route to a VPC address at all.
+    pub inside: Option<&'a VpcAttachment>,
+    /// The API ENDPOINT of this emulator, as this execution environment serves it
+    /// ([`super::guest_service_endpoint`]): what answers a connection a function's own client
+    /// library opens to a service's endpoint host. `None` for a run with no seam into this
+    /// emulator, which reaches no service at all.
+    pub api: Option<&'a super::guest_service_endpoint::ApiEndpoint>,
+}
+
+/// Written by hand rather than derived: the registers inside carry no useful `Debug`, and what is
+/// diagnosable here is which of the three readings an invocation was given.
+impl ::std::fmt::Debug for Reachable<'_> {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        formatter
+            .debug_struct("Reachable")
+            .field("dialing", &self.dialing.is_some())
+            .field("served", &self.served.is_some())
+            .field("inside", &self.inside.is_some())
+            .field("api", &self.api.is_some())
+            .finish()
+    }
+}
+
 impl Sockets {
     /// Answer ONE call the guest made on this seam: `verb` with `document`, within `within` —
     /// what the run has left of its deadline, which bounds every wait this call makes.
     ///
-    /// `dialing` is the register of the planes this emulator has opened and the addresses they
-    /// answer at; `None` where the engine vends none, and then no address answers at all,
-    /// which is the position every address was in before a service opened a plane. `inside` is
-    /// the VPC this invocation's function is ATTACHED to ([`super::vpc_network`]), and `None`
-    /// for a function attached to none — which then has no route to a VPC address at all.
-    /// `runtime` is the async runtime the plane's own handler runs on, which this blocking call
-    /// drives the connection on.
+    /// `reach` is what this invocation can reach at all ([`Reachable`]), and `runtime` is the
+    /// async runtime the plane's own handler runs on, which this blocking call drives the
+    /// connection on.
     pub fn answered(
         &self,
-        dialing: Option<&DialablePlanes>,
-        inside: Option<&VpcAttachment>,
+        reach: Reachable<'_>,
         runtime: &Handle,
         verb: &str,
         document: &str,
@@ -472,12 +596,13 @@ impl Sockets {
     ) -> String {
         let answered = match ::serde_json::from_str::<Value>(document) {
             Ok(asked) => match verb {
-                "connect" => self.connected(dialing, inside, runtime, &asked, within),
-                "resolve" => resolved_name(inside, &asked),
-                "route" => self.routed(inside, &asked),
-                "datagram" => self.delivered(inside, &asked),
+                "connect" => self.connected(reach, runtime, &asked, within),
+                "resolve" => resolved_name(reach, &asked),
+                "route" => self.routed(reach, &asked),
+                "datagram" => self.delivered(reach, &asked),
                 "send" => self.sent(runtime, &asked, within),
                 "recv" => self.received(runtime, &asked, within),
+                "ready" => self.ready(runtime, &asked, within),
                 "close" => self.closed(&asked),
                 "shutdown" => self.shut(runtime, &asked, within),
                 "tls" => self.secured(runtime, &asked, within),
@@ -522,8 +647,7 @@ impl Sockets {
     /// Open ONE connection to the address the guest named.
     fn connected(
         &self,
-        dialing: Option<&DialablePlanes>,
-        inside: Option<&VpcAttachment>,
+        reach: Reachable<'_>,
         runtime: &Handle,
         asked: &Value,
         within: Duration,
@@ -555,7 +679,9 @@ impl Sockets {
         // which answers a query carried on a connection to its port as well as one carried in
         // a datagram ([`dns_connection`]). An address neither answers at is answered as a host
         // answers one.
-        let dialed = dialing.and_then(|dialing| dialing.dialable(&host, port));
+        let dialed = reach
+            .dialing
+            .and_then(|dialing| dialing.dialable(&host, port));
         let waiting = clamped(asked, within);
         // Where the connection LEAVES from, read off the same route a datagram's is
         // ([`Self::source_toward`]): the private address of the interface the function's VPC
@@ -563,7 +689,7 @@ impl Sockets {
         // plane served in this process. A destination the attachment has no source for leaves
         // the socket bound to nothing, which is what an unbound socket reports. Read BEFORE
         // the connections are locked, because the route lends a port out of the same state.
-        let source = self.source_toward(inside, &host).ok();
+        let source = self.source_toward(reach, &host).ok();
         // WHO the plane is serving, as the plane's own protocol states its client: a data
         // plane of this emulator is published at an address of THIS MACHINE, so the transport
         // is a pipe inside the process — but the client is the FUNCTION, which reaches the
@@ -582,7 +708,8 @@ impl Sockets {
         // is the address the socket's own `getsockname` reports to the guest. That is what the
         // plane is told then — so every connection this seam opens states where it came from,
         // and no plane that names its client has to invent one.
-        let from = inside
+        let from = reach
+            .inside
             .and_then(VpcAttachment::private_address)
             .map(|address| {
                 ::std::net::SocketAddr::new(
@@ -607,12 +734,36 @@ impl Sockets {
                 })?;
                 (authority, wire, None)
             }
-            None => match dns_connection(inside, &host, port, runtime) {
+            None => match dns_connection(reach, &host, port, runtime) {
                 Some(answered) => {
                     let (authority, wire, answering) = answered?;
                     (authority, wire, Some(answering))
                 }
-                None => return Err(nothing_answers(inside, &host)),
+                // The API ENDPOINT of this emulator is the last address a connection can be
+                // opened to: a service's own endpoint host, or the address one resolves to, on
+                // a port a service endpoint answers on
+                // ([`super::guest_service_endpoint::addresses_the_api`]) — which is what a
+                // client library the deployment package SHIPS dials, having resolved the
+                // endpoint itself. The connection is a pipe whose other end that module serves
+                // into this emulator's router, opened by the same register that opens one to
+                // any plane this emulator holds.
+                None => match reach
+                    .api
+                    .filter(|_| super::guest_service_endpoint::addresses_the_api(&host, port))
+                {
+                    Some(api) => {
+                        let plane = api.as_plane();
+                        let wire = runtime.block_on(async {
+                            match ::tokio::time::timeout(waiting, plane.dial(from)).await {
+                                Ok(Ok(wire)) => Ok(wire),
+                                Ok(Err(error)) => Err(Failure::of_io(&error)),
+                                Err(_elapsed) => Err(Failure::timed_out()),
+                            }
+                        })?;
+                        (format!("{host}:{port}"), wire, None)
+                    }
+                    None => return Err(nothing_answers(reach, &host)),
+                },
             },
         };
         let mut held = self.locked();
@@ -624,6 +775,8 @@ impl Sockets {
             Connection {
                 wire: Some(wire),
                 secured: false,
+                standing: Vec::new(),
+                ended: false,
                 answering,
             },
         );
@@ -640,13 +793,13 @@ impl Sockets {
 
     /// The address a datagram or a connection toward the address this call names LEAVES from:
     /// the route lookup a host performs before it sends one.
-    fn routed(&self, inside: Option<&VpcAttachment>, asked: &Value) -> Result<Value, Failure> {
+    fn routed(&self, reach: Reachable<'_>, asked: &Value) -> Result<Value, Failure> {
         let host = host_of(asked);
         // A route is looked up toward an address AND a port, as a host's own lookup is: the
         // port decides nothing about which interface answers, but a call that names none is
         // not one this seam makes.
         port_of(asked)?;
-        let (source, source_port) = self.source_toward(inside, &host)?;
+        let (source, source_port) = self.source_toward(reach, &host)?;
         Ok(json!({ "source": source, "sourcePort": source_port }))
     }
 
@@ -661,16 +814,14 @@ impl Sockets {
     /// attachment has no route to is answered the way a host with no route to it answers one,
     /// with nothing sent.
     ///
-    /// An address of THIS MACHINE is the one case a datagram is REFUSED: the only datagram
-    /// service this emulator runs is the in-process X-Ray daemon, which a handler delivers to
-    /// without reaching this seam at all, so every other port of this machine has nothing
-    /// bound to it — and a datagram to an unbound port of a reachable host is refused, which
-    /// is what the sender reads off the port-unreachable the host answers with.
-    fn delivered(
-        &self,
-        inside: Option<&VpcAttachment>,
-        asked: &Value,
-    ) -> Result<Value, Failure> {
+    /// An address of THIS MACHINE is REFUSED unless a datagram service of this emulator answers
+    /// there: the two it runs are the in-process X-Ray daemon, which a handler delivers to
+    /// without reaching this seam at all, and the authoritative DNS of this account's public
+    /// hosted zones, whose name servers answer at an address of this machine in process
+    /// ([`::service_common::authoritative_dns`]). Every other port of this machine has nothing
+    /// bound to it — and a datagram to an unbound port of a reachable host is refused, which is
+    /// what the sender reads off the port-unreachable the host answers with.
+    fn delivered(&self, reach: Reachable<'_>, asked: &Value) -> Result<Value, Failure> {
         let host = host_of(asked);
         let port = port_of(asked)?;
         let payload = payload_of(asked)?;
@@ -680,8 +831,21 @@ impl Sockets {
             )));
         }
         // The route first: a datagram toward an address with no route is never handed over.
-        let (source, source_port) = self.source_toward(inside, &host)?;
-        if this_machine(&host) {
+        let (source, source_port) = self.source_toward(reach, &host)?;
+        // WHICH address the datagram is addressed to, as this environment's own resolver answers
+        // it ([`super::guest_resolver`]) — the same reading the route was looked up through, so
+        // a datagram is delivered to the address a handler resolving the name itself would
+        // address.
+        let destination = super::guest_resolver::addresses_of(reach.inside, reach.served, &host)
+            .into_iter()
+            .next();
+        // WHICH name server of this emulator answers at that address, if one does: a query
+        // carried to it is answered out of the zone's own record sets rather than by the
+        // resolver of any VPC.
+        let name_server = destination
+            .zip(reach.served)
+            .filter(|(server, served)| served.answers_at(*server, port));
+        if name_server.is_none() && this_machine(&host) {
             return Err(Failure::refused());
         }
         {
@@ -693,12 +857,14 @@ impl Sockets {
             }
             held.datagrams += 1;
         }
-        let answered = host
-            .parse::<::std::net::Ipv4Addr>()
-            .ok()
-            .zip(inside)
-            .and_then(|(destination, inside)| inside.dns_reply(destination, port, &payload))
-            .map(|reply| ::base64::engine::general_purpose::STANDARD.encode(reply));
+        let answered = match (name_server, destination) {
+            (Some((server, served)), _addressed) => served.reply(server, port, &payload),
+            (None, Some(::std::net::IpAddr::V4(destination))) => reach
+                .inside
+                .and_then(|inside| inside.dns_reply(destination, port, &payload)),
+            (None, _unreachable) => None,
+        }
+        .map(|reply| ::base64::engine::general_purpose::STANDARD.encode(reply));
         Ok(json!({
             "source": source,
             "sourcePort": source_port,
@@ -716,25 +882,26 @@ impl Sockets {
     /// address is answered by what resolves it, which is nothing but this machine's own names.
     fn source_toward(
         &self,
-        inside: Option<&VpcAttachment>,
+        reach: Reachable<'_>,
         host: &str,
     ) -> Result<(String, u16), Failure> {
         // WHICH address the destination is, as the environment's own resolver answers it
         // ([`super::guest_resolver`]): an address is itself, and a name is what that resolver
         // holds for it — so a route is looked up toward the same address a handler resolving
         // the name itself would then address.
-        let address = *super::guest_resolver::addresses_of(inside, host)
+        let address = *super::guest_resolver::addresses_of(reach.inside, reach.served, host)
             .first()
             .ok_or_else(Failure::unresolved)?;
         if address.is_loopback() || bound_to(address) {
             return Ok((address.to_string(), self.lent_port()));
         }
         let ::std::net::IpAddr::V4(destination) = address else {
-            return Err(nothing_answers(inside, host));
+            return Err(nothing_answers(reach, host));
         };
-        let source = inside
+        let source = reach
+            .inside
             .and_then(|inside| inside.source_toward(destination))
-            .ok_or_else(|| nothing_answers(inside, host))?;
+            .ok_or_else(|| nothing_answers(reach, host))?;
         Ok((source.to_string(), self.lent_port()))
     }
 
@@ -777,6 +944,13 @@ impl Sockets {
     }
 
     /// Read what has arrived on one connection.
+    ///
+    /// Served from what is already STANDING on the connection first, because a readiness
+    /// reading that found this connection ready left it there ([`Self::ready`]). A connection
+    /// with nothing on it is read from the wire, waiting as long as the call was given — and
+    /// where that call is a NON-BLOCKING one (`waiting` of zero, which is what a socket a
+    /// program put in non-blocking mode asks for) it is answered the way a non-blocking read
+    /// with nothing to read is, instead of waiting at all.
     fn received(
         &self,
         runtime: &Handle,
@@ -789,7 +963,7 @@ impl Sockets {
             .and_then(Value::as_u64)
             .map_or(0, |size| usize::try_from(size).unwrap_or(MAX_BYTES_PER_CALL))
             .min(MAX_BYTES_PER_CALL);
-        let waiting = clamped(asked, within);
+        let waiting = waited(asked, within);
         let mut held = self.locked();
         let Open {
             connections, read, ..
@@ -799,18 +973,113 @@ impl Sockets {
                 "one invocation may read {MAX_BYTES_EACH_WAY} bytes from its connections"
             )));
         }
+        // Never past the ceiling: what is left of the invocation's read budget bounds this
+        // read, as what is left of its write budget bounds a write.
+        let room = size.min(MAX_BYTES_EACH_WAY - *read);
         let connection = connections
             .get_mut(&handle)
             .ok_or_else(Failure::not_connected)?;
-        // Never past the ceiling: what is left of the invocation's read budget bounds this
-        // read, as what is left of its write budget bounds a write.
-        let size = size.min(MAX_BYTES_EACH_WAY - *read);
-        let mut buffer = vec![0_u8; size];
-        let arrived = connection.read(runtime, &mut buffer, waiting)?;
-        *read += arrived;
+        if !connection.arrived() {
+            // ONE look at the wire even where the call does not wait: a non-blocking read
+            // answers with what has ALREADY arrived, and says there is nothing only when
+            // nothing has.
+            match connection.fill(runtime, waiting, room.max(1)) {
+                Ok(took) => *read += took,
+                Err(failed) if waiting.is_zero() && failed.kind == "timeout" => {
+                    return Err(Failure::would_block())
+                }
+                Err(failed) => return Err(failed),
+            }
+        }
+        let taken = connection.take(size);
         Ok(json!({
-            "data": ::base64::engine::general_purpose::STANDARD.encode(&buffer[..arrived]),
+            "data": ::base64::engine::general_purpose::STANDARD.encode(&taken),
         }))
+    }
+
+    /// WHICH of the connections a call names have something for a read, which is what a client
+    /// that multiplexes its connections asks before it reads one.
+    ///
+    /// A connection is reported ready when bytes it has not been read of are standing on it,
+    /// when the plane has closed its end (the end of file a read then sees) or when the
+    /// connection is gone (the failure that read then raises). Nothing else is reported: a
+    /// connection nothing has arrived on is left out, which is what a wait that found nothing
+    /// answers.
+    ///
+    /// `wait` asks this call to WAIT for the first of them to become ready, no longer than the
+    /// timeout it carries — a wait that CAN end, because the plane at the other end of these
+    /// connections is served beside this invocation and writes while the guest waits.
+    fn ready(&self, runtime: &Handle, asked: &Value, within: Duration) -> Result<Value, Failure> {
+        let handles: Vec<u64> = asked
+            .get("handles")
+            .and_then(Value::as_array)
+            .map(|named| named.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        let waiting = match asked.get("wait").and_then(Value::as_bool).unwrap_or(false) {
+            true => clamped(asked, within),
+            false => Duration::ZERO,
+        };
+        let deadline = Instant::now() + waiting;
+        loop {
+            let (ready, looked) = self.ready_now(runtime, &handles, deadline)?;
+            // A wait with nothing to look at ends where it began: there is no connection of
+            // this invocation among the handles, so nothing is ever going to arrive on one.
+            if !ready.is_empty() || looked == 0 || Instant::now() >= deadline {
+                return Ok(json!({ "ready": ready }));
+            }
+        }
+    }
+
+    /// ONE look at each of `handles`: the ones that have something for a read, having given a
+    /// connection with nothing on it a slice of the wait to let a byte arrive on it — beside
+    /// HOW MANY of the handles named a connection of this invocation at all.
+    fn ready_now(
+        &self,
+        runtime: &Handle,
+        handles: &[u64],
+        deadline: Instant,
+    ) -> Result<(Vec<u64>, usize), Failure> {
+        let mut ready: Vec<u64> = Vec::new();
+        let mut looked = 0_usize;
+        let mut held = self.locked();
+        let Open {
+            connections, read, ..
+        } = &mut *held;
+        for handle in handles {
+            let Some(connection) = connections.get_mut(handle) else {
+                // A handle naming no connection of this invocation is no connection to wait
+                // on; the read a program makes on it answers for one that is not connected.
+                continue;
+            };
+            looked += 1;
+            if connection.arrived() {
+                ready.push(*handle);
+                continue;
+            }
+            // A connection whose read budget is spent has nothing more to take off the wire,
+            // and the read that follows says so rather than waiting here.
+            let room = MAX_BYTES_EACH_WAY.saturating_sub(*read);
+            if room == 0 {
+                ready.push(*handle);
+                continue;
+            }
+            // One look at the wire per connection, given what is left of the wait in slices:
+            // a wait of nothing at all is still a look, because a byte already standing on
+            // the wire is one the caller is ready for.
+            let slice = READY_SLICE.min(deadline.saturating_duration_since(Instant::now()));
+            match connection.fill(runtime, slice, READY_CHUNK_BYTES.min(room)) {
+                Ok(took) => {
+                    *read += took;
+                    ready.push(*handle);
+                }
+                // Nothing arrived inside this slice, which is a connection that is not ready.
+                Err(failed) if failed.kind == "timeout" => {}
+                // A connection that is GONE has something for a read: the failure the read
+                // raises, which is how a program learns its peer went away.
+                Err(_failed) => ready.push(*handle),
+            }
+        }
+        Ok((ready, looked))
     }
 
     /// Close one connection, which ends the plane's own side of it.
@@ -872,31 +1141,53 @@ impl Sockets {
     }
 }
 
-/// The connection a query carried to the DNS of the function's OWN VPC runs on: the client end
-/// of a pipe whose other end that VPC's resolver answers on
-/// ([`VpcAttachment::carry_dns_connection`]).
+/// The connection a query carried to a DNS server of this emulator runs on: the client end of a
+/// pipe whose other end that server answers on — the DNS of the function's OWN VPC
+/// ([`VpcAttachment::carry_dns_connection`]), and the name servers a public hosted zone of this
+/// account is delegated to
+/// ([`::service_common::authoritative_dns::AuthoritativeDnsPlane::carry_connection`]).
 ///
-/// `None` when the address this call names is not one the function's VPC answers DNS at, which
-/// leaves the connection to be answered the way a host answers one with nothing there. An `Err`
-/// when it IS such an address but no rule of the interface it sits behind admits a connection to
-/// it from this function: the packet that would open the connection is dropped, so the client
-/// waits for an answer that never comes — the same stop a dropped datagram comes to.
+/// `None` when the address this call names is not one either answers DNS at, which leaves the
+/// connection to be answered the way a host answers one with nothing there. An `Err` when it IS
+/// an address of the function's VPC but no rule of the interface it sits behind admits a
+/// connection to it from this function: the packet that would open the connection is dropped, so
+/// the client waits for an answer that never comes — the same stop a dropped datagram comes to.
 ///
 /// The address is read the way every other destination of this seam is: through the resolver of
 /// this execution environment ([`super::guest_resolver`]), so a connection is opened toward the
 /// same address a handler resolving the name itself would then address.
 fn dns_connection(
-    inside: Option<&VpcAttachment>,
+    reach: Reachable<'_>,
     host: &str,
     port: u16,
     runtime: &Handle,
 ) -> Option<Result<ServedConnection, Failure>> {
-    let inside = inside?;
-    let ::std::net::IpAddr::V4(destination) =
-        super::guest_resolver::addresses_of(Some(inside), host)
-            .into_iter()
-            .next()?
-    else {
+    let address = super::guest_resolver::addresses_of(reach.inside, reach.served, host)
+        .into_iter()
+        .next()?;
+    // A name server of this emulator's own hosted zones answers at its port over a connection
+    // as well as in a datagram, whichever VPC the function is attached to — it stands behind no
+    // interface of the account, so no security group decides the connection.
+    if let Some(served) = reach
+        .served
+        .filter(|served| served.answers_at(address, port))
+    {
+        let (client_end, server_end) = ::tokio::io::duplex(DNS_PIPE_BYTES);
+        let answering = served.clone();
+        let serving = runtime.spawn(async move {
+            let mut server_end = server_end;
+            answering
+                .carry_connection(address, port, &mut server_end)
+                .await;
+        });
+        return Some(Ok((
+            format!("{address}:{port}"),
+            Box::new(client_end),
+            serving,
+        )));
+    }
+    let inside = reach.inside?;
+    let ::std::net::IpAddr::V4(destination) = address else {
         return None;
     };
     match inside.dns_admission(destination, port, PROTOCOL_TCP) {
@@ -933,8 +1224,8 @@ type ServedConnection = (String, ListenerConn, ::tokio::task::JoinHandle<()>);
 /// address is here and nothing is listening on that port — no route for an address of another
 /// host, and a name that resolves to nothing for a name this environment's resolver holds no
 /// address under.
-fn nothing_answers(inside: Option<&VpcAttachment>, host: &str) -> Failure {
-    let Some(address) = super::guest_resolver::addresses_of(inside, host)
+fn nothing_answers(reach: Reachable<'_>, host: &str) -> Failure {
+    let Some(address) = super::guest_resolver::addresses_of(reach.inside, reach.served, host)
         .into_iter()
         .next()
     else {
@@ -948,17 +1239,20 @@ fn nothing_answers(inside: Option<&VpcAttachment>, host: &str) -> Failure {
 
 /// The addresses a NAME has, as the resolver of this execution environment answers it
 /// ([`super::guest_resolver`]) — one entry per address, naming the family it belongs to, in
-/// the order the resolver answers them.
+/// the order the resolver answers them, beside the CANONICAL name the lookup ended at and the
+/// aliases it passed through on the way, which is the rest of what a lookup asking for the
+/// whole answer reports.
 ///
 /// A name that resolver holds no address under is answered as a name that does not exist,
 /// which is what the guest raises for one.
-fn resolved_name(inside: Option<&VpcAttachment>, asked: &Value) -> Result<Value, Failure> {
+fn resolved_name(reach: Reachable<'_>, asked: &Value) -> Result<Value, Failure> {
     let host = host_of(asked);
-    let addresses = super::guest_resolver::addresses_of(inside, &host);
-    if addresses.is_empty() {
+    let resolved = super::guest_resolver::resolution_of(reach.inside, reach.served, &host);
+    if resolved.addresses.is_empty() {
         return Err(Failure::unresolved());
     }
-    let answered: Vec<Value> = addresses
+    let answered: Vec<Value> = resolved
+        .addresses
         .iter()
         .map(|address| {
             json!({
@@ -967,7 +1261,11 @@ fn resolved_name(inside: Option<&VpcAttachment>, asked: &Value) -> Result<Value,
             })
         })
         .collect();
-    Ok(json!({ "addresses": answered }))
+    Ok(json!({
+        "addresses": answered,
+        "canonical": resolved.canonical,
+        "aliases": resolved.aliases,
+    }))
 }
 
 /// Whether `address` is the interface the core binds its listeners on, as the operator chose
@@ -1057,6 +1355,22 @@ fn clamped(asked: &Value, within: Duration) -> Duration {
         .unwrap_or(WAIT_CEILING);
     let bounded = asked.min(WAIT_CEILING).min(within);
     bounded.max(Duration::from_millis(1))
+}
+
+/// How long one call may wait where the socket it was made on may be a NON-BLOCKING one: zero
+/// for a call the guest made on a socket a program put in non-blocking mode, and what
+/// [`clamped`] allows for every other.
+///
+/// Kept apart from [`clamped`] because the two answer different questions: a call that waits is
+/// bounded, and a call on a non-blocking socket does not wait at all — it is answered with
+/// what the socket has, or with the error a non-blocking call with nothing to answer raises
+/// ([`Failure::would_block`]). A call that says nothing about its blocking mode is a call that
+/// waits, so every existing caller of this seam is unchanged.
+fn waited(asked: &Value, within: Duration) -> Duration {
+    match asked.get("blocking").and_then(Value::as_bool) {
+        Some(false) => Duration::ZERO,
+        _ => clamped(asked, within),
+    }
 }
 
 /// The name a session this seam negotiates is verified under.
@@ -1166,8 +1480,11 @@ pub const STREAM_SOURCE: &str = r#"
 import base64 as _base64
 import io as _io
 
+import _lambda_pipes as _pipes
+
 # The numbers a host answers these failures with, which a program reads off `errno`.
 _EBADF = 9
+_EAGAIN = 11
 _EPIPE = 32
 _ECONNRESET = 104
 _EISCONN = 106
@@ -1208,6 +1525,8 @@ def _stream_failure(failed):
         return ConnectionRefusedError(number, message)
     if kind == "reset":
         return ConnectionResetError(number, message)
+    if kind == "wouldblock":
+        return BlockingIOError(number or _EAGAIN, message)
     if kind == "tls":
         return _TlsFailed(message)
     if number is not None:
@@ -1315,6 +1634,17 @@ def _stream_send(sock, data):
     return int(answered.get("sent") or 0)
 
 
+def _stream_blocking(sock):
+    """Whether a call on this socket WAITS for its answer.
+
+    A socket a program put in NON-BLOCKING mode (`setblocking(False)`, or a timeout of zero)
+    does not wait: a call on it is answered with what the socket has, or with the error a
+    non-blocking call that has nothing to answer raises. Every other socket waits — as long as
+    its own timeout allows, and the runtime bounds that by what is left of the invocation.
+    """
+    return sock._timeout != 0.0
+
+
 def _stream_recv(sock, size):
     """Read what has arrived, up to `size` bytes. An empty answer is the peer's end of file."""
     handle = _stream_handle(sock)
@@ -1328,9 +1658,116 @@ def _stream_recv(sock, size):
         return b""
     answered = _stream_asked(
         "recv",
-        {"handle": handle, "size": size, "timeout": _stream_seconds(sock._timeout)},
+        {
+            "handle": handle,
+            "size": size,
+            "timeout": _stream_seconds(sock._timeout),
+            "blocking": _stream_blocking(sock),
+        },
     )
     return _base64.b64decode(answered.get("data") or "")
+
+
+def _stream_ready(handles, seconds, waiting):
+    """Which of `handles` have something for a read: the bytes their plane wrote standing on
+    them, the end of file it closed its end with, or the failure a gone connection raises.
+
+    `waiting` asks the host to WAIT for the first of them, no longer than `seconds`. Such a
+    wait can really end: the plane at the other end of these connections is served beside this
+    invocation, so it writes while the guest waits.
+    """
+    answered = _stream_asked(
+        "ready",
+        {"handles": list(handles), "timeout": seconds, "wait": bool(waiting)},
+    )
+    return list(answered.get("ready") or ())
+
+
+class _Descriptor(object):
+    """The DESCRIPTOR one socket of this invocation is watched by.
+
+    A program that multiplexes its connections registers each socket with the waiting
+    interface, which reads the socket's descriptor off `fileno()` and asks this environment's
+    own descriptor table what that descriptor has (`_lambda_pipes`, where the connected pairs
+    a run opens in process are held too). So a socket of this runtime holds one of those
+    descriptors, and the readings the waiting interface takes off it are these.
+
+    Nothing here invents readiness: a stream socket is readable when the bytes its plane wrote
+    are standing on its connection or the plane has closed it, and a datagram socket when a
+    reply it has not read yet has arrived.
+    """
+
+    def __init__(self, sock):
+        self._sock = sock
+        self._fd = _pipes.attach(self)
+
+    def fileno(self):
+        """The descriptor this socket is watched by, and -1 once it has given it up."""
+        return -1 if self._fd is None else self._fd
+
+    def release(self):
+        """Give this descriptor back to the table, and answer what it was."""
+        held = self.fileno()
+        if self._fd is not None:
+            _pipes.detach(self._fd)
+            self._fd = None
+        return held
+
+    def stale(self):
+        """Whether the socket this descriptor was handed to is closed, which is what lets the
+        table reclaim a descriptor a program never gave back."""
+        return bool(self._sock._closed)
+
+    def handle(self):
+        """The connection this descriptor's socket holds, which is what a wait names; `None`
+        for a socket holding none and for a datagram socket, which holds no connection."""
+        sock = self._sock
+        if sock._closed or not sock._is_stream():
+            return None
+        return sock._handle
+
+    def readable(self):
+        sock = self._sock
+        if sock._closed:
+            return False
+        if not sock._is_stream():
+            return bool(sock._arrived)
+        if sock._handle is None:
+            return False
+        return bool(_stream_ready([sock._handle], 0.0, False))
+
+    def writable(self):
+        """Whether a write on this socket would not wait.
+
+        A connection of this runtime is carried by the host as the call is made, and a write on
+        a socket holding none is answered where it is made rather than waiting — so an open
+        socket takes a write, and one a program closed takes none.
+        """
+        return not self._sock._closed
+
+
+def _stream_wait(fds, seconds):
+    """Wait until one of the STREAM SOCKETS among `fds` has something for a read.
+
+    This is what the waiting interface calls for the descriptors it is watching
+    (`_lambda_pipes.wait`): the sockets among them are waited on together, so a wait ends as
+    soon as the first of them has something. `False` where none of them is a socket holding a
+    connection, which leaves the wait to whatever else is watching.
+    """
+    handles = []
+    for fd in fds:
+        holder = _pipes.held(fd)
+        if isinstance(holder, _Descriptor):
+            handle = holder.handle()
+            if handle is not None and handle not in handles:
+                handles.append(handle)
+    if not handles:
+        return False
+    _stream_ready(handles, seconds, True)
+    return True
+
+
+_pipes.register_waiter(_stream_wait)
 
 
 def _stream_recv_into(sock, buffer, nbytes=None):
@@ -1464,7 +1901,7 @@ mod tests {
             ("a name that resolves", "example.com", "other", Some(ENETUNREACH)),
         ];
         for (case, host, kind, errno) in rows {
-            let failed = nothing_answers(None, host);
+            let failed = nothing_answers(Reachable::default(), host);
             assert_eq!(
                 failed.kind, *kind,
                 "case {case:?}: expected the {kind} failure, got {:?}",
@@ -1541,8 +1978,13 @@ mod tests {
             ("a document that is not one", "connect", "not a document"),
             ("a handle that names no connection", "recv", "{\"handle\":7,\"size\":1}"),
         ] {
-            let answered =
-                sockets.answered(None, None, &runtime, verb, document, Duration::from_secs(1));
+            let answered = sockets.answered(
+                Reachable::default(),
+                &runtime,
+                verb,
+                document,
+                Duration::from_secs(1),
+            );
             assert!(
                 answered.contains("\"error\""),
                 "case {case:?}: expected a reported failure, got {answered}"
@@ -1616,8 +2058,7 @@ mod tests {
         for (case, host, expected, route_errno, datagram_errno) in rows {
             let asked = json!({ "host": host, "port": 53, "data": "" }).to_string();
             let routed = sockets.answered(
-                None,
-                None,
+                Reachable::default(),
                 &runtime,
                 "route",
                 &asked,
@@ -1654,8 +2095,7 @@ mod tests {
             // this emulator answers one at this machine, and every other address has no
             // route.
             let delivered = sockets.answered(
-                None,
-                None,
+                Reachable::default(),
                 &runtime,
                 "datagram",
                 &asked,
@@ -1712,8 +2152,10 @@ mod tests {
         for (case, host, port, errno) in rows {
             let asked = json!({ "host": host, "port": port, "timeout": 1.0 }).to_string();
             let answered = sockets.answered(
-                Some(&planes),
-                None,
+                Reachable {
+                    dialing: Some(&planes),
+                    ..Reachable::default()
+                },
                 &runtime,
                 "connect",
                 &asked,
@@ -1787,8 +2229,10 @@ mod tests {
         // handler calls it: off the runtime's own threads.
         let (opened, received) = ::tokio::task::spawn_blocking(move || {
             let opened = sockets.answered(
-                Some(&planes),
-                None,
+                Reachable {
+                    dialing: Some(&planes),
+                    ..Reachable::default()
+                },
                 &runtime,
                 "connect",
                 &json!({ "host": "127.0.0.1", "port": port, "timeout": 5.0 }).to_string(),
@@ -1799,8 +2243,10 @@ mod tests {
                 .and_then(|answer| answer.get("handle").and_then(Value::as_u64))
                 .unwrap_or_default();
             let received = sockets.answered(
-                Some(&planes),
-                None,
+                Reachable {
+                    dialing: Some(&planes),
+                    ..Reachable::default()
+                },
                 &runtime,
                 "recv",
                 &json!({ "handle": handle, "size": 64, "timeout": 5.0 }).to_string(),
@@ -1843,5 +2289,117 @@ mod tests {
             Some(source.as_str()),
             "the guest's own reading of the socket names the same interface, got {opened}"
         );
+    }
+
+    /// A name server of this emulator that answers at ONE address and echoes back what it was
+    /// asked, for the rows below: the stand-in for the service that owns hosted zones, which
+    /// records its own authoritative DNS in this register when it is mounted on the engine.
+    struct OneNameServer {
+        /// The address it answers DNS at.
+        address: ::std::net::IpAddr,
+    }
+
+    impl ::service_common::authoritative_dns::AuthoritativeDns for OneNameServer {
+        fn name_server_addresses(&self, name: &str) -> Vec<::std::net::IpAddr> {
+            if name.trim_end_matches('.') == "ns-7.awsdns-11.org" {
+                return vec![self.address];
+            }
+            Vec::new()
+        }
+
+        fn answers_at(&self, server: ::std::net::IpAddr, port: u16) -> bool {
+            server == self.address
+                && port == ::service_common::authoritative_dns::DNS_PORT
+        }
+
+        fn reply(
+            &self,
+            server: ::std::net::IpAddr,
+            port: u16,
+            query: &[u8],
+        ) -> Option<Vec<u8>> {
+            self.answers_at(server, port).then(|| query.to_vec())
+        }
+    }
+
+    /// RULE: a query a handler carries to a name server THIS EMULATOR answers for is delivered
+    /// to it and answered, whether or not the function is attached to a VPC — the published
+    /// host resolves to the address that server answers at, and a datagram to it is exchanged
+    /// rather than refused as a port of this machine with nothing bound to it.
+    ///
+    /// The rows differ along what the datagram is addressed to: the published name-server host,
+    /// the address it resolves to, another port of that same address, and an address of this
+    /// machine no name server answers at — which is still refused.
+    #[tokio::test]
+    async fn a_query_to_a_name_server_of_this_emulator_is_answered() {
+        let engine = ::engine::InMemoryEngine::new();
+        let served = ::service_common::authoritative_dns::AuthoritativeDnsPlane::of(&engine)
+            .expect("the engine vends the register");
+        let address = ::std::net::IpAddr::V4(::std::net::Ipv4Addr::LOCALHOST);
+        served.registering(::std::sync::Arc::new(OneNameServer { address }));
+        let sockets = Sockets::default();
+        let runtime = Handle::current();
+        let carried = ::base64::engine::general_purpose::STANDARD.encode(b"a query");
+        // (case, the destination, the port, whether a reply comes back, the errno otherwise)
+        let rows: &[(&str, &str, u16, bool, Option<i64>)] = &[
+            ("the published name-server host", "ns-7.awsdns-11.org", 53, true, None),
+            ("the address it answers at", "127.0.0.1", 53, true, None),
+            (
+                "another port of that address",
+                "127.0.0.1",
+                5353,
+                false,
+                Some(i64::from(ECONNREFUSED)),
+            ),
+            (
+                "a name no delegation of this emulator publishes",
+                "ns-8.awsdns-11.org",
+                53,
+                false,
+                Some(i64::from(EAI_NONAME)),
+            ),
+        ];
+        for (case, host, port, answered, errno) in rows {
+            let asked = json!({ "host": host, "port": port, "data": carried }).to_string();
+            let delivered = sockets.answered(
+                Reachable {
+                    served: Some(&served),
+                    ..Reachable::default()
+                },
+                &runtime,
+                "datagram",
+                &asked,
+                Duration::from_secs(1),
+            );
+            let reported: Value = ::serde_json::from_str(&delivered).expect("an answer document");
+            assert_eq!(
+                reported
+                    .get("error")
+                    .and_then(|error| error.get("errno"))
+                    .and_then(Value::as_i64),
+                *errno,
+                "case {case:?}: expected errno {errno:?}, got {delivered}"
+            );
+            let reply = reported
+                .get("data")
+                .and_then(Value::as_str)
+                .map(|data| {
+                    ::base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .unwrap_or_else(|error| panic!("case {case:?}: the reply ({error})"))
+                });
+            assert_eq!(
+                reply.is_some(),
+                *answered,
+                "case {case:?}: expected a reply to come back: {answered}, got {delivered}"
+            );
+            if *answered {
+                assert_eq!(
+                    reply.as_deref(),
+                    Some(b"a query".as_slice()),
+                    "case {case:?}: the reply is the server's own, got {delivered}"
+                );
+            }
+        }
     }
 }

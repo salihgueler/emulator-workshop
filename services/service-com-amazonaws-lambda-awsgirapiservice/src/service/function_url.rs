@@ -42,9 +42,11 @@
 //! (`crate::state::invoke_authorization::admits_function_url_request`), under the endpoint's
 //! own action `lambda:InvokeFunctionUrl`. A request presenting a credential speaks for that
 //! principal and is decided on its policies and the function's own; a request presenting NONE
-//! speaks for nobody, so the only `Principal` element that can name it is the wildcard — which
-//! is what makes such an endpoint PUBLIC exactly while the function's resource-based policy
-//! grants the invocation to everyone. A policy whose grants all name a principal, and a
+//! speaks for nobody, so the only `Principal` element that can name it is the wildcard, and no
+//! identity-based policy is in force on it — which is what makes such an endpoint PUBLIC
+//! exactly while the function's resource-based policy grants everyone BOTH actions such a
+//! request is performed under, the endpoint's own and the invocation behind it. A policy whose
+//! grants all name a principal, one granting a single one of those actions, and a
 //! function with no policy at all, admit no anonymous caller and refuse it the URL
 //! authorizer's whole `403` document ([`AUTHORIZER_FORBIDDEN_MESSAGE`]).
 
@@ -672,7 +674,7 @@ impl<Eng: Send + Sync + 'static> FunctionUrlPlane<Eng> {
             handler: resolved_config.handler.clone(),
             code_revision: record
                 .serving_revision_of(&executed_version, &resolved_config.revision_id),
-            variables: resolved_config.environment.clone(),
+            variables: resolved_config.environment.clone().unwrap_or_default(),
             memory_size: resolved_config.memory_size,
             ephemeral_storage_mb: resolved_config.ephemeral_storage_mb,
             timeout: resolved_config.timeout,
@@ -688,9 +690,12 @@ impl<Eng: Send + Sync + 'static> FunctionUrlPlane<Eng> {
             layer_zips: crate::state::layer_archives(&resolved_config.layers),
             payload: self.event_for(target, incoming, ctx, &trace.header),
             // A function URL request carries no `ClientContext` and no `TenantId`: both are
-            // members of the `Invoke` API, which this plane is not.
+            // members of the `Invoke` API, which this plane is not. Neither does it carry an
+            // Amazon Cognito identity for the context: what a URL request reports about its
+            // caller is in the EVENT it hands the handler, not in `context.identity`.
             client_context: None,
             tenant_id: None,
+            cognito_identity: None,
             request_id: request_id.to_string(),
             trace: Some(trace),
             // Which kind of environment serves it is the admission's to decide, once this
@@ -708,6 +713,15 @@ impl<Eng: Send + Sync + 'static> FunctionUrlPlane<Eng> {
                 &function_name,
                 &record.vpc_network_interface_ids,
             ),
+            // The FILE SYSTEMS the run mounts: each Amazon EFS access point the function's
+            // `FileSystemConfigs` name, resolved to the access point's own root directory and
+            // the files behind it (`crate::state::file_system_mounts`).
+            file_systems: crate::state::mounted_file_systems(
+                &*self.engine,
+                &record.region,
+                &resolved_config,
+                now,
+            ),
             // Where the run's log is delivered, and what the function's execution role may
             // do there (`crate::state::execution::log_delivery`): an invocation through a
             // function URL is an invocation of the function, so it logs like one.
@@ -720,6 +734,13 @@ impl<Eng: Send + Sync + 'static> FunctionUrlPlane<Eng> {
             // the time the run took and the failure it came to
             // (`crate::state::metrics`).
             metrics: Some(crate::state::InvocationMetrics::new(&*self.engine, &metered)),
+            // Whether the execution environment this invocation runs in is RESTORED FROM A
+            // SNAPSHOT, which is what gives it a restore phase at all
+            // (`crate::state::restores_from_a_snapshot`).
+            restored_from_a_snapshot: crate::state::restores_from_a_snapshot(
+                resolved_config.snap_start_apply_on.as_deref(),
+                &executed_version,
+            ),
             // The DELIVERY this URL serves in, which is what the run's answer is bounded by:
             // a `RESPONSE_STREAM` URL answers the bytes the handler wrote
             // ([`served_as_a_stream`]), under the response-streaming quota rather than the
@@ -798,7 +819,8 @@ impl<Eng: Send + Sync + 'static> FunctionUrlPlane<Eng> {
     /// the mounting serving an ANONYMOUS caller declares no auth scheme, so nothing
     /// authenticated it and it speaks for nobody — only a grant to the wildcard principal can
     /// name it, which is what makes a `NONE` URL public exactly while its function's policy
-    /// grants the invocation to everyone ("`NONE` – Bypass IAM authentication to create a
+    /// grants everyone every action the request is performed under ("`NONE` – Bypass IAM
+    /// authentication to create a
     /// public endpoint"). The mounting serving a credentialled caller declares the SigV4
     /// scheme, so the emulator VERIFIED that credential before this plane ran, and what the
     /// principal it speaks for may do is the union of its own policies and the function's.
@@ -857,7 +879,11 @@ const AUTH_TYPE_AWS_IAM: &str = "AWS_IAM";
 /// The `InvokeMode` whose URLs answer the bytes the handler WROTE rather than the response a
 /// value it returned describes: "RESPONSE_STREAM – Your function streams payload results as
 /// they become available".
-const INVOKE_MODE_RESPONSE_STREAM: &str = "RESPONSE_STREAM";
+///
+/// It is also what the ANSWER's framing is decided by, by the listener that writes it to the
+/// client's connection (`crate::state::function_url_endpoint`), so the one spelling of the
+/// value serves both.
+pub(crate) const INVOKE_MODE_RESPONSE_STREAM: &str = "RESPONSE_STREAM";
 
 /// Whether the URL `target` SERVES IN the response-streaming mode, which is the mode stored
 /// on it or the documented default when none ever was

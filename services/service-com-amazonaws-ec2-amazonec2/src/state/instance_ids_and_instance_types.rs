@@ -85,7 +85,10 @@ pub fn untaggable_resource_id<E>(resource_id: &str) -> crate::scaffolded::Scaffo
         // carries that other sentence, which names none of them).
         ("lt", specified_launch_template_id_not_found),
         ("ami", invalid_ami_id_not_found),
-        (KEY_PAIR_ID_PREFIX, invalid_key_pair_id_not_found),
+        // The key-pair wording that names the RESOURCE a tagging call was given rather than
+        // the `keyPairId` parameter it does not carry ([`invalid_key_pair_id_not_found`]
+        // carries that other sentence, which names the parameter).
+        (KEY_PAIR_ID_PREFIX, tagged_key_pair_id_not_found),
         (CAPACITY_BLOCK_ID_PREFIX, invalid_capacity_block_id_not_found),
         (
             CAPACITY_MANAGER_DATA_EXPORT_ID_PREFIX,
@@ -167,7 +170,7 @@ pub fn validate_tag_size<E>(
 }
 
 /// How many hexadecimal digits the LONG EC2 resource id form carries, the form every
-/// id this service mints uses (`i-00000000000000001`): "the form
+/// id this service mints uses (`i-0` and the identifier's sixteen digits): "the form
 /// `i-xxxxxxxxxxxxxxxxx`" of AWS's `InvalidInstanceID.Malformed` error-code entry,
 /// seventeen digits.
 pub const LONG_RESOURCE_ID_DIGITS: usize = 17;
@@ -202,8 +205,9 @@ pub const SHORT_RESOURCE_ID_DIGITS: usize = 8;
 ///   `InvalidInstanceID.Malformed`. The SHORT form carries no such spare bit, so nothing
 ///   constrains its leading digit.
 /// * The ALL-ZERO id, the value every client reaches for as a placeholder: AWS answers
-///   `i-00000000000000000` with `InvalidInstanceID.Malformed` too, and the mint counts
-///   from one, so no instance can ever hold the null id.
+///   `i-00000000000000000` with `InvalidInstanceID.Malformed` too, and the mint draws no
+///   identifier below [`ComAmazonawsEc2Amazonec2State::mint_instance_id`]'s own floor, so
+///   no instance can ever hold the null id.
 ///
 /// The SHORT form is a form EC2 READS even though it no longer ISSUES it: EC2 stopped
 /// handing out short resource ids when the long form was introduced, which is why nothing
@@ -269,12 +273,12 @@ pub fn instance_id_reads_as_one(id: &str) -> bool {
 /// digits, which EC2 hands out as an OBFUSCATED identifier: the service decodes it back to
 /// the resource it names before it looks anything up, which is why a value it cannot decode
 /// is answered `Invalid<Kind>.Malformed` and not as a resource that does not exist. The
-/// digits are what this service's own mints count in
-/// ([`ComAmazonawsEc2Amazonec2State::next_id`],
-/// [`ComAmazonawsEc2Amazonec2State::mint_instance_id`]), so reading them back is how this
-/// emulator decodes one.
+/// digits are the identifier itself: the one this service's mint for every other kind
+/// counts up ([`ComAmazonawsEc2Amazonec2State::next_id`]) and the one its instance mint
+/// draws ([`ComAmazonawsEc2Amazonec2State::mint_instance_id`]), so reading them back is how
+/// this emulator decodes one.
 ///
-/// The all-zero identifier is `None`: no mint counts from zero, so it is no identifier at
+/// The all-zero identifier is `None`: no mint issues it, so it is no identifier at
 /// all and the id-form readers already refuse it.
 pub fn long_form_identifier(id: &str) -> Option<u128> {
     let (_prefix, suffix) = id.rsplit_once('-')?;
@@ -303,22 +307,39 @@ impl ComAmazonawsEc2Amazonec2State {
     /// whose IDENTIFIER names another resource — the same answer for the same reason, one
     /// step further in.
     ///
-    /// The identifiers this service has issued are the ones its mints have counted:
-    /// [`Self::mint_instance_id`] counts INSTANCES, so an identifier at or below it is an
-    /// instance's own, whatever became of the instance; [`Self::next_id`] counts every other
-    /// kind, so an identifier at or below THAT one and above the instance mint was spent on
-    /// another resource. An identifier neither mint has reached is one this service has
-    /// issued to nothing at all, which is left to the lookup — the same conservative
-    /// direction [`Self::id_was_issued`] takes: a value the service may yet issue is
-    /// reported as a resource that does not exist rather than as an id it cannot read.
+    /// The identifiers this service has issued are the ones it has ALLOCATED:
+    /// [`Self::mint_instance_id`] draws an INSTANCE's own and records it
+    /// ([`Self::instance_identifier_was_issued`]), whatever became of the instance;
+    /// [`Self::next_id`] counts every other kind, so an identifier at or below THAT one that
+    /// no instance was allocated was spent on another resource. An identifier neither has
+    /// issued is one this service has issued to nothing at all, which is left to the lookup —
+    /// the same conservative direction [`Self::id_was_issued`] takes: a value the service may
+    /// yet issue is reported as a resource that does not exist rather than as an id it cannot
+    /// read.
     ///
     /// The retired SHORT form carries no identifier to decode (EC2 reads it without
     /// unobfuscation, [`instance_id_is_well_formed`]), so it is never refused here: a
     /// short-form id the account holds no instance for is simply absent.
     pub fn instance_id_identifies_another_resource(&self, instance_id: &str) -> bool {
         long_form_identifier(instance_id).is_some_and(|identifier| {
-            identifier > u128::from(self.next_instance) && identifier <= u128::from(self.id_counter)
+            !self.instance_identifier_was_issued(identifier)
+                && identifier <= u128::from(self.id_counter)
         })
+    }
+
+    /// Whether this service has allocated `identifier` to an instance of the account.
+    ///
+    /// The ONE question the instance-id decoders ask of the store
+    /// ([`instance_id_decodes_as_one`], [`Self::instance_id_identifies_another_resource`]):
+    /// the identifiers an instance id carries are DRAWN unpredictably rather than counted, so
+    /// what the service has issued is the set it recorded each draw in
+    /// ([`Self::mint_instance_id`]) and not a range below a counter. An identifier it never
+    /// drew is one no instance of this account was ever given, whether or not any instance
+    /// still holds it.
+    #[must_use]
+    pub fn instance_identifier_was_issued(&self, identifier: u128) -> bool {
+        u64::try_from(identifier)
+            .is_ok_and(|identifier| self.issued_instance_identifiers.contains(&identifier))
     }
 }
 
@@ -359,8 +380,8 @@ pub fn instance_id_decodes_as_one(
     instance_id: &str,
 ) -> bool {
     instance_id_is_well_formed(instance_id)
-        && !long_form_identifier(instance_id)
-            .is_some_and(|identifier| identifier > u128::from(store.next_instance))
+        && long_form_identifier(instance_id)
+            .is_none_or(|identifier| store.instance_identifier_was_issued(identifier))
 }
 
 /// Refuse the first id of `instance_ids` this service cannot READ, BEFORE any id of the
@@ -445,8 +466,9 @@ pub fn require_known_instance<E>(
 /// answered "Unable to unobfuscate ID." rather than as a resource that is not there — the
 /// reading [`ComAmazonawsEc2Amazonec2State::id_was_issued`] states for the kinds recorded
 /// taking it. The ids this service has issued as an instance's own are the ones
-/// [`ComAmazonawsEc2Amazonec2State::mint_instance_id`] has counted, so a long-form
-/// identifier above that counter is a value no instance of this account was ever given and
+/// [`ComAmazonawsEc2Amazonec2State::mint_instance_id`] has drawn
+/// ([`ComAmazonawsEc2Amazonec2State::instance_identifier_was_issued`]), so a long-form
+/// identifier it never drew is a value no instance of this account was ever given and
 /// the describe cannot decode it. The retired SHORT form carries no identifier to decode
 /// ([`instance_id_is_well_formed`]), so it is looked up and reported absent, which is what
 /// `DescribeInstances` was recorded answering for one.
@@ -940,6 +962,42 @@ pub fn architecture_for(instance_type: &str) -> String {
     }
 }
 
+/// Why a launch of `instance_type` from an AMI built for `image_architecture` cannot be
+/// carried out — or `None` when the two agree, which is the launch EC2 makes.
+///
+/// "Specify an instance type and an AMI that have matching architectures": an instance runs
+/// the machine code its AMI holds, so an image built for a processor the type does not have
+/// cannot boot on it, and the launch is refused instead of attempted. Which architectures a
+/// type admits is this module's own fact ([`architecture_for`] and the 32-bit AMIs the
+/// previous-generation sizes still run, [`supported_architectures`]) rather than a comparison
+/// a consumer makes for itself.
+///
+/// An empty `image_architecture` is an image that declares none, so there is nothing for the
+/// type to disagree with and nothing is refused: a launch is stopped by what the store HOLDS,
+/// never by what it does not.
+pub fn architecture_mismatch_message(
+    image_architecture: &str,
+    instance_type: &str,
+) -> Option<String> {
+    if image_architecture.is_empty() {
+        return None;
+    }
+    let architecture = architecture_for(instance_type);
+    if supported_architectures(instance_type, &architecture)
+        .iter()
+        .any(|supported| supported == image_architecture)
+    {
+        return None;
+    }
+    Some(format!(
+        "The architecture '{architecture}' of the specified instance type does not match the \
+         architecture '{image_architecture}' of the specified AMI. Specify an instance type and \
+         an AMI that have matching architectures, and try again. You can use \
+         'describe-instance-types' or 'describe-images' to discover the architecture of the \
+         instance type or AMI."
+    ))
+}
+
 /// The reason EC2 records on a state change a caller asked for, naming the
 /// instant it happened.
 ///
@@ -992,6 +1050,21 @@ pub const INSTANCE_STATE_REASON_USER_INITIATED_SHUTDOWN: &str = "Client.UserInit
 /// (`StateReason$Message`).
 pub const INSTANCE_STATE_REASON_MESSAGE_USER_INITIATED_SHUTDOWN: &str =
     "Client.UserInitiatedShutdown: User initiated shutdown";
+
+/// The `StateReason$Code` EC2 records on an instance a caller asked to HIBERNATE —
+/// `StopInstances` with "`Hibernate` […] `true`", which "hibernates the instance if the
+/// instance was enabled for hibernation" (`StopInstancesRequest$Hibernate`).
+///
+/// A hibernating stop is not the same stop: the instance's memory is written to its root
+/// volume and read back on the next start, so the reason a caller reads back is what tells a
+/// hibernation from a plain shutdown — and it is the reason this emulator records for one.
+pub const INSTANCE_STATE_REASON_USER_INITIATED_HIBERNATE: &str = "Client.UserInitiatedHibernate";
+
+/// The `StateReason$Message` that goes with
+/// [`INSTANCE_STATE_REASON_USER_INITIATED_HIBERNATE`], the same shape as the shutdown message
+/// beside it: the code followed by its description.
+pub const INSTANCE_STATE_REASON_MESSAGE_USER_INITIATED_HIBERNATE: &str =
+    "Client.UserInitiatedHibernate: User initiated hibernate";
 
 /// The `StateReason$Code` and `$Message` of an instance that is still being launched.
 ///
@@ -1063,6 +1136,11 @@ pub struct AvailabilityZoneRecord {
     pub network_border_group: String,
     /// `availability-zone`, `local-zone` or `wavelength-zone`.
     pub zone_type: &'static str,
+    /// The zone this one hangs off, for a Local Zone or a Wavelength Zone: "the name of the
+    /// zone that handles some of the Local Zone or Wavelength Zone control plane operations"
+    /// (`AvailabilityZone$ParentZoneName`), with its id beside it
+    /// (`$ParentZoneId`). `None` for a standard Availability Zone, which has no parent.
+    pub parent_zone: Option<(String, String)>,
     /// `available`, `unavailable`, `constrained`, …
     pub state: &'static str,
     /// `opt-in-not-required`, `opted-in` or `not-opted-in`.
@@ -1084,8 +1162,9 @@ pub struct AvailabilityZoneRecord {
 impl AvailabilityZoneRecord {
     /// This zone as the modelled `AvailabilityZone` shape.
     ///
-    /// `ParentZoneName`/`ParentZoneId` are absent because only a Local Zone or a
-    /// Wavelength Zone has a parent zone. `GroupLongName`, `Geography` and
+    /// `ParentZoneName`/`ParentZoneId` are absent unless the zone HAS a parent, which only a
+    /// Local Zone or a Wavelength Zone has ([`Self::parent_zone`]). `GroupLongName`,
+    /// `Geography` and
     /// `SubGeography` are the display data AWS publishes for the zone's Region
     /// ([`super::availability_zone_display`]), reported as the model shapes them — each
     /// geography as the one-entry LIST the model declares (`AvailabilityZone$Geography`:
@@ -1109,8 +1188,14 @@ impl AvailabilityZoneRecord {
                     })
                     .collect(),
             ),
-            parent_zone_name: None,
-            parent_zone_id: None,
+            parent_zone_name: self
+                .parent_zone
+                .as_ref()
+                .map(|(zone_name, _)| zone_name.clone()),
+            parent_zone_id: self
+                .parent_zone
+                .as_ref()
+                .map(|(_, zone_id)| zone_id.clone()),
             group_long_name: self.group_long_name.clone(),
             geography: self.geography.clone().map(|name| {
                 vec![AvailabilityZoneGeography {
@@ -1143,7 +1228,14 @@ impl AvailabilityZoneRecord {
                 .map_or_else(Vec::new, |long_name| vec![long_name]),
             "message" => self.messages.iter().map(String::as_str).collect(),
             "opt-in-status" => vec![self.opt_in_status],
-            "parent-zone-id" | "parent-zone-name" => Vec::new(),
+            "parent-zone-id" => self
+                .parent_zone
+                .as_ref()
+                .map_or_else(Vec::new, |(_, zone_id)| vec![zone_id.as_str()]),
+            "parent-zone-name" => self
+                .parent_zone
+                .as_ref()
+                .map_or_else(Vec::new, |(zone_name, _)| vec![zone_name.as_str()]),
             "region-name" => vec![self.region_name.as_str()],
             "state" => vec![self.state],
             "zone-id" => vec![self.zone_id.as_str()],
@@ -1162,7 +1254,8 @@ impl AvailabilityZoneRecord {
 /// several expose more, and a Region's zone letters are not always the first letters of the
 /// alphabet. Zone `n` (counting from 1) is named `<region><letter>` with that Region's `n`th
 /// published letter — `us-east-1a`, `ap-northeast-1c` — and carries the zone id
-/// `<prefix>-az<n>` built from [`zone_id_prefix`]; both forms are the ones the operation's
+/// `<prefix>-az<m>` built from [`zone_id_prefix`] and the az NUMBER this account maps that
+/// name to ([`account_zone_id_number`]); both forms are the ones the operation's
 /// `Filters` doc gives for the `zone-name` and `zone-id` filters. Every zone is an
 /// `availability-zone`, which is `opt-in-not-required`, so it is reported whether or
 /// not the request sets `AllAvailabilityZones`.
@@ -1178,13 +1271,14 @@ pub fn availability_zones_in_region(region: &str) -> Vec<AvailabilityZoneRecord>
             let group_name = ::service_common::aws_availability_zones::zone_group(region);
             AvailabilityZoneRecord {
                 zone_name: format!("{region}{letter}"),
-                zone_id: format!("{prefix}-az{}", index + 1),
+                zone_id: format!("{prefix}-az{}", account_zone_id_number(region, index)),
                 region_name: region.to_string(),
                 group_long_name: zone_group_long_name(region, &group_name),
                 group_name,
                 // A standard Availability Zone's network border group is the Region.
                 network_border_group: region.to_string(),
                 zone_type: ZONE_TYPE_AVAILABILITY_ZONE,
+                parent_zone: None,
                 state: ZONE_STATE_AVAILABLE,
                 opt_in_status: OPT_IN_NOT_REQUIRED,
                 messages: Vec::new(),
@@ -1202,6 +1296,36 @@ pub fn availability_zones_in_region(region: &str) -> Vec<AvailabilityZoneRecord>
 pub fn zone_names(zones: &[AvailabilityZoneRecord]) -> Vec<String> {
     zones.iter().map(|zone| zone.zone_name.clone()).collect()
 }
+
+/// The az NUMBER this account maps the `index`th zone NAME of `region` to — the `n` of the
+/// `<prefix>-az<n>` id [`availability_zones_in_region`] gives that zone.
+///
+/// A zone id names one physical zone for every account alike, while a zone NAME is mapped
+/// onto it per account ("to ensure that resources are distributed across the Availability
+/// Zones for a Region, we independently map Availability Zones to names for each Amazon Web
+/// Services account", the EC2 User Guide's "Regions and Zones"). So the mapping is a FACT of
+/// the account rather than a function of the letter's position, and the Regions this account's
+/// mapping is known for carry it here ([`ACCOUNT_ZONE_ID_NUMBERS`]); for any other Region the
+/// `n`th name is this account's `n`th zone.
+///
+/// Every report of a zone id — the zone list itself, a subnet's, a volume's, an endpoint
+/// service's — reads it through this one function, so two operations cannot place one zone
+/// name in two physical zones.
+fn account_zone_id_number(region: &str, index: usize) -> usize {
+    ACCOUNT_ZONE_ID_NUMBERS
+        .iter()
+        .find(|(named, _)| *named == region)
+        .and_then(|(_, numbers)| numbers.get(index).copied())
+        .unwrap_or(index + 1)
+}
+
+/// The az numbers this account's zone NAMES map to, per Region, in the order of that Region's
+/// published zone letters: entry `i` is the az number of the Region's `i`th zone name.
+static ACCOUNT_ZONE_ID_NUMBERS: &[(&str, &[usize])] = &[
+    // us-west-2: `us-west-2a` is this account's second zone, `us-west-2b` its first, and the
+    // two that follow are mapped in order.
+    ("us-west-2", &[2, 1, 3, 4]),
+];
 
 /// The zone IDS of `zones`, the same reading as [`zone_names`] for the member a request names
 /// a zone by id under.
@@ -1372,10 +1496,11 @@ pub fn locations_of_type(region: &str, location_type: &str) -> Vec<String> {
 ///
 /// The catalog is the modelled `InstanceType` enum's generated value list
 /// (`crate::ops::types::INSTANCE_TYPE_VALUES`, from
-/// `smithy_query(query="shape",shape="InstanceType")`), so an instance type is offered
-/// exactly when the model declares it. AWS offers a Region-specific subset of them,
-/// and neither the model nor a request carries WHICH subset a Region has, so the set
-/// is the same in every Region rather than a per-Region subset invented here.
+/// `smithy_query(query="shape",shape="InstanceType")`), so the catalog holds an instance
+/// type exactly when the model declares it. WHICH of them a Region offers is published per
+/// Region and read through [`region_offers_instance_type`]: a type AWS has not installed in a
+/// Region is offered in none of its locations, and every other type is offered wherever its
+/// locations are.
 ///
 /// WITHIN a Region the zones differ, which is a fact the describe of offerings reports per
 /// zone: see [`location_offers_instance_type`] for which of these a given Availability Zone
@@ -1433,6 +1558,73 @@ pub const LOCATION_TYPE_AVAILABILITY_ZONE: &str = "availability-zone";
 /// The `LocationType` value naming them by AZ ID.
 pub const LOCATION_TYPE_AVAILABILITY_ZONE_ID: &str = "availability-zone-id";
 
+/// The instance types AWS does not offer in every Region, each with the Regions that offer
+/// it.
+///
+/// Which types a Region offers is published per Region (the EC2 User Guide's instance-type
+/// availability tables, and `DescribeInstanceTypeOfferings` itself in each Region): a family's
+/// newest hardware reaches the Regions AWS has installed it in and no others, and a family's
+/// oldest hardware stops being offered in a Region once it is retired there, so a Region that
+/// does not have a type offers it in none of its locations even though the modelled
+/// `InstanceType` enum names it. A type with an entry here is offered in the Regions the entry
+/// lists and nowhere else; one with no entry is offered wherever its locations are, which is
+/// what the published tables say for the rest of the catalog. The entries recorded so far are
+/// the whole-host (`metal-NNxl`) sizes of the newest block storage optimized, network optimized
+/// and bandwidth optimized families, for which no Region's published offering set names them —
+/// while the VIRTUALIZED sizes of those same families are offered, so the restriction is per
+/// TYPE rather than per family, as are the WIDER whole-host sizes of two of the newest general
+/// purpose families, whose narrower one is named by no Region — and the bare metal size of a
+/// previous generation storage optimized family, which no offering set this emulator is
+/// published with names either. Each of those rows therefore names NO Region; the second
+/// column is what a type AWS offers in SOME Regions is recorded with when one is — no row
+/// recorded so far carries a Region, so that half of [`region_offers_instance_type`] has no
+/// case of its own to read yet, and a row whose published offering set DOES name Regions
+/// carries them there rather than staying empty.
+static REGION_RESTRICTED_INSTANCE_TYPES: &[(&str, &[&str])] = &[
+    ("c8gb.metal-24xl", &[]),
+    ("c8gb.metal-48xl", &[]),
+    ("c8gn.metal-24xl", &[]),
+    ("c8gn.metal-48xl", &[]),
+    ("c8ib.metal-48xl", &[]),
+    ("c8ib.metal-96xl", &[]),
+    ("i3.metal", &[]),
+    ("m8gb.metal-24xl", &[]),
+    ("m8gb.metal-48xl", &[]),
+    ("m8gn.metal-24xl", &[]),
+    ("m8gn.metal-48xl", &[]),
+    ("m8ib.metal-48xl", &[]),
+    ("m8ib.metal-96xl", &[]),
+    ("m8idb.metal-48xl", &[]),
+    ("m8idb.metal-96xl", &[]),
+    ("m8in.metal-48xl", &[]),
+    ("m8in.metal-96xl", &[]),
+    ("m9g.metal-24xl", &[]),
+    ("m9gd.metal-24xl", &[]),
+    ("r8gb.metal-24xl", &[]),
+    ("r8gb.metal-48xl", &[]),
+    ("r8gn.metal-24xl", &[]),
+    ("r8gn.metal-48xl", &[]),
+    ("r8ib.metal-48xl", &[]),
+    ("r8ib.metal-96xl", &[]),
+    ("r8idb.metal-48xl", &[]),
+    ("r8idb.metal-96xl", &[]),
+    ("r8idn.metal-48xl", &[]),
+    ("r8idn.metal-96xl", &[]),
+    ("r8in.metal-48xl", &[]),
+    ("r8in.metal-96xl", &[]),
+];
+
+/// Whether Region `region` offers `instance_type` at all.
+///
+/// The ONE place the published per-Region restriction above is read, so every location of a
+/// Region that is not offered a type reports no offering of it — a zone, an AZ id and the
+/// Region itself alike — and a launch asked of such a zone is refused on the same fact.
+pub fn region_offers_instance_type(region: &str, instance_type: &str) -> bool {
+    !REGION_RESTRICTED_INSTANCE_TYPES
+        .iter()
+        .any(|(restricted, regions)| *restricted == instance_type && !regions.contains(&region))
+}
+
 /// Whether `location` of `region`, named as `location_type`, offers `instance_type`.
 ///
 /// "The results can be filtered by location" and
@@ -1442,7 +1634,11 @@ pub const LOCATION_TYPE_AVAILABILITY_ZONE_ID: &str = "availability-zone-id";
 /// that lacks the requested type is refused `Unsupported` and a capacity-aware client
 /// enumerates offerings to choose a zone.
 ///
-/// WHICH zone lacks which type is per-account, per-Region data neither the model nor a
+/// A type the REGION is not offered at all ([`region_offers_instance_type`]) is offered in
+/// none of its locations, whichever kind the request named.
+///
+/// WHICH zone of an offered Region lacks which type is per-account, per-Region data neither
+/// the model nor a
 /// request carries, so where the boundary falls is CHOSEN and derived, not invented per
 /// call: a Region's LAST Availability Zone in zone order does not offer the
 /// CURRENT-generation instance types ([`InstanceTypeName::current_generation`], which reads
@@ -1451,8 +1647,9 @@ pub const LOCATION_TYPE_AVAILABILITY_ZONE_ID: &str = "availability-zone-id";
 /// between its zones, the newest families being the ones a zone can lack, and the previous
 /// generations — the ones every zone has had since it was built — are offered everywhere.
 ///
-/// A whole REGION offers a type whenever any of its zones does, which every type satisfies,
-/// so a `region` location offers the whole catalog; a location kind that names no zone
+/// A whole REGION offers a type whenever any of its zones does, which every type it is
+/// offered satisfies, so a `region` location offers the whole catalog it is offered; a
+/// location kind that names no zone
 /// (`outpost`) has no offerings to narrow in the first place.
 pub fn location_offers_instance_type(
     region: &str,
@@ -1460,6 +1657,9 @@ pub fn location_offers_instance_type(
     location_type: &str,
     instance_type: &str,
 ) -> bool {
+    if !region_offers_instance_type(region, instance_type) {
+        return false;
+    }
     if unoffering_location(region, location_type).as_deref() != Some(location) {
         return true;
     }
@@ -1739,12 +1939,12 @@ pub(super) const PREVIOUS_GENERATION_FAMILIES: [&str; 16] = [
 ///
 /// The dense HDD storage family `d2` is on it beside the three the page names, as are the
 /// families the recorded catalog reports as previous generation while still reporting IPv6
-/// addresses per interface for them — the fourth generation general purpose and memory
-/// optimized families, the fifth generation general purpose one and the fifth generation
-/// graphics one: those two facts are read apart
-/// here the way the doc comment above says.
-pub(super) const IPV6_PREVIOUS_GENERATION_FAMILIES: [&str; 8] =
-    ["c3", "d2", "g5", "i2", "m4", "m5", "r3", "r4"];
+/// addresses per interface for them — the FIRST generation AWS Graviton family, the fourth
+/// generation general purpose and memory optimized families, the fifth generation general
+/// purpose one, the fifth generation graphics one and the sixth generation Intel general
+/// purpose one: those two facts are read apart here the way the doc comment above says.
+pub(super) const IPV6_PREVIOUS_GENERATION_FAMILIES: [&str; 10] =
+    ["a1", "c3", "d2", "g5", "i2", "m4", "m5", "m6i", "r3", "r4"];
 
 /// The families that run on the Nitro System from BEFORE their fifth generation, as the
 /// EC2 User Guide's list of "instances built on the Nitro System" names them. The
@@ -1763,6 +1963,20 @@ pub(super) const FIRST_HIBERNATION_GENERATION: u32 = 3;
 
 /// The first burstable generation the hibernation prerequisites name (T2).
 pub(super) const FIRST_HIBERNATION_BURSTABLE_GENERATION: u32 = 2;
+
+/// The families the hibernation prerequisites do NOT name although their family letters and
+/// generation would otherwise admit them: the AMD variants of the fifth-generation compute
+/// optimized family. The prerequisites list the C family's plain, `d` and `n` variants of
+/// that generation and the AMD variants of the general purpose and memory optimized families
+/// beside them, so a type of one of these families cannot hibernate however much memory it
+/// has.
+///
+/// A LIST for the same reason [`PREVIOUS_GENERATION_FAMILIES`] is one: which families the
+/// prerequisites name is published rather than derivable, so the families they leave out are
+/// read from that list rather than from a rule about the capability letters. A family whose
+/// every size this catalog publishes a row for states the fact on those rows instead
+/// (`PublishedInstanceTypeFacts::hibernation`); these are families the catalog derives.
+pub(super) const HIBERNATION_UNSUPPORTED_FAMILIES: [&str; 2] = ["c5a", "c5ad"];
 
 /// The family of the first AWS Graviton instance type.
 pub(super) const FIRST_GRAVITON_FAMILY: &str = "a1";
@@ -1867,15 +2081,20 @@ pub(super) const NO_IPV6_ADDRESSES_PER_INTERFACE: i32 = 0;
 pub(super) const CONNECTION_TRACKING_TIMEOUTS: (i32, i32, i32) = (432_000, 30, 180);
 
 /// The instance types the Amazon Web Services Free Tier covers: "750 hours per month of
-/// Linux, RHEL or SLES t2.micro or t3.micro instance usage" (AWS Free Tier).
-pub(super) const FREE_TIER_INSTANCE_TYPES: [&str; 2] = ["t2.micro", "t3.micro"];
+/// Linux, RHEL or SLES t2.micro instance usage — t3.micro in the Regions where t2.micro is
+/// unavailable" (AWS Free Tier). Every Region this emulator serves offers the burstable Xen
+/// family's `micro` size ([`region_offers_instance_type`] restricts no size of it), so the
+/// Free Tier type of each of them is that one and the Nitro burstable `micro` is covered in
+/// none — which is what `InstanceTypeInfo$FreeTierEligible` answers per type.
+pub(super) const FREE_TIER_INSTANCE_TYPES: [&str; 1] = ["t2.micro"];
 
 /// The instance types that run 32-bit AMIs, each of which also runs 64-bit ones: the
-/// sizes the EC2 User Guide lists for `i386` — the four previous generation ones and the
+/// sizes the EC2 User Guide lists for `i386` — the five previous generation ones and the
 /// four smallest sizes of the long-lived burstable family, which is current generation and
 /// still offered them.
-pub(super) const I386_INSTANCE_TYPES: [&str; 8] = [
+pub(super) const I386_INSTANCE_TYPES: [&str; 9] = [
     "c1.medium",
+    "c3.large",
     "m1.medium",
     "m1.small",
     "t1.micro",
@@ -1929,7 +2148,7 @@ pub(super) const MAC_HOSTS: [(&str, i32, i64); 9] = [
     ("mac2-m2", 8, 24),
     ("mac2-m2pro", 12, 32),
     ("mac2-m1ultra", 20, 128),
-    ("mac-m3ultra", 28, 96),
+    ("mac-m3ultra", 28, 256),
     ("mac-m4", 10, 24),
     ("mac-m4pro", 14, 48),
     ("mac-m4max", 16, 128),
@@ -2250,7 +2469,8 @@ pub(super) fn nvme_instance_storage(name: &InstanceTypeName<'_>) -> bool {
 /// Can this instance type hibernate?
 ///
 /// The hibernation prerequisites name the supported families — the C, M and R families
-/// from their third generation on and the T families from their second — and bound the
+/// from their third generation on and the T families from their second, less the ones
+/// [`HIBERNATION_UNSUPPORTED_FAMILIES`] names — and bound the
 /// instance's RAM at [`MAX_HIBERNATION_MEMORY_MIB`]. Hibernation saves the instance's
 /// memory to its EBS root volume, which a bare metal instance has no hypervisor to do, so
 /// a bare metal size of a supported family cannot hibernate.
@@ -2266,6 +2486,7 @@ pub(super) fn hibernation_supported(name: &InstanceTypeName<'_>, memory_mib: i64
         FIRST_HIBERNATION_GENERATION
     };
     matches!(name.root, "c" | "m" | "r" | "t")
+        && !HIBERNATION_UNSUPPORTED_FAMILIES.contains(&name.family)
         && name.generation.is_some_and(|generation| generation >= first)
         && !name.bare_metal()
         && memory_mib < MAX_HIBERNATION_MEMORY_MIB
@@ -2569,7 +2790,12 @@ pub fn instance_type_record(instance_type: &str) -> Option<InstanceTypeRecord> {
         default_threads_per_core,
         memory_mib,
         bare_metal: name.bare_metal(),
-        burstable: name.burstable(),
+        // Whether the type is a burstable performance T instance type: the published answer
+        // where the catalog holds the type's row — the first burstable family predates the CPU
+        // credit model the member reports — else the family letter's own reading of it.
+        burstable: facts
+            .and_then(|facts| facts.burstable_performance_supported)
+            .unwrap_or_else(|| name.burstable()),
         current_generation: facts
             .and_then(|facts| facts.current_generation)
             .unwrap_or_else(|| name.current_generation()),
@@ -2703,8 +2929,8 @@ pub(super) const EBS_OPTIMIZED_UNSUPPORTED: &str = "unsupported";
 
 /// Whether Elastic Network Adapter is supported: `required` on the Nitro types, which
 /// have no other network device, `supported` on the current generation types that
-/// offered it beside their original one, and `unsupported` on the previous generation
-/// families that predate it.
+/// offered it beside their original one, and [`ENA_SUPPORT_UNSUPPORTED`] on the previous
+/// generation families that predate it.
 pub(super) fn ena_support(name: &InstanceTypeName<'_>) -> &'static str {
     if name.nitro() {
         return "required";
@@ -2712,7 +2938,28 @@ pub(super) fn ena_support(name: &InstanceTypeName<'_>) -> &'static str {
     if name.current_generation() {
         return "supported";
     }
-    "unsupported"
+    ENA_SUPPORT_UNSUPPORTED
+}
+
+/// The `EnaSupport` of a type that predates the Elastic Network Adapter — named here because
+/// it is also what says the type's interfaces carry the single queue
+/// [`PRE_ENA_QUEUES_PER_INTERFACE`] reports.
+pub(super) const ENA_SUPPORT_UNSUPPORTED: &str = "unsupported";
+
+/// Whether Elastic Network Adapter is supported for one instance type, as
+/// `NetworkInfo$EnaSupport` reports it: the published answer for the type where the catalog
+/// holds one, else the answer its hardware generation gives ([`ena_support`]).
+///
+/// The ONE reading of that member, so the report of it and everything that follows from it —
+/// the queues an interface of the type is given ([`network_cards`]) — cannot disagree about
+/// which adapter a type carries.
+pub(super) fn reported_ena_support(
+    name: &InstanceTypeName<'_>,
+    facts: Option<&'static PublishedInstanceTypeFacts>,
+) -> &'static str {
+    facts
+        .and_then(|facts| facts.ena_support)
+        .unwrap_or_else(|| ena_support(name))
 }
 
 /// Whether an EBS volume attaches to this instance type as an NVMe device
@@ -2952,13 +3199,37 @@ pub(super) fn network_performance(baseline_centi: i64, peak_centi: i64) -> Strin
     format!("{} Gigabit", gigabit_figure(baseline_centi))
 }
 
+/// The ENA queues one interface of a type that predates the Elastic Network Adapter is given
+/// (`NetworkCardInfo$DefaultEnaQueueCountPerInterface`).
+///
+/// Such a type's interfaces are not ENA ones at all ([`ENA_SUPPORT_UNSUPPORTED`]): the device
+/// its guest is given presents a SINGLE transmit/receive queue, and the multiple queues the
+/// member counts arrived with the adapter itself. So one is the figure for every one of them,
+/// whichever family and whichever size, rather than a per-type published count.
+pub(super) const PRE_ENA_QUEUES_PER_INTERFACE: i32 = 1;
+
+/// The interface type every network card takes: an ordinary network interface, the one kind
+/// that may be attached to any card — one value of the modelled `NetworkCardInterfaceType`.
+const INTERFACE_TYPE_INTERFACE: &str = "interface";
+
+/// The interface type a card of a type offered an Elastic Fabric Adapter takes beside it: an
+/// adapter carrying both the EFA transport and the interface's own traffic.
+const INTERFACE_TYPE_EFA: &str = "efa";
+
+/// And the adapter that carries the EFA transport ALONE, with no interface traffic and no
+/// address of its own: a type offered an Elastic Fabric Adapter is offered both forms of it,
+/// so a card that lists `efa` lists this beside it.
+const INTERFACE_TYPE_EFA_ONLY: &str = "efa-only";
+
 /// The network cards of one instance type, as `NetworkInfo$NetworkCards` reports them.
 ///
 /// The cards of one instance are identical, so each gets an equal share of the host's
 /// bandwidth and of the interfaces the type can attach, and the figures a card reports are
 /// the ones the type itself reports divided by the number of cards. `interface_types` names
-/// what may be attached to a card: an ordinary network interface, plus the Elastic Fabric
-/// Adapter on a type that is offered one.
+/// what may be attached to a card: an ordinary network interface, plus BOTH forms of the
+/// Elastic Fabric Adapter on a type that is offered one — the adapter that carries an
+/// interface's traffic beside the EFA transport, and the one that carries that transport
+/// alone.
 ///
 /// `facts` is the published row the catalog holds for the type, where it holds one: its
 /// network performance as the published table writes that column, that same figure in Gbps
@@ -2970,6 +3241,12 @@ pub(super) fn network_performance(baseline_centi: i64, peak_centi: i64) -> Strin
 /// the single card of a type whose row publishes only the text, while a card of a multi-card
 /// type the catalog holds no published figure for carries its share of this size's host and
 /// reports that share both ways.
+///
+/// What a card reports about its ENA QUEUES is what the type's row publishes: the queues one
+/// interface is given by default, and — where the row carries them — the queues the whole card
+/// holds, the most one interface may be given and the interfaces the card takes beyond the ones
+/// the type publishes. A card of a type whose row publishes none of those reports them absent
+/// rather than invented.
 pub(super) fn network_cards(
     name: &InstanceTypeName<'_>,
     sixteenths: u32,
@@ -3003,27 +3280,41 @@ pub(super) fn network_cards(
         Some(performance) if cards <= 1 || published_bandwidth.is_some() => performance.to_string(),
         _ => network_performance(per_card_baseline, per_card_peak),
     };
-    let mut interface_types = vec!["interface".to_string()];
+    let mut interface_types = vec![INTERFACE_TYPE_INTERFACE.to_string()];
     if efa_interfaces > 0 {
-        interface_types.push("efa".to_string());
+        interface_types.push(INTERFACE_TYPE_EFA.to_string());
+        interface_types.push(INTERFACE_TYPE_EFA_ONLY.to_string());
     }
+    // "The default number of the ENA queues for each interface"
+    // (`NetworkCardInfo$DefaultEnaQueueCountPerInterface`): the figure the catalog publishes for
+    // the type's adapter; for a type that predates the Elastic Network Adapter, the one queue
+    // its device presents ([`PRE_ENA_QUEUES_PER_INTERFACE`]); and nothing at all for an ENA type
+    // whose published queue counts this emulator does not hold — an absent member rather than an
+    // invented one.
+    let default_queues = facts
+        .and_then(|facts| facts.ena_queues_per_interface)
+        .or_else(|| {
+            (reported_ena_support(name, facts) == ENA_SUPPORT_UNSUPPORTED)
+                .then_some(PRE_ENA_QUEUES_PER_INTERFACE)
+        });
+    // The queue LIMITS of that adapter, where the type's row publishes them: a card holds the
+    // queues its row states and gives one interface at most the count it states, and a row that
+    // publishes no ceiling leaves both members absent.
+    let published_limits = facts.and_then(|facts| facts.ena_queue_limits);
+    let additional_interfaces =
+        facts.and_then(|facts| facts.additional_flexible_network_interfaces);
     (0..cards.max(1))
         .map(|index| NetworkCardInfo {
             network_card_index: Some(index),
             network_performance: Some(per_card_performance.clone()),
             maximum_network_interfaces: Some(interfaces_per_card),
-            additional_flexible_network_interfaces: None,
+            additional_flexible_network_interfaces: additional_interfaces,
             baseline_bandwidth_in_gbps: Some(per_card_baseline_gbps),
             peak_bandwidth_in_gbps: Some(per_card_peak_gbps),
-            // "The default number of the ENA queues for each interface"
-            // (`NetworkCardInfo$DefaultEnaQueueCountPerInterface`): the figure the catalog
-            // publishes for the type's adapter, and nothing at all for a type whose published
-            // queue counts this emulator does not hold — an absent member rather than an
-            // invented one.
-            default_ena_queue_count_per_interface: facts
-                .and_then(|facts| facts.ena_queues_per_interface),
-            maximum_ena_queue_count: None,
-            maximum_ena_queue_count_per_interface: None,
+            default_ena_queue_count_per_interface: default_queues,
+            maximum_ena_queue_count: published_limits.map(|(per_card, _)| per_card),
+            maximum_ena_queue_count_per_interface: published_limits
+                .map(|(_, per_interface)| per_interface),
             interface_types: Some(interface_types.clone()),
         })
         .collect()
@@ -3350,12 +3641,7 @@ pub fn instance_type_info(instance_type: &str) -> Option<InstanceTypeInfo> {
                 NO_IPV6_ADDRESSES_PER_INTERFACE
             }),
             ipv6_supported: Some(ipv6_supported),
-            ena_support: Some(
-                facts
-                    .and_then(|facts| facts.ena_support)
-                    .unwrap_or_else(|| ena_support(&name))
-                    .to_string(),
-            ),
+            ena_support: Some(reported_ena_support(&name, facts).to_string()),
             efa_supported: Some(efa_interfaces > 0),
             efa_info: (efa_interfaces > 0).then_some(EfaInfo {
                 maximum_efa_interfaces: Some(efa_interfaces),

@@ -528,6 +528,19 @@ fn entry_for(
         error_code: Some(code.to_string()),
         message: Some(message),
     };
+    // "The ARN or names of the secrets to retrieve"
+    // (`BatchGetSecretValueRequest$SecretIdList`, this service's Smithy model): an entry
+    // that is neither names no secret this service could hold, so it is answered as the
+    // unusable NAME it is and never looked up. A malformed id and a missing secret have
+    // opposite remediations, so they are different entries in `Errors` — and the entry is
+    // still one inside a 200, because "a problem with ONE secret" is reported per entry
+    // whatever that problem is.
+    if crate::state::unusable_secret_id(secret_id).is_some() {
+        return Err(error(
+            VALIDATION_ERROR_CODE,
+            crate::state::INVALID_SECRET_NAME_MESSAGE.to_string(),
+        ));
+    }
     let Some(key) = store.resolve(region, secret_id) else {
         return Err(error(
             "ResourceNotFoundException",
@@ -574,12 +587,35 @@ fn entry_for(
     })
 }
 
+/// The `ErrorCode` an entry carries when the id it names could never name a secret: the
+/// code the boundary validator answers a value outside the rules declared for its member
+/// with, which is the class a malformed identifier belongs to whether the request was
+/// refused whole or one of its entries alone was.
+const VALIDATION_ERROR_CODE: &str = "ValidationException";
+
 /// The `InvalidParameterException` message for a `SecretIdList` longer than one
 /// batch, stating the bound it exceeded (see [`crate::state::SECRETS_PER_BATCH`])
 /// and echoing nothing the caller sent.
 pub(crate) fn too_many_ids_message() -> String {
     format!(
         "The secret ID list has too many IDs. You can include up to {} secret IDs.",
+        crate::state::SECRETS_PER_BATCH
+    )
+}
+
+/// The `InvalidRequestException` message for a `MaxResults` above the page size this
+/// operation answers with, stating the bound it exceeded and echoing nothing the caller
+/// sent.
+///
+/// The bound is this read's one batch (see [`crate::state::SECRETS_PER_BATCH`]), which is
+/// also the maximum `MaxResultsBatchType` declares: "The number of results to include in
+/// the response" cannot be more than the "up to 20 secrets" the operation reads
+/// (`BatchGetSecretValueRequest$MaxResults`, this service's Smithy model). Stated by the
+/// operation rather than as a shape-constraint clause, because it is this service's own
+/// page-size rule and a client pages by catching it ([`crate::service`] states where).
+pub(crate) fn max_results_above_batch_message() -> String {
+    format!(
+        "Max results must not exceed {}.",
         crate::state::SECRETS_PER_BATCH
     )
 }

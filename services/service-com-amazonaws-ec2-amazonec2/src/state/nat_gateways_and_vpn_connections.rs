@@ -726,6 +726,17 @@ pub const VPC_BPA_EXCLUSION_STATE_CREATE_IN_PROGRESS: &str = "create-in-progress
 /// `create-complete` member, the state the clock owes a `create-in-progress` one.
 pub const VPC_BPA_EXCLUSION_STATE_CREATE_COMPLETE: &str = "create-complete";
 
+/// An exclusion AWS is taking down: that same enum's `delete-in-progress` member, which is
+/// what `DeleteVpcBlockPublicAccessExclusion` answers with until [`TRANSITION_DELAY`] has
+/// passed.
+pub const VPC_BPA_EXCLUSION_STATE_DELETE_IN_PROGRESS: &str = "delete-in-progress";
+
+/// An exclusion that has been taken down: that same enum's `delete-complete` member, the
+/// state the clock owes a `delete-in-progress` one — at which instant the exclusion stops
+/// excluding anything and its record leaves the store
+/// ([`ComAmazonawsEc2Amazonec2State::remove_vpc_block_public_access_exclusion`]).
+pub const VPC_BPA_EXCLUSION_STATE_DELETE_COMPLETE: &str = "delete-complete";
+
 /// The `ResourceType` a `CreateVpcBlockPublicAccessExclusion` tag specification may name:
 /// the exclusion it creates (the modelled `ResourceType` enum's
 /// `vpc-block-public-access-exclusion` member).
@@ -759,11 +770,12 @@ pub const INVALID_VPC_BPA_EXCLUSION_ID_NOT_FOUND: &str =
 /// What a VPC BPA exclusion is applied to: "a mode that can be applied to a single VPC or
 /// subnet" (`VpcBlockPublicAccessExclusion`).
 ///
-/// The modelled shape carries no member for it — the exclusion reports its own ARN, not
-/// the excluded resource's id — so it is stored beside the record under the same id, the
-/// way [`ComAmazonawsEc2Amazonec2State::vpc_attributes`] holds what a [`Vpc`] has no member
-/// for. Which resource an exclusion covers is what makes a second exclusion for the same
-/// VPC or subnet a conflict, and what a delete has to know to release it.
+/// The modelled shape carries no ID member for it — the exclusion reports the excluded
+/// resource as the ARN on its `ResourceArn` — so the id is stored beside the record under
+/// the same id, the way [`ComAmazonawsEc2Amazonec2State::vpc_attributes`] holds what a
+/// [`Vpc`] has no member for. Which resource an exclusion covers is what makes a second
+/// exclusion for the same VPC or subnet a conflict, what the ARN it reports names, and what
+/// a delete has to know to release it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExclusionTarget {
     /// "A VPC ID" (`CreateVpcBlockPublicAccessExclusionRequest$VpcId`).
@@ -872,11 +884,15 @@ pub fn vpc_bpa_exclusion_limit_exceeded<E>() -> Scaffolded<E> {
 
 /// Refuse an exclusion id a request named that the account holds no exclusion under: HTTP
 /// 400 [`INVALID_VPC_BPA_EXCLUSION_ID_NOT_FOUND`].
+///
+/// Worded by the one place this crate words a missing resource id ([`id_not_found`]), naming
+/// the resource by the `ResourceType` word the model publishes for it
+/// ([`RESOURCE_TYPE_VPC_BLOCK_PUBLIC_ACCESS_EXCLUSION`]) and the id the REQUEST carried.
 pub fn invalid_vpc_bpa_exclusion_id_not_found<E>(exclusion_id: &str) -> Scaffolded<E> {
-    Scaffolded::service_error(
+    id_not_found(
         INVALID_VPC_BPA_EXCLUSION_ID_NOT_FOUND,
-        400,
-        format!("The VPC Block Public Access exclusion ID '{exclusion_id}' does not exist"),
+        &format!("{RESOURCE_TYPE_VPC_BLOCK_PUBLIC_ACCESS_EXCLUSION} ID"),
+        exclusion_id,
     )
 }
 
@@ -926,15 +942,21 @@ impl ComAmazonawsEc2Amazonec2State {
         let view = VpcBlockPublicAccessExclusion {
             exclusion_id: Some(exclusion_id.clone()),
             internet_gateway_exclusion_mode: Some(spec.internet_gateway_exclusion_mode.to_string()),
-            // "The ARN of the exclusion" (`VpcBlockPublicAccessExclusion$ResourceArn`),
-            // which the `resource-arn` filter of the describe calls "the Amazon Resource
-            // Name (ARN) of a exclusion" too: an EC2 ARN in the Region the request was
-            // signed for, under the `vpc-block-public-access-exclusion` resource type the
-            // modelled `ResourceType` catalog publishes for this resource.
+            // "The ARN of the exclusion" (`VpcBlockPublicAccessExclusion$ResourceArn`): the
+            // ARN of the RESOURCE the exclusion is applied to — the VPC or the subnet it
+            // excludes — which is the only resource the shape names no id member for, and
+            // what a client reconciling exclusions against its network reads to tell which
+            // VPC or subnet one covers. An EC2 ARN in the Region the request was signed
+            // for, under the excluded resource's own `ResourceType` word
+            // ([`ExclusionTarget::resource_type`]).
             resource_arn: Some(::engine::emulator_arn(
                 "ec2",
                 &spec.region,
-                &format!("{RESOURCE_TYPE_VPC_BLOCK_PUBLIC_ACCESS_EXCLUSION}/{exclusion_id}"),
+                &format!(
+                    "{resource_type}/{resource_id}",
+                    resource_type = spec.target.resource_type(),
+                    resource_id = spec.target.resource_id(),
+                ),
             )),
             state: Some(VPC_BPA_EXCLUSION_STATE_CREATE_IN_PROGRESS.to_string()),
             // "The reason for the current exclusion state": nothing has gone wrong with
@@ -959,6 +981,57 @@ impl ComAmazonawsEc2Amazonec2State {
             },
         );
         stored
+    }
+
+    /// Start the deletion of the exclusion `exclusion_id` names and answer it as it now
+    /// stands, or `None` when the account holds no exclusion of that id.
+    ///
+    /// "Delete a VPC Block Public Access (BPA) exclusion"
+    /// (`DeleteVpcBlockPublicAccessExclusion`): the exclusion is left in the non-terminal
+    /// [`VPC_BPA_EXCLUSION_STATE_DELETE_IN_PROGRESS`] with the clock owing it
+    /// [`VPC_BPA_EXCLUSION_STATE_DELETE_COMPLETE`] one [`TRANSITION_DELAY`] later — the span
+    /// every other clock-owed move of this crate takes — so a caller reading straight after
+    /// the call still sees the exclusion going away, and no second call is needed to finish
+    /// it. "When the exclusion was deleted"
+    /// (`VpcBlockPublicAccessExclusion$DeletionTimestamp`) is recorded here, which is when
+    /// the delete was asked for.
+    ///
+    /// The ONE way a delete is started, so the operation that asks for one and the clock
+    /// that completes it cannot report one exclusion differently.
+    pub fn begin_vpc_block_public_access_exclusion_deletion(
+        &mut self,
+        exclusion_id: &str,
+    ) -> Option<VpcBlockPublicAccessExclusion> {
+        let record = self.vpc_block_public_access_exclusions.get_mut(exclusion_id)?;
+        let now = system_time_to_date_time(SystemTime::now());
+        record.view.state = Some(VPC_BPA_EXCLUSION_STATE_DELETE_IN_PROGRESS.to_string());
+        record.view.deletion_timestamp = Some(now);
+        record.view.last_update_timestamp = Some(now);
+        record.pending = Some(ExclusionTransition::starting_now(
+            VPC_BPA_EXCLUSION_STATE_DELETE_COMPLETE,
+        ));
+        Some(record.view.clone())
+    }
+
+    /// Take the exclusion `exclusion_id` names OUT of the store and answer it as it was last
+    /// reported, or `None` when the account holds no exclusion of that id.
+    ///
+    /// The ONE way an exclusion leaves the store, reached by the clock when a started
+    /// deletion falls due: a deleted exclusion exempts nothing, so its record goes rather
+    /// than being left behind for `DescribeVpcBlockPublicAccessExclusions` to report, and
+    /// the resource it covered can be given an exclusion again. The tag bytes the record
+    /// held go back to the store's budget on exactly the terms the insert took them on.
+    pub fn remove_vpc_block_public_access_exclusion(
+        &mut self,
+        exclusion_id: &str,
+    ) -> Option<VpcBlockPublicAccessExclusion> {
+        let record = self
+            .vpc_block_public_access_exclusions
+            .remove(exclusion_id)?;
+        self.release_stored_bytes(tag_list_bytes(
+            record.view.tags.as_deref().unwrap_or_default(),
+        ));
+        Some(record.view)
     }
 }
 
@@ -1128,6 +1201,80 @@ pub fn nat_gateway_limit_exceeded<E>(message: impl Into<String>) -> Scaffolded<E
 /// that has one zone and is what every recorded unit exercises
 /// ([`ComAmazonawsEc2Amazonec2State::nat_gateway_eip_count`]).
 pub const MAX_EIPS_PER_PUBLIC_NAT_GATEWAY: usize = 2;
+
+/// One `NatGatewayAddress` as a REPORT of it renders: the stored record, with the
+/// Availability Zone members reported only for an address that associates an Elastic IP
+/// address.
+///
+/// "The Availability Zone where this Elastic IP address (EIP) is being used to handle outbound
+/// NAT traffic" (`NatGatewayAddress$AvailabilityZone`) and "the ID of the Availability Zone
+/// where this Elastic IP address (EIP) is being used" (`$AvailabilityZoneId`) are facts of the
+/// ELASTIC IP ADDRESS, not of the gateway or of its subnet:
+///
+/// ```text
+/// smithy_query(query="shape",shape="NatGatewayAddress",model_path="services/service-com-amazonaws-ec2-amazonec2/smithy-model/com-amazonaws-ec2-amazonec2.json")
+/// ```
+///
+/// So an address that associates NO Elastic IP address reports neither member — there is no
+/// EIP being used in a zone to report one for — exactly as the EIP's own `allocationId`,
+/// `associationId` and `publicIp` are left out for it ("[Public NAT gateway only]", each of
+/// those three members' own doc). That covers every address of a private NAT gateway, a
+/// private address assigned to a gateway beside its Elastic IP ones, and an address whose
+/// Elastic IP has been released. Reporting a zone for one of them would say the gateway is
+/// handling outbound NAT traffic from an EIP pinned to that zone, which is the opposite of
+/// what a private gateway does.
+///
+/// A projection of the record rather than a rule applied at each write, so the member cannot
+/// outlive the Elastic IP it describes: a gateway whose addresses have given their Elastic IPs
+/// up ([`crate::ops::delete_nat_gateway`]) reports no zone for them either.
+pub fn reported_nat_gateway_address(address: &NatGatewayAddress) -> NatGatewayAddress {
+    // "[Public NAT gateway only] The allocation ID of the Elastic IP address that's associated
+    // with the NAT gateway" (`NatGatewayAddress$AllocationId`) is what says this address HAS
+    // an Elastic IP address: it is the id of that address.
+    let associates_elastic_ip = address.allocation_id.is_some();
+    NatGatewayAddress {
+        availability_zone: address
+            .availability_zone
+            .clone()
+            .filter(|_| associates_elastic_ip),
+        availability_zone_id: address
+            .availability_zone_id
+            .clone()
+            .filter(|_| associates_elastic_ip),
+        ..address.clone()
+    }
+}
+
+/// Every address of `addresses` as a report renders it
+/// ([`reported_nat_gateway_address`]) — the one projection every operation that answers a
+/// NAT gateway's addresses hands its list through, so the six of them cannot disagree about
+/// what an address reports.
+pub fn reported_nat_gateway_addresses(addresses: &[NatGatewayAddress]) -> Vec<NatGatewayAddress> {
+    addresses.iter().map(reported_nat_gateway_address).collect()
+}
+
+/// The `NatGateway` a report RENDERS for the stored `gateway`: the record as it stands, with
+/// the appliance list this service always knows the contents of reported as a list, and each
+/// address projected by [`reported_nat_gateway_address`].
+///
+/// "The proxy appliances attached to the NAT Gateway for filtering and inspecting traffic"
+/// (`NatGateway$AttachedAppliances`, the `attachedApplianceSet` of
+/// `NatGatewayAttachedApplianceList`) is a fact this service always has in full: a gateway
+/// either holds appliances or holds none. So a gateway with none is reported with an EMPTY
+/// list rather than with the member left out — an absent member says the appliances were not
+/// reported, which is a different answer from "none are attached", and a reader deciding
+/// whether traffic is being inspected cannot act on the first. The same thing a report
+/// already does for the tags of a gateway that carries none.
+pub fn reported_nat_gateway(gateway: &NatGateway) -> NatGateway {
+    NatGateway {
+        attached_appliances: Some(gateway.attached_appliances.clone().unwrap_or_default()),
+        nat_gateway_addresses: gateway
+            .nat_gateway_addresses
+            .as_deref()
+            .map(reported_nat_gateway_addresses),
+        ..gateway.clone()
+    }
+}
 
 /// The move the clock owes one NAT gateway address: which gateway holds it, the terminal
 /// `NatGatewayAddressStatus` it is going to, and when that falls due.
@@ -1586,11 +1733,18 @@ pub fn invalid_capacity_reservation_fleet_id_malformed<E>(fleet_id: &str) -> Sca
 
 /// Why a well-formed Capacity Reservation Fleet id resolves to nothing.
 ///
+/// The sentence AWS answers [`INVALID_CAPACITY_RESERVATION_FLEET_ID_NOT_FOUND`] with: the
+/// resource named the way its own error text spells it ("Capacity Reservation Fleet ID", the
+/// spelling [`invalid_capacity_reservation_fleet_id_malformed`] carries beside it), the id the
+/// REQUEST carried quoted, and the fixed ` is not found` — not the `The <kind> ID '<id>' does
+/// not exist` this crate's common missing-id sentence builds, which is a fact of the kinds
+/// recorded answering it.
+///
 /// ONE wording, so the request-level refusal `DescribeCapacityReservationFleets` answers and
 /// the per-Fleet entry `CancelCapacityReservationFleets` reports in its
 /// `FailedFleetCancellations` say the same thing about the same id.
 pub fn capacity_reservation_fleet_not_found_message(fleet_id: &str) -> String {
-    format!("The Capacity Reservation Fleet ID '{fleet_id}' does not exist")
+    format!("Capacity Reservation Fleet ID '{fleet_id}' is not found")
 }
 
 /// Refuse a Capacity Reservation Fleet id the account holds no Fleet under: HTTP 400

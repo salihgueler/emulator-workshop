@@ -8,12 +8,19 @@
 //! S3 can apply: a bucket whose versioning is not `Enabled` (`InvalidRequest`), a
 //! configuration naming no rule or more than [`crate::state::MAX_REPLICATION_RULES`]
 //! (`MalformedXML` / `InvalidRequest`), a rule written in the V2 schema (one carrying a
-//! `Filter`) that leaves out an element that schema requires (`InvalidRequest`), a `Role`
+//! `Filter`) that leaves out an element that schema requires (`InvalidRequest`), two rules
+//! carrying the same `Priority` (`InvalidRequest`), a `Role`
 //! that is not an IAM role ARN or a rule
 //! `Destination.Bucket` that is not an S3 bucket ARN (`InvalidArgument`), or a destination
 //! objects could never be replicated into — one that does not exist, keeps no object versions,
 //! is the source bucket itself, or whose members do not describe a destination S3 can write
-//! (`InvalidRequest`).
+//! (`InvalidRequest`). Everything else a configuration has to satisfy on the request alone —
+//! its rule ids, which schema each rule is written in, the account its destination is owned
+//! by, the time its Replication Time Control asks for, the replica key a rule opting in to
+//! SSE-KMS objects needs, and the prefixes two of its rules cover — is the crate's one reading
+//! of those rules ([`crate::state::replication_configuration_refusal`]), read over the
+//! container, with the DOCUMENT it arrived as judged before the store is reached
+//! ([`crate::state::replication_document_refusal`]).
 //!
 //! The read side is `GetBucketReplication`, implemented in the same change so a put can be
 //! read back; `DeleteBucketReplication` is still the scaffold's 501 and is its own stub
@@ -234,11 +241,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // (`PutBucketReplicationRequest$ExpectedBucketOwner`), judged the way
         // `PutBucketEncryption` judges it: this emulator serves one account, so that
         // account owns every bucket it holds.
-        if input
-            .expected_bucket_owner
-            .as_deref()
-            .is_some_and(|expected| expected != ::engine::emulator_account_id())
-        {
+        if crate::service::authorization::names_another_bucket_owner(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
+            input.expected_bucket_owner.as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 "AccessDenied",
                 ACCESS_DENIED_STATUS,
@@ -255,6 +261,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 "PutBucketReplication",
             ));
         };
+
+        // The DOCUMENT is judged on the request's own bytes BEFORE the store is reached: one
+        // of the rules a configuration has to satisfy is about the elements the caller
+        // SPELLED, which a parsed container no longer carries
+        // ([`crate::state::replication_document_refusal`]), and walking a caller's payload is
+        // work this service's guard is not held across. The verdict is answered where every
+        // other rule of the configuration is, so the refusals keep their order.
+        let document_refusal = crate::service::wire::request_document()
+            .as_deref()
+            .and_then(crate::state::replication_document_refusal);
 
         // Every refusal below is decided BEFORE anything is written, so a refused put
         // leaves the bucket's current configuration exactly as it was; and the bucket is
@@ -325,11 +341,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 crate::state::INVALID_ARGUMENT_CODE,
                 crate::state::INVALID_ARGUMENT_STATUS,
-                format!(
-                    "ReplicationConfiguration.Role must be the ARN of an IAM role \
-                     (arn:<partition>:iam::<account>:role/<name>), got {:?}",
-                    configuration.role
-                ),
+                INVALID_ROLE_MESSAGE,
             ));
         }
 
@@ -416,6 +428,49 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             if let Some(refusal) = destination_members_refusal(rule) {
                 return Err(refusal);
             }
+        }
+
+        // And the configuration as a WHOLE has to say which of any two of its rules wins:
+        // `Priority` "indicates which rule has precedence whenever two or more replication
+        // rules conflict … the higher the number, the higher the priority"
+        // (`ReplicationRule$Priority`), so two rules carrying one number leave that
+        // unanswerable and the container asks for a precedence S3 cannot work out. Judged
+        // across the whole container once every rule has been read on its own, and before
+        // anything is written, so a refused put leaves the bucket's current configuration
+        // exactly as it was.
+        if let Some(priority) = duplicate_priority(&configuration.rules) {
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                crate::state::INVALID_REQUEST_CODE,
+                crate::state::INVALID_REQUEST_STATUS,
+                duplicate_priority_message(priority),
+            ));
+        }
+
+        // And every rule the configuration has to satisfy on the REQUEST alone — the rule
+        // ids it names, the schema each rule is written in, the account its destination is
+        // owned by, the time its Replication Time Control asks for, the key a rule opting in
+        // to SSE-KMS objects seals its replicas under, and the prefixes two of its rules
+        // cover — read through the crate's one reading of those rules
+        // ([`crate::state::replication_configuration_refusal`]), after the verdict on the
+        // document the request arrived as, and before anything is written.
+        if let Some(refusal) = document_refusal
+            .or_else(|| crate::state::replication_configuration_refusal(configuration))
+        {
+            // A refusal that names the member it is about is answered through the one place
+            // this service attaches the `<ArgumentName>` / `<ArgumentValue>` pair; everything
+            // else carries its code, status and sentence alone.
+            return Err(match refusal.argument_name {
+                Some(member) => crate::scaffolded::Scaffolded::invalid_argument(
+                    member,
+                    refusal.argument_value.as_deref(),
+                    refusal.message,
+                ),
+                None => crate::scaffolded::Scaffolded::unmodeled(
+                    refusal.code,
+                    refusal.status,
+                    refusal.message,
+                ),
+            });
         }
 
         // "Creates a replication configuration or replaces an existing one": the payload
@@ -519,11 +574,9 @@ const DESTINATION_IS_THE_SOURCE_MESSAGE: &str =
 ///   that owns the destination bucket", and `Account` is "the account ID of the destination
 ///   bucket owner … if you direct Amazon S3 to change replica ownership … by specifying the
 ///   `AccessControlTranslation` property" — so the translation says WHOSE the replicas become
-///   and names nobody without the account beside it;
-/// * `EncryptionConfiguration`: "if `SourceSelectionCriteria` is specified, you must specify
-///   this element" (`Destination$EncryptionConfiguration`) — the criteria select the
-///   KMS-encrypted objects to replicate, which nothing can be re-encrypted for without the key
-///   the replica is sealed under;
+///   and names nobody without the account beside it. An `Account` the document DID name and
+///   that is no account id is a value that is not one for that member, which is the refusal
+///   [`crate::state::replication_configuration_refusal`] reads it under;
 /// * and the `StorageClass` a replica is stored in has to be one a replica can be stored in:
 ///   "`FSX_OPENZFS` is not an accepted value when replicating objects"
 ///   (`Destination$StorageClass`) — that class holds the objects of an Amazon FSx file system,
@@ -540,13 +593,10 @@ fn destination_members_refusal(rule: &ReplicationRule) -> Option<PutBucketReplic
         ))
     };
     if destination.replication_time.is_some() && destination.metrics.is_none() {
-        return invalid(REPLICATION_TIME_AND_METRICS_MESSAGE);
+        return invalid(crate::state::REPLICATION_TIME_AND_METRICS_MESSAGE);
     }
     if destination.access_control_translation.is_some() && destination.account.is_none() {
         return invalid(ACCESS_CONTROL_TRANSLATION_NEEDS_ACCOUNT_MESSAGE);
-    }
-    if rule.source_selection_criteria.is_some() && destination.encryption_configuration.is_none() {
-        return invalid(SOURCE_SELECTION_NEEDS_ENCRYPTION_MESSAGE);
     }
     if destination.storage_class.as_deref() == Some(UNREPLICATED_STORAGE_CLASS) {
         return invalid(UNREPLICATED_STORAGE_CLASS_MESSAGE);
@@ -563,41 +613,70 @@ const UNREPLICATED_STORAGE_CLASS: &str = "FSX_OPENZFS";
 const UNREPLICATED_STORAGE_CLASS_MESSAGE: &str =
     "FSX_OPENZFS is not an accepted value when replicating objects.";
 
-/// The `<Message>` S3 refuses a destination asking for `ReplicationTime` without `Metrics`
-/// with: the requirement itself, as fixed text naming the two members and both ways to satisfy
-/// it. Nothing of the request is in it.
-const REPLICATION_TIME_AND_METRICS_MESSAGE: &str =
-    "Replication destination must contain both ReplicationTime and Metrics or neither.";
-
 /// The `<Message>` S3 refuses a destination naming `AccessControlTranslation` and no `Account`
-/// with: the requirement itself, as fixed text naming the two members.
+/// with: the requirement itself, as fixed text naming the two members and which of them is
+/// owed when the other has a value.
 const ACCESS_CONTROL_TRANSLATION_NEEDS_ACCOUNT_MESSAGE: &str =
-    "AccessControlTranslation cannot be specified without Account.";
+    "Account must be specified if the Owner in AccessControlTranslation has a value";
 
-/// And for a rule naming `SourceSelectionCriteria` whose destination names no
-/// `EncryptionConfiguration`.
-const SOURCE_SELECTION_NEEDS_ENCRYPTION_MESSAGE: &str =
-    "EncryptionConfiguration must be specified when SourceSelectionCriteria is specified.";
+/// The `<Message>` S3 refuses a `Role` that is not an IAM role ARN with: the fixed sentence
+/// S3 publishes for that member, naming neither the value the request carried nor the form the
+/// member takes — the member is what says which value was not a role.
+const INVALID_ROLE_MESSAGE: &str = "Invalid Role specified in replication configuration";
 
-/// The element a V2 `ReplicationRule` leaves out, or `None` when it names the one the schema
+/// The element a V2 `ReplicationRule` leaves out, or `None` when it names each one the schema
 /// requires of it beside the `@required` `Status`.
 ///
 /// "When you add the Filter element in the configuration, you must also add the following
 /// elements: DeleteMarkerReplication, Status, and Priority" (this operation's own
 /// documentation). `Status` is already `@required` on the shape
 /// (`smithy_query(query="shape",shape="ReplicationRule")`), so the request boundary refuses a
-/// rule without it before this handler runs. `DeleteMarkerReplication` is NOT required here:
-/// the same documentation's backward-compatibility note — "if you are using an earlier
-/// version of the replication configuration, Amazon S3 handles replication of delete markers
-/// differently" — is about how a rule naming none is READ, so a rule that leaves it out
-/// replicates no delete marker rather than being refused, which is how
-/// [`crate::state::ComAmazonawsS3Amazons3State::replicate_delete_marker`] reads it.
-/// `Priority` has no such
-/// reading: it "indicates which rule has precedence whenever two or more replication rules
-/// conflict" (`ReplicationRule$Priority`), a question a rule that names none leaves
-/// unanswerable, which is why the schema requires it.
+/// rule without it before this handler runs; the other two are optional members of the shape
+/// and so are required HERE, of a V2 rule alone.
+///
+/// Both are required because the model states each of them for exactly this case: "if you
+/// specify a `Filter` in your replication configuration, you must also include a
+/// `DeleteMarkerReplication` element" (`smithy_query(query="doc",shape="DeleteMarkerReplication")`),
+/// and `Priority` "indicates which rule has precedence whenever two or more replication rules
+/// conflict" (`ReplicationRule$Priority`), a question a V2 rule naming none leaves
+/// unanswerable. The same documentation's backward-compatibility note — "if you are using an
+/// earlier version of the replication configuration, Amazon S3 handles replication of delete
+/// markers differently" — is about the EARLIER schema, a rule carrying the deprecated bare
+/// `Prefix` rather than a `Filter`: such a rule names neither element and is accepted, and the
+/// delete markers it replicates are the ones
+/// [`crate::state::ComAmazonawsS3Amazons3State::replicate_delete_marker`] reads out of it.
+///
+/// Reported in the order the sentence lists them, so a rule leaving out both is told about the
+/// first element the schema names.
 fn v2_element_missing(rule: &ReplicationRule) -> Option<&'static str> {
+    if rule.delete_marker_replication.is_none() {
+        return Some(DELETE_MARKER_REPLICATION_ELEMENT);
+    }
     rule.priority.is_none().then_some(PRIORITY_ELEMENT)
+}
+
+/// The `Priority` more than one rule of `rules` carries, or `None` for a configuration that
+/// names each of its priorities once.
+///
+/// What has to be unique is the NUMBER a rule carries, not the naming of one: a rule written
+/// in the earlier schema names no `Priority` at all, and two such rules collide over nothing —
+/// they are read by the earlier schema's own precedence rather than by a number.
+fn duplicate_priority(rules: &[ReplicationRule]) -> Option<i32> {
+    let mut named = ::std::collections::BTreeSet::new();
+    rules
+        .iter()
+        .filter_map(|rule| rule.priority)
+        .find(|priority| !named.insert(*priority))
+}
+
+/// The `<Message>` S3 refuses a configuration two of whose rules carry `priority` with.
+///
+/// Fixed text but for the number it names: the sentence states that a priority was found twice
+/// and says nothing else about the configuration — which rules carry it, and how many do, are
+/// no part of it — so the only variable part is the value, taken from the rules the request
+/// carried.
+fn duplicate_priority_message(priority: i32) -> String {
+    format!("Found duplicate priority {priority}.")
 }
 
 /// The `<Message>` S3 sends with [`crate::state::INVALID_REQUEST_CODE`] for a V2 replication
@@ -613,8 +692,12 @@ fn missing_v2_element_message(element: &str) -> String {
     )
 }
 
-/// The `ReplicationRule` member the V2 schema requires, spelled as the model names the
-/// element (`ReplicationRule$Priority`) — which is how the sentence above names it.
+/// The `ReplicationRule` members the V2 schema requires, spelled as the model names each
+/// element (`ReplicationRule$DeleteMarkerReplication` and `ReplicationRule$Priority`) — which
+/// is how the sentence above names them.
+const DELETE_MARKER_REPLICATION_ELEMENT: &str = "DeleteMarkerReplication";
+
+/// See [`DELETE_MARKER_REPLICATION_ELEMENT`].
 const PRIORITY_ELEMENT: &str = "Priority";
 
 /// Whether `value` is the ARN of an IAM role:

@@ -13,7 +13,10 @@
 //! published catalog does not hold is kept too, and reported as one of the findings the
 //! response's `Warning` carries ([`crate::state::launch_template_warning`]): a version is a
 //! set of launch parameters rather than a launch, so the launch that tries to use such a type
-//! is what refuses it.
+//! is what refuses it. What it keeps are the parameters the request CARRIED, each as sent — a
+//! field carrying no text included — while a `SourceVersion` is overwritten only where the
+//! request carried a VALUE: a field with no text sets nothing, so the source's parameter
+//! stands ([`crate::state::specified_launch_template_data`]).
 //!
 //! ## Shape of an operation
 //!
@@ -174,9 +177,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
     ) -> Result<Self::Output, Self::Error> {
         use crate::scaffolded::Scaffolded;
         use crate::state::{
-            held_launch_template_version, launch_template_limit_exceeded,
-            launch_template_version_payload_bytes, require_service_state,
-            resolve_launch_template_id, source_launch_template_version_not_found,
+            carries_a_launch_parameter, held_launch_template_version,
+            launch_template_limit_exceeded, launch_template_version_payload_bytes,
+            require_service_state, resolve_launch_template_id,
+            source_launch_template_version_not_found, specified_launch_template_data,
             LaunchTemplateVersionSpec, MAX_CLIENT_TOKEN_CHARS, MAX_LAUNCH_TEMPLATE_VERSIONS,
             MAX_STORED_BYTES, MAX_USER_DATA_BYTES,
         };
@@ -208,6 +212,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 "User data accepts at most {MAX_USER_DATA_BYTES} bytes"
             )));
         }
+
+        // The launch parameters a `SourceVersion` is OVERWRITTEN with, read through the one
+        // reading of them this store makes ([`specified_launch_template_data`]): "if you
+        // specify additional launch parameters for the new version, they overwrite any
+        // corresponding launch parameters inherited from the source version"
+        // (`SourceVersion`), and a field carrying no text carries no value to overwrite one
+        // with, so the source's parameter stands. A version that inherits nothing keeps the
+        // data the request carried, as sent.
+        let specified = specified_launch_template_data(&input.launch_template_data);
 
         let state = require_service_state(&*self.engine)?;
         let mut store = state.lock();
@@ -261,23 +274,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         "launch template version '{number}' is not stored"
                     ))
                 })?;
-                inherited_launch_template_data(&source.data, &input.launch_template_data)
+                inherited_launch_template_data(&source.data, &specified)
             }
         };
 
         // "You must specify at least one parameter for the launch template data"
         // (`smithy_query(query="shape",shape="RequestLaunchTemplateData")`). The member is
-        // `clientOptional`, so the boundary validator lets an empty one through, and an empty
-        // version would store a version that launches nothing. It is the version as it would
-        // be STORED that must carry a parameter, so a request that specifies none but
-        // inherits from a source version is a version of that source's parameters.
-        //
-        // The shape carries dozens of members, so emptiness is decided by comparing the data
-        // with a default one rather than by naming each member — which also means a member
-        // the model gains later counts without this check being revisited. The rendering is
-        // used for this comparison only; it is never reported or logged, because `UserData`
-        // is `@sensitive`.
-        if format!("{data:?}") == format!("{:?}", RequestLaunchTemplateData::default()) {
+        // `clientOptional`, so the boundary validator lets an empty one through, and a version
+        // that names no parameter at all and inherits none would launch nothing. The
+        // requirement is about the parameters the request NAMED, which an ec2Query pair list
+        // carries whether or not they hold text ([`carries_a_launch_parameter`]) — so a
+        // request that sends a parameter with no text has named one, and a request that names
+        // none but inherits from a source version is a version of that source's parameters.
+        if !carries_a_launch_parameter(&input.launch_template_data)
+            && !carries_a_launch_parameter(&data)
+        {
             return Err(Scaffolded::missing_parameter(
                 "The request must contain at least one parameter for LaunchTemplateData",
             ));
@@ -299,20 +310,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // Every remaining check is READ-ONLY, and a replay clears them all by storing
         // nothing.
         if replayed.is_none() {
-            // An `ImageId` naming a Systems Manager parameter is stored AS GIVEN — "the
-            // Systems Manager parameter will resolve to an AMI ID on launch"
-            // (`RequestLaunchTemplateData$ImageId`), so a later launch resolves it again —
-            // but it is RESOLVED here, against the catalog that launch reads, exactly as
-            // `CreateLaunchTemplate` resolves the first version's: a value naming a
-            // parameter this account resolves no AMI for is refused now rather than stored
-            // for a launch that could never find an image behind it. The value judged is the
-            // one this version would STORE, so an inherited `ImageId` is judged too.
-            if let Some(refusal) = store.rejected_ssm_image_alias(
-                ::engine::emulator_account_id(),
-                spec.data.image_id.as_deref(),
-            ) {
-                return Err(refusal);
-            }
             if versions_held >= MAX_LAUNCH_TEMPLATE_VERSIONS {
                 return Err(launch_template_limit_exceeded(format!(
                     "Launch template '{launch_template_id}' holds \
@@ -410,6 +407,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 /// (`CreateLaunchTemplateVersionRequest$SourceVersion`) — so the unit of overwriting is the
 /// PARAMETER: a parameter the request carries replaces the source's whole value for it
 /// rather than being merged into it, and one it leaves out is inherited as stored.
+///
+/// `specified` is the parameters the request SPECIFIED
+/// ([`crate::state::specified_launch_template_data`]), not the fields it sent: a text field
+/// with no text is one no reader of an ec2Query pair list can tell from an absent one, so the
+/// source's value for it is inherited rather than overwritten with nothing.
 fn inherited_launch_template_data(
     source: &RequestLaunchTemplateData,
     specified: &RequestLaunchTemplateData,

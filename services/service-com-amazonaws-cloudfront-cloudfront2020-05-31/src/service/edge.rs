@@ -79,6 +79,13 @@
 //!    `Origin` the policy grants, the security and custom headers it configures, and the
 //!    headers its `RemoveHeadersConfig` takes off ([`response_headers`]).
 //!
+//! Two of those decisions are about the VIEWER'S OWN MESSAGE rather than about the
+//! distribution, so they hold for every request this plane serves. A request carrying content
+//! on a method whose semantics define none is refused `403` before the configuration is read
+//! at all ([`BODYLESS_VIEWER_METHODS`]); and every answer it serves NAMES the edge that served
+//! it, in the `Via` the one stamp every response passes through states beside the cache
+//! outcome and the request's identifier ([`stamp`], [`via`]).
+//!
 //! # What the origin fetch is, and what it is not
 //!
 //! The fetch is a real HTTP request to the origin's own `DomainName`, made through the
@@ -98,6 +105,16 @@
 //! opened — while a bucket's WEBSITE endpoint is the other way round, serving plain HTTP and
 //! no HTTPS at all, so an origin over one of those is reachable over plaintext and
 //! unreachable over TLS ([`origin_accepts_scheme`]).
+//!
+//! An origin whose endpoint is one this emulator opened for a RESOURCE of its own — a load
+//! balancer's `DNSName`, any other published per-resource address — is the one case where the
+//! endpoint accepts a connection of one kind and not of the other: those listeners answer the
+//! kinds the resource's own configuration gives them, so the port `OriginProtocolPolicy`
+//! chose either has a listener behind it or has none ([`origin_connection_opens`]). An origin
+//! request of a kind nothing there accepts is never sent, and the viewer is answered the `504`
+//! CloudFront answers for an origin connection that never came about — which is also what a
+//! request the origin accepted and then left unanswered within its read timeout gets. Neither
+//! carries a byte of the origin's content.
 //!
 //! One origin shape is worth naming because it is the one the Lambda-function-URL
 //! topology uses: a function URL host is served by Lambda's own function-URL data plane
@@ -139,11 +156,12 @@
 //!
 //! # Addressing
 //!
-//! A client on the machine this emulator runs on cannot reach `d<label>.cloudfront.net`
-//! at all: nothing resolves it there, so it points at the emulator's own endpoint and
-//! carries in the PATH what it cannot carry in the host. [`resolve`] reads three
-//! addressings, and each one is checked against this service's own records, so one
-//! request still has one claimant:
+//! A distribution PUBLISHES the address this emulator answers its edge on
+//! ([`crate::state::edge_endpoint`]), so a client handed that value dials it and arrives on
+//! the listener opened for that distribution. A client that reached the emulator at another
+//! address of its own — its one endpoint — carries in the PATH what it cannot carry in the
+//! host. [`resolve`] reads three addressings, and each one is checked against this service's
+//! own records, so one request still has one claimant:
 //!
 //! * HOST-STYLE: the host is a distribution's `DomainName` or one of its `Aliases`, and
 //!   the whole path is the viewer path;
@@ -303,6 +321,43 @@ const SERVER: &str = "CloudFront";
 /// The name CloudFront's own `Via` carries.
 const VIA_CLOUDFRONT: &str = SERVER;
 
+/// The header naming the intermediaries a message travelled through (RFC 9110 §7.6.3), which
+/// CloudFront states on BOTH legs of the exchange it serves: on the origin request it makes
+/// ([`origin_request_headers`], where it is also the loop signal the inbound path reads —
+/// [`carries_cloudfront_via`]) and on the answer it serves the viewer ([`stamp`]).
+const VIA: &str = "via";
+
+/// The protocol half of the `Via` this edge states: the version of HTTP the exchange it is
+/// naming itself on was carried over.
+///
+/// `1.1`, because that is the version this edge speaks on both legs: a viewer reaches a
+/// distribution's address over HTTP/1.1 (`crate::state::edge_endpoint` serves
+/// `hyper::server::conn::http1` on the connections the core accepts there) and the in-process
+/// transport an origin fetch goes over carries an HTTP/1.1 message too. A `Via` element names
+/// the protocol the message was RECEIVED over, so it is this value rather than a value of the
+/// request.
+const VIA_PROTOCOL: &str = "1.1";
+
+/// The zone CloudFront's own `Via` pseudonym is a label under.
+const VIA_ZONE: &str = ".cloudfront.net";
+
+/// The `Via` element this edge states for the request `cf_id` identifies:
+/// `<protocol> <pseudonym>.cloudfront.net (CloudFront)`.
+///
+/// The pseudonym is the identifier the edge minted for the request it is serving
+/// ([`X_AMZ_CF_ID`], 32 lowercase hex characters) rather than a name of the distribution or of
+/// anything the request carried: `Via` names the INTERMEDIARY, and what identifies this one is
+/// the exchange it is handling — the same value the viewer reads back in `X-Amz-Cf-Id` and the
+/// origin reads in its own copy of this header, so one request is named once wherever it is
+/// reported. The comment `(CloudFront)` and the zone are fixed; the protocol and the pseudonym
+/// are values of the serving environment.
+///
+/// ONE function for both legs, so the value an origin is sent and the value a viewer reads
+/// cannot drift apart.
+fn via(cf_id: &str) -> String {
+    format!("{VIA_PROTOCOL} {cf_id}{VIA_ZONE} ({VIA_CLOUDFRONT})")
+}
+
 /// The `User-Agent` CloudFront sends an origin request with when the viewer's own is not
 /// forwarded to the origin.
 const ORIGIN_USER_AGENT: &str = "Amazon CloudFront";
@@ -389,6 +444,13 @@ const HTTPS_DEFAULT_PORT: i32 = 443;
 /// origin.
 const BAD_GATEWAY: u16 = 502;
 
+/// The status a viewer request gets when the origin CONNECTION was never completed: CloudFront
+/// "can't connect to the origin" — the origin accepted no connection of the kind the origin's
+/// protocol policy opens, or closed it — and the one it gets when the origin accepted the
+/// request and then did not answer within the read timeout. Both are the same thing to a
+/// viewer: no answer came from the origin at all.
+const GATEWAY_TIMEOUT: u16 = 504;
+
 /// The status a viewer request gets when the CloudFront function the matched behaviour
 /// associates produced no event object for the edge to continue from — it raised, it did not
 /// compile, it returned something that is no event object, or a bound of the runtime stopped
@@ -415,6 +477,31 @@ const LAMBDA_FAILED_DETAIL: &str =
 /// The detail line CloudFront's generated page carries for a request it refused.
 const BAD_REQUEST_DETAIL: &str = "Bad request.";
 
+/// The viewer methods whose semantics define no request content, and which CloudFront
+/// therefore refuses a viewer request that carries content on.
+///
+/// `GET` and `HEAD`: "a client SHOULD NOT generate content in a GET request" and "a client
+/// MUST NOT generate content in a HEAD request" (RFC 9110 §9.3.1 and §9.3.2), because no
+/// defined semantics tell a server what such content would mean. CloudFront refuses one at the
+/// edge — recorded behaviour: `403`, carrying none of the origin's bytes — rather than relaying
+/// it, so an origin is never handed a message whose framing two hops could read differently.
+/// The methods that DO define content (`POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`) carry theirs
+/// to the origin as the behaviour's `AllowedMethods` allow.
+const BODYLESS_VIEWER_METHODS: [&str; 2] = ["GET", "HEAD"];
+
+/// Whether `req` carries content on a method whose semantics define none
+/// ([`BODYLESS_VIEWER_METHODS`]), which is a property of the viewer's own request rather than
+/// of any distribution it was addressed to.
+///
+/// `method` is the request's method already upper-cased, since a method name is
+/// case-sensitive on the wire and a viewer that lower-cased it still named that method. A body
+/// this plane cannot read at all (one that never arrived as bytes) is no stated content, so
+/// nothing is read into it.
+fn carries_content_its_method_defines_none_for(method: &str, req: &RtRequest) -> bool {
+    BODYLESS_VIEWER_METHODS.contains(&method)
+        && req.body().bytes().is_some_and(|content| !content.is_empty())
+}
+
 /// The status a viewer request gets when CloudFront will not forward it to the origin at all:
 /// the matched behaviour names a field-level encryption configuration whose own flags state
 /// that a request it cannot encrypt is not forwarded, so "an error is returned"
@@ -424,6 +511,14 @@ const BAD_REQUEST: u16 = 400;
 /// The detail line CloudFront's generated page carries when it could not reach the
 /// origin, from CloudFront's own troubleshooting of a 502.
 const NO_ORIGIN_DETAIL: &str = "CloudFront wasn't able to connect to the origin.";
+
+/// The detail line CloudFront's generated page carries when the origin CONNECTION itself did
+/// not come about, which is what the viewer is told for every answer under
+/// [`GATEWAY_TIMEOUT`]: the attempt to open it failed, the origin closed it, or no response
+/// arrived on it in time.
+const NO_ORIGIN_CONNECTION_DETAIL: &str =
+    "CloudFront attempted to establish a connection with the origin, but either the attempt \
+     failed or the origin closed the connection.";
 
 /// The detail line CloudFront's generated page carries for a viewer its geographic
 /// restriction refuses.
@@ -497,9 +592,12 @@ const HEADERS_NEVER_FORWARDED: [&str; 15] = [
 ///   viewer ([`compression`]) is a different length under a different coding, so the two the
 ///   edge restates per request are held on [`OriginAnswer`] itself and the length is left to
 ///   the connection that writes the body;
-/// * [`X_CACHE`] and [`X_AMZ_CF_ID`] are what the EDGE says about the request it just served
-///   ([`stamp`]), so a header an origin sent under those names describes a different request.
-const RESPONSE_HEADERS_NEVER_SERVED: [&str; 13] = [
+/// * [`X_CACHE`], [`X_AMZ_CF_ID`] and [`VIA`] are what the EDGE says about the request it just
+///   served ([`stamp`]), so a header an origin sent under those names describes a different
+///   exchange: an origin's own `Via` names the intermediaries of the leg the EDGE opened to it,
+///   which is not the leg the viewer reads the answer over, and the one this edge states for
+///   that leg is what it serves.
+const RESPONSE_HEADERS_NEVER_SERVED: [&str; 14] = [
     "connection",
     "keep-alive",
     "proxy-authenticate",
@@ -513,6 +611,7 @@ const RESPONSE_HEADERS_NEVER_SERVED: [&str; 13] = [
     CONTENT_ENCODING,
     X_CACHE,
     X_AMZ_CF_ID,
+    VIA,
 ];
 
 /// Whether the origin's own `name` response header travels on to the viewer
@@ -528,7 +627,8 @@ fn is_served_from_origin(name: &str) -> bool {
 /// The most bytes of the origin's OWN response headers one answer carries over.
 ///
 /// A bound of this EMULATOR's, not a CloudFront one: an answer held in the edge cache keeps
-/// these headers beside its bytes ([`MAX_CACHED_BODY_BYTES`] bounds those), so this is what
+/// these headers beside its bytes ([`MAX_CACHED_BODY_BYTES`] bounds the cache they are held
+/// in), so this is what
 /// bounds the rest of one entry however large a message an origin answers with. 8 KiB is the
 /// header budget a stock HTTP server allows a whole message, so an origin answering within what
 /// a server would accept loses nothing. The SAME set is served and cached, so an answer out of
@@ -717,20 +817,18 @@ fn resolve<'s, 'r>(
         })
 }
 
-/// Whether `host` is a domain name this distribution is served on: the `DomainName`
-/// CloudFront assigned it, or one of the alternate domain names its `Aliases` carry.
+/// Whether `host` is a name or address this distribution is served on: the `DomainName` it
+/// PUBLISHED — the address this emulator answers its edge on
+/// ([`crate::state::edge_endpoint`]) — or one of the alternate domain names its `Aliases`
+/// carry.
 ///
 /// DNS names are case-insensitive, so the comparison is ([`same_domain`]). A multi-tenant
 /// distribution reports no domain of its own and so is served on none: its viewers reach
 /// it through a connection group's routing endpoint.
 ///
-/// The `DomainName` is compared against the host AS ADDRESSED first, because the name a
-/// distribution publishes is the address of the listener its edge is served on
-/// (`crate::state::EdgeEndpoint`) and that address names a PORT: two distributions differ in
-/// exactly that port, so a comparison that dropped it would resolve every one of them to
-/// whichever the store lists first. A published name that carries no port — the name
-/// CloudFront's own zone would give it — matches the host without its port, which is what a
-/// client that resolves such a name sends.
+/// The published value is compared against the host AS ADDRESSED first and then without its
+/// port: a published `host:port` is matched by the client that dialled exactly it, and a
+/// published name carrying no port is matched whatever port the client's own URL named.
 ///
 /// An alias is only read when it is a name a VIEWER could be sent to: the alternate domain
 /// names are caller-supplied and unverifiable here, so one spelled like another service's
@@ -738,7 +836,12 @@ fn resolve<'s, 'r>(
 /// client on this machine dials ([`addressable_alias`]). The domain CloudFront itself
 /// assigned is never such a name, and a distribution whose alias is one is still reachable
 /// through the reserved data-plane path.
-fn serves_host(distribution: &StoredDistribution, host: &str) -> bool {
+///
+/// `pub(crate)` for the listeners this service opens
+/// ([`crate::state::edge_endpoint`]): a viewer that dials one of them states the name the
+/// distribution published as the host it addressed, so what that address admits is decided by
+/// this one rule rather than by a second reading of it.
+pub(crate) fn serves_host(distribution: &StoredDistribution, host: &str) -> bool {
     if same_domain(&distribution.domain_name, host) {
         return true;
     }
@@ -1190,14 +1293,16 @@ fn geo_restricts(distribution: &StoredDistribution, country: &str) -> bool {
 /// from a request, so clamping it here is what keeps an expiry instant computable.
 const MAX_CACHE_TTL_SECONDS: u64 = 31_536_000;
 
-/// How long a response the behaviour caches may be served from the edge cache, or `None`
-/// when the behaviour caches nothing at all.
+/// How long a response the behaviour caches may be served from the edge cache when the ORIGIN
+/// states no freshness lifetime of its own, or `None` when the behaviour caches nothing at all.
 ///
 /// The cache policy the behaviour names decides it — its `DefaultTTL` is "the default
-/// amount of time ... that you want objects to stay in the CloudFront cache" — and a
-/// policy whose TTLs are all zero (`Managed-CachingDisabled`) caches nothing, so such a
-/// behaviour forwards every request. A behaviour that names no cache policy carries the
-/// legacy per-behaviour `DefaultTTL` instead.
+/// amount of time ... that you want objects to stay in the CloudFront cache", which CloudFront
+/// "uses ... as the object's time to live (TTL) only when the origin does *not* send
+/// `Cache-Control` or `Expires` headers with the object" ([`cache_directives::held_for`] is where
+/// that condition is read) — and a policy whose TTLs are all zero (`Managed-CachingDisabled`)
+/// caches nothing, so such a behaviour forwards every request. A behaviour that names no cache
+/// policy carries the legacy per-behaviour `DefaultTTL` instead.
 fn cache_ttl(
     store: &ComAmazonawsCloudfrontCloudfront20200531State,
     behavior: &Behavior,
@@ -1211,12 +1316,34 @@ fn cache_ttl(
     )
 }
 
+/// The behaviour's MAXIMUM TTL, or `None` for a behaviour whose maximum is no span at all.
+///
+/// `MaxTTL` is "the maximum amount of time ... that objects stay in the CloudFront cache before
+/// CloudFront sends another request to the origin to see if the object has been updated", and
+/// CloudFront "uses this value only when the origin sends `Cache-Control` or `Expires` headers
+/// with the object" — so it is the ceiling over a freshness lifetime the origin stated
+/// ([`cache_directives::held_for`]), read from the same two places [`cache_ttl`] reads its own
+/// span from ([`held_span`]).
+fn cache_max_ttl(
+    store: &ComAmazonawsCloudfrontCloudfront20200531State,
+    behavior: &Behavior,
+) -> Option<Duration> {
+    held_span(
+        store,
+        behavior,
+        |policy| policy.max_ttl.or(policy.default_ttl).unwrap_or(policy.min_ttl),
+        |managed| managed.max_ttl,
+        |behavior| behavior.max_ttl.or(behavior.default_ttl),
+    )
+}
+
 /// The behaviour's MINIMUM TTL, or `None` for a behaviour whose minimum is no span at all.
 ///
 /// `MinTTL` is "the minimum amount of time that you want objects to stay in CloudFront caches
 /// before CloudFront forwards another request to your origin", and it is read from the same two
 /// places [`cache_ttl`] reads the span an answer is held for ([`held_span`]). It is what still
-/// holds content whose origin asked no cache to store it ([`cache_directives::held_for`]).
+/// holds content whose origin asked no cache to store it, and the floor under a freshness
+/// lifetime the origin stated ([`cache_directives::held_for`]).
 fn cache_min_ttl(
     store: &ComAmazonawsCloudfrontCloudfront20200531State,
     behavior: &Behavior,
@@ -1357,14 +1484,18 @@ struct OriginFetch {
 #[derive(Debug)]
 struct CacheDirective {
     key: String,
-    /// How long an answer the edge MAY cache is held, from the behaviour's cache policy, or
-    /// `None` for a policy that holds no such answer at all — which still leaves an ERROR the
-    /// distribution's custom error responses name to be held for its own span
-    /// ([`custom_errors::caching_ttl`]).
+    /// How long an answer the edge MAY cache is held when the ORIGIN states no freshness lifetime
+    /// of its own, from the behaviour's cache policy, or `None` for a policy that holds no such
+    /// answer at all — which still leaves an ERROR the distribution's custom error responses name
+    /// to be held for its own span ([`custom_errors::caching_ttl`]).
     ttl: Option<Duration>,
     /// The behaviour's MINIMUM TTL ([`cache_min_ttl`]), which is the one span that holds content
-    /// whose origin asked no cache to store it ([`cache_directives::held_for`]).
+    /// whose origin asked no cache to store it, and the floor under a lifetime it did state
+    /// ([`cache_directives::held_for`]).
     min_ttl: Option<Duration>,
+    /// The behaviour's MAXIMUM TTL ([`cache_max_ttl`]), the ceiling over a freshness lifetime the
+    /// origin stated.
+    max_ttl: Option<Duration>,
 }
 
 /// Serve one viewer request addressed to a distribution's edge.
@@ -2258,6 +2389,22 @@ fn plan_resolved(
             detail: BAD_REQUEST_DETAIL,
         };
     }
+    // Enforced HERE, by CloudFront, before anything about the request's path is read: a viewer
+    // request carrying content on a method whose semantics define none is refused at the edge
+    // and never relayed, whatever the distribution's behaviours allow and whichever behaviour
+    // its path would select — the fault is in the request, not in the configuration.
+    if carries_content_its_method_defines_none_for(&req.method().to_ascii_uppercase(), req) {
+        ::tracing::debug!(
+            distribution = %distribution_id,
+            method = %req.method(),
+            "this viewer request carries content on a method that defines none; the edge \
+             refuses it and makes no origin request"
+        );
+        return Plan::Generated {
+            status: FORBIDDEN,
+            detail: BAD_REQUEST_DETAIL,
+        };
+    }
     // Enforced HERE, by CloudFront, before the edge cache is read and before any origin
     // request exists: a viewer the distribution's geographic restriction refuses sees
     // CloudFront's own page and nothing of the origin — and nothing of a cached answer
@@ -2365,6 +2512,7 @@ fn plan_resolved(
     };
     let ttl = cache_ttl(store, &behavior);
     let min_ttl = cache_min_ttl(store, &behavior);
+    let max_ttl = cache_max_ttl(store, &behavior);
     // What the behaviour's POLICIES make of this request: which of its parts take part in
     // the cache key, which of them reach the origin, and what the cache policy makes of the
     // viewer's `Accept-Encoding` ([`forwarding`]).
@@ -2452,8 +2600,10 @@ fn plan_resolved(
     // already been through an edge (its `Via` names CloudFront). Either way, fetching it
     // would hand the request back to the edge it came from, so the fetch is not made and
     // the request is answered the way an origin CloudFront cannot get a response from is.
-    if serves_host(resolved.distribution, bare_host(&origin.domain_name))
-        || carries_cloudfront_via(req)
+    if serves_host(
+        resolved.distribution,
+        origin_access::origin_authority(&origin.domain_name),
+    ) || carries_cloudfront_via(req)
     {
         ::tracing::warn!(
             distribution = %distribution_id,
@@ -2517,6 +2667,7 @@ fn plan_resolved(
             key: cache_key,
             ttl,
             min_ttl,
+            max_ttl,
         }),
         encode,
         body: encrypted_body,
@@ -2682,8 +2833,8 @@ fn keyed_values(
 /// decoration: a request that reaches the edge carrying it came from an edge.
 fn carries_cloudfront_via(req: &RtRequest) -> bool {
     req.headers()
-        .get("via")
-        .is_some_and(|via| via.contains(VIA_CLOUDFRONT))
+        .get(VIA)
+        .is_some_and(|stated| stated.contains(VIA_CLOUDFRONT))
 }
 
 /// Whether the origin an origin request is addressed at SERVES the scheme that request is
@@ -2731,6 +2882,62 @@ fn origin_accepts_scheme(uri: &str) -> bool {
         return true;
     }
     !names_a_service_endpoint(host)
+}
+
+/// Whether a connection of the kind an origin request is addressed over can be OPENED to the
+/// endpoint it names at all — the question the port the protocol policy chose decides, and the
+/// one only the endpoint's owner can answer.
+///
+/// An origin whose `DomainName` is an address this emulator opened for one of its own resources
+/// — a load balancer's `DNSName`, any other published per-resource endpoint — is reached at
+/// that resource's own listeners, and WHICH kinds of connection those listeners answer is the
+/// owning service's to say ([`::service_common::dialable_data_planes::AcceptsConnections`]): a
+/// load balancer admits a connection in the clear where it has a listener that terminates no
+/// TLS and an encrypted one where it has a listener that does, and a kind it holds no listener
+/// for is a connection it never accepts — which is the position an origin port a security group
+/// does not admit is in. That is what `OriginProtocolPolicy` decides between: `http-only`
+/// opens the connection in the clear on `HTTPPort`, `https-only` an encrypted one on
+/// `HTTPSPort`, and `match-viewer` whichever the viewer itself dialled ([`origin_uri`]).
+///
+/// `true` for every address no such plane answers at: an AWS service endpoint, a bucket's
+/// website surface and a host of nobody's are not per-resource endpoints, and whether the
+/// scheme reaches them is [`origin_accepts_scheme`]'s question, while an origin nothing serves
+/// at all is reported by the fetch itself.
+fn origin_connection_opens<Eng: Send + Sync + 'static>(engine: &Eng, uri: &str) -> bool {
+    let Some((scheme, _rest)) = uri.split_once("://") else {
+        return true;
+    };
+    let Some(authority) = authority_of(uri) else {
+        return true;
+    };
+    let Some(port) = origin_port(authority, scheme) else {
+        return true;
+    };
+    let Some(planes) = ::service_common::dialable_data_planes::DialablePlanes::of(engine) else {
+        return true;
+    };
+    let host = bare_host(authority);
+    let Some(dialed) = planes.dialable(host, port) else {
+        return true;
+    };
+    dialed
+        .plane
+        .accepts_connection(!scheme.eq_ignore_ascii_case(PLAINTEXT_SCHEME))
+}
+
+/// The port an origin request is addressed at: the one the authority states, and the default
+/// port of its scheme otherwise.
+///
+/// `None` for an authority whose port is no port at all, which addresses nothing.
+fn origin_port(authority: &str, scheme: &str) -> Option<u16> {
+    if !states_a_port(authority) {
+        let default = match scheme.eq_ignore_ascii_case(PLAINTEXT_SCHEME) {
+            true => HTTP_DEFAULT_PORT,
+            false => HTTPS_DEFAULT_PORT,
+        };
+        return u16::try_from(default).ok();
+    }
+    authority.rsplit_once(':')?.1.parse().ok()
 }
 
 /// Whether `host` is an AWS SERVICE ENDPOINT of this emulator: a host the front door
@@ -2817,6 +3024,17 @@ fn vpc_origin_endpoint<'s>(
 /// HTTP to access the origin", `https-only` only HTTPS, and `match-viewer` is CloudFront
 /// "communicating with your origin using HTTP or HTTPS, depending on the protocol of the
 /// viewer request", which is what `viewer_scheme` carries.
+///
+/// WHAT THIS URI IS, AND IS NOT: nothing dials it. The fetch it addresses is dispatched over
+/// the IN-PROCESS transport `OperationContext::callback` hands this handler
+/// ([`fetch_origin`], which calls `ctx.callback().http_connector()`), so a configured
+/// `DomainName` can reach only an origin this emulator itself serves, whatever host, address
+/// or port the configuration names: no socket is opened, no name is resolved, and nothing off
+/// this process — a link-local or metadata address, a host on the operator's network — is
+/// addressable through it. A host this emulator serves nothing at answers nothing, and the
+/// viewer is answered the status CloudFront answers for an origin it could not reach
+/// ([`BAD_GATEWAY`] with [`NO_ORIGIN_DETAIL`], or the [`GATEWAY_TIMEOUT`] of a connection
+/// that never came about).
 fn origin_uri(
     origin: &Origin,
     vpc_endpoint: Option<&VpcOriginEndpointConfig>,
@@ -3042,10 +3260,7 @@ fn origin_request_headers(
         origin_request_host(origin, &keyed, &forwarded, viewer_host).to_string(),
     ));
     headers.push((X_AMZ_CF_ID.to_string(), cf_id.to_string()));
-    headers.push((
-        "via".to_string(),
-        format!("1.1 {cf_id}.cloudfront.net ({VIA_CLOUDFRONT})"),
-    ));
+    headers.push((VIA.to_string(), via(cf_id)));
     // CloudFront's OWN `User-Agent`, for a request whose viewer `User-Agent` the policies do
     // not forward: the origin is then told who is calling it, which is CloudFront. A behaviour
     // that DOES forward the header has already put the viewer's own value on the request
@@ -3056,11 +3271,16 @@ fn origin_request_headers(
     // The chain of addresses the request has travelled, which EVERY origin request carries
     // whatever the behaviour's policies name ([`forwarded_for`]).
     headers.push((FORWARDED_FOR.to_string(), forwarded_for(req)));
-    // The headers the edge generated for this request, where the origin request policy names
-    // them: a behaviour with no origin request policy, or one whose policy does not list a
-    // generated header, sends the origin none of them.
+    // The headers the edge generated for this request, where the behaviour's policies name
+    // them: the CACHE POLICY's own list, because "the HTTP headers that are listed in the
+    // `Headers` type are included in the cache key AND in requests that CloudFront sends to the
+    // origin" (`CachePolicyHeadersConfig$HeaderBehavior`), and the ORIGIN REQUEST POLICY's
+    // beside it. A behaviour whose policies list no generated header sends the origin none of
+    // them.
     for (name, value) in generated.headers() {
-        if forwarded.generated_headers.contains_header(&name) {
+        if keyed.generated_headers.contains_header(&name)
+            || forwarded.generated_headers.contains_header(&name)
+        {
             headers.push((name, value));
         }
     }
@@ -3133,9 +3353,21 @@ impl Fetched {
 
 /// Fetch the origin, serve what it answered, and cache it when the behaviour caches it.
 ///
-/// The fetch goes through the transport `OperationContext::callback` hands this handler,
-/// so an origin this emulator serves answers it in process. An origin that answers
-/// nothing at all is reported as CloudFront reports an origin it could not reach.
+/// The fetch goes through the transport `OperationContext::callback` hands this handler
+/// (`ctx.callback().http_connector()`, the one call below that carries the request), so an
+/// origin this emulator serves answers it IN PROCESS: no socket is opened and no name is
+/// resolved, so the configured origin — whatever host, address or port it names — reaches
+/// nothing outside this process. An origin that answers nothing at all is reported as
+/// CloudFront reports an origin it could not reach.
+///
+/// The CONNECTION comes first: an origin endpoint that accepts no connection of the kind this
+/// origin's protocol policy opens ([`origin_connection_opens`]) is one no request is sent to at
+/// all, and the viewer is answered the [`GATEWAY_TIMEOUT`] CloudFront answers for a connection
+/// that never came about. `ConnectionAttempts` buys nothing against it — "the number of times
+/// that CloudFront attempts to connect to the origin" over an endpoint that admits the kind
+/// not at all is the same refusal each time — and `ConnectionTimeout`, "the number of seconds
+/// that CloudFront waits when trying to establish a connection to the origin", bounds a wait
+/// that is already over: nothing was dialled, so there is nothing to wait for.
 async fn fetch_origin<Eng: Send + Sync + 'static>(
     engine: &Eng,
     ctx: &OperationContext<'_>,
@@ -3145,6 +3377,18 @@ async fn fetch_origin<Eng: Send + Sync + 'static>(
     received: Instant,
 ) -> Fetched {
     let mut fetch = fetch;
+    if !origin_connection_opens(engine, &fetch.uri) {
+        ::tracing::warn!(
+            uri = %fetch.uri,
+            "the origin endpoint accepts no connection of the kind this origin's protocol \
+             policy opens, so no origin request was made"
+        );
+        return Fetched::of_cloudfront(generated(
+            GATEWAY_TIMEOUT,
+            NO_ORIGIN_CONNECTION_DETAIL,
+            cf_id,
+        ));
+    }
     let body = match fetch.body.take() {
         // The body the edge produced for the origin: the viewer's own, with the fields the
         // behaviour's field-level encryption configuration designates replaced by ciphertext
@@ -3260,7 +3504,11 @@ async fn fetch_origin<Eng: Send + Sync + 'static>(
                 timeout_seconds = fetch.read_timeout.as_secs(),
                 "the origin did not answer within its read timeout"
             );
-            return Fetched::of_cloudfront(generated(BAD_GATEWAY, NO_ORIGIN_DETAIL, cf_id));
+            return Fetched::of_cloudfront(generated(
+                GATEWAY_TIMEOUT,
+                NO_ORIGIN_CONNECTION_DETAIL,
+                cf_id,
+            ));
         }
         Ok(Err(error)) => {
             ::tracing::warn!(
@@ -3268,7 +3516,11 @@ async fn fetch_origin<Eng: Send + Sync + 'static>(
                 error = %::aws_smithy_types::error::display::DisplayErrorContext(&error),
                 "the configured origin could not be reached"
             );
-            return Fetched::of_cloudfront(generated(BAD_GATEWAY, NO_ORIGIN_DETAIL, cf_id));
+            return Fetched::of_cloudfront(generated(
+                GATEWAY_TIMEOUT,
+                NO_ORIGIN_CONNECTION_DETAIL,
+                cf_id,
+            ));
         }
         Ok(Ok(response)) => response,
     };
@@ -3314,17 +3566,20 @@ async fn fetch_origin<Eng: Send + Sync + 'static>(
         age: None,
     };
     if let Some(directive) = fetch.cache {
-        // How long this answer is held: the behaviour's own TTL for an answer the edge may
-        // cache at all, and `ErrorCachingMinTTL` for one the distribution's custom error
-        // responses name — which is what holds an ERROR no cache policy would hold
-        // ([`custom_errors`]) — unless the ORIGIN asked that its answer not be stored, which
-        // only the behaviour's minimum TTL still holds ([`cache_directives`]).
+        // How long this answer is held: the freshness lifetime the ORIGIN stated for it, bounded
+        // by the behaviour's minimum and maximum TTLs, and the behaviour's own default TTL only
+        // where the origin stated none. `ErrorCachingMinTTL` is the span for an answer the
+        // distribution's custom error responses name — which is what holds an ERROR no cache
+        // policy would hold ([`custom_errors`]) — and an answer the origin asked no cache to
+        // store is held by nothing but the minimum TTL ([`cache_directives`]).
         let ttl = cache_directives::held_for(&cache_directives::Residence {
             status,
             headers: &answer.headers,
             error_ttl: custom_errors::caching_ttl(&fetch.custom_error_responses, status),
             ttl: directive.ttl,
             min_ttl: directive.min_ttl,
+            max_ttl: directive.max_ttl,
+            received_at: SystemTime::now(),
         });
         // The size bound the entry has to stay within is [`cache`]'s own, stated where the
         // bytes are held.
@@ -3414,13 +3669,16 @@ fn is_transport_refusal(body: &[u8]) -> bool {
     TRANSPORT_REFUSALS.contains(&code)
 }
 
-/// The largest origin response this edge holds in its cache.
+/// The largest origin response this edge holds in its cache: the whole of what one
+/// distribution's cache may hold ([`crate::state::MAX_EDGE_CACHE_BYTES`]).
 ///
-/// A cached answer is held in memory beside the distribution, so what one viewer request
-/// can add to the process is bounded here as well as by the entry count: a response larger
-/// than this is served to this viewer and not held, which a caller sees only as a cache
+/// The SIZE of an answer is not what decides whether the edge caches it — a status the cache
+/// may hold and a TTL the behaviour grants are — so an object of any size the cache can make
+/// room for is held, and the cache evicts the entries filled longest ago to do so
+/// ([`crate::state::StoredDistribution::store_edge_response`]). Only an answer no eviction
+/// could make room for is served to this viewer and not held, which a caller sees as a cache
 /// MISS. This emulator's own bound, not CloudFront's.
-const MAX_CACHED_BODY_BYTES: usize = 1024 * 1024;
+const MAX_CACHED_BODY_BYTES: usize = crate::state::MAX_EDGE_CACHE_BYTES;
 
 /// What [`X_CACHE`] reports for an answer the edge serves on an ORIGIN's behalf: the outcome
 /// `produced` names — the origin produced this answer, or the cache held it — for an answer that
@@ -3455,9 +3713,10 @@ fn is_cacheable_status(status: u16) -> bool {
 /// object cached for one viewer is not held under another viewer's content coding.
 ///
 /// The size bound is enforced HERE, where the bytes are held, as well as where the plan asks
-/// for them to be: an answer larger than [`MAX_CACHED_BODY_BYTES`] is served to this viewer
-/// and not held, so what one viewer request can add to this process stays bounded whoever
-/// calls this.
+/// for them to be: an answer larger than [`MAX_CACHED_BODY_BYTES`] — the whole of what the
+/// cache holds — is served to this viewer and not held, so what one viewer request can add to
+/// this process stays bounded whoever calls this. An answer the cache CAN make room for is
+/// held whatever its size: the eviction that makes that room is the cache's own.
 fn cache<Eng: Send + Sync + 'static>(
     engine: &Eng,
     distribution_id: &str,
@@ -3590,8 +3849,32 @@ fn generated(status: u16, detail: &str, cf_id: &str) -> RtResponse {
     generated_page(status, detail, cf_id, CACHE_ERROR)
 }
 
+/// The sentence CloudFront's generated page states under the detail line of the failure,
+/// whatever the failure was: the page explains the refusal to the person reading it in the
+/// same words every time, so it is FIXED text of the page rather than anything about this
+/// request.
+const GENERATED_PAGE_EXPLANATION: &str = "We can't connect to the server for this app or \
+     website at this time. There might be too much traffic or a configuration error. Try \
+     again later, or contact the app or website owner.";
+
+/// The sentence CloudFront's generated page closes its explanation with, pointing the
+/// distribution's own operator at the documentation. Fixed text of the page, like
+/// [`GENERATED_PAGE_EXPLANATION`].
+const GENERATED_PAGE_TROUBLESHOOTING: &str = "If you provide content to customers through \
+     CloudFront, you can find steps to troubleshoot and help prevent this error by reviewing \
+     the CloudFront documentation.";
+
 /// [`generated`] under the cache outcome `x_cache` states: the page is the same one, and what
 /// differs is WHAT CloudFront reports as having produced it.
+///
+/// The page is FIXED text apart from the status, the detail line of the failure and the
+/// identifier of the request: the explanation and the troubleshooting pointer are stated for
+/// every generated page ([`GENERATED_PAGE_EXPLANATION`],
+/// [`GENERATED_PAGE_TROUBLESHOOTING`]), each followed by the line break that separates it
+/// from what follows, and the trailer carries `Generated by cloudfront (CloudFront)` and the
+/// request identifier on their own lines inside the preformatted block. A client that
+/// recognises an edge-generated refusal by matching the page around the request identifier
+/// reads the whole of it, so every line of it is part of the answer.
 fn generated_page(status: u16, detail: &str, cf_id: &str, x_cache: &str) -> RtResponse {
     let page = format!(
         "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \
@@ -3604,10 +3887,17 @@ fn generated_page(status: u16, detail: &str, cf_id: &str, x_cache: &str) -> RtRe
          <H2>The request could not be satisfied.</H2>\n\
          <HR noshade size=\"1px\">\n\
          {detail}\n\
+         {GENERATED_PAGE_EXPLANATION}\n\
+         <BR clear=\"all\">\n\
+         {GENERATED_PAGE_TROUBLESHOOTING}\n\
          <BR clear=\"all\">\n\
          <HR noshade size=\"1px\">\n\
-         <PRE>Generated by cloudfront (CloudFront)\nRequest ID: {cf_id}\n</PRE>\n\
-         <ADDRESS></ADDRESS>\n\
+         <PRE>\n\
+         Generated by cloudfront (CloudFront)\n\
+         Request ID: {cf_id}\n\
+         </PRE>\n\
+         <ADDRESS>\n\
+         </ADDRESS>\n\
          </BODY></HTML>"
     );
     let mut response = RtResponse::new(status_code(status), SdkBody::from(page.into_bytes()));
@@ -3671,8 +3961,14 @@ fn redirected(location: &str, cf_id: &str) -> RtResponse {
     response
 }
 
-/// Put the headers every edge answer carries on `response`: its cache outcome and the
-/// identifier of the request it answers.
+/// Put the headers every edge answer carries on `response`: its cache outcome, the identifier
+/// of the request it answers, and the `Via` naming the edge that served it.
+///
+/// ONE place every answer this plane serves passes through — the origin's and the cache's
+/// ([`served`]), the pages CloudFront generates itself ([`generated_page`]) and the redirect
+/// ([`redirected`]) — so a viewer reads these headers whatever produced the answer. The two
+/// that NAME the request are stated together: a request the edge minted no identifier for (a
+/// plane assembled with no store at all) is named by neither.
 fn stamp(response: &mut RtResponse, x_cache: &str, cf_id: &str) {
     let _ = response
         .headers_mut()
@@ -3681,6 +3977,7 @@ fn stamp(response: &mut RtResponse, x_cache: &str, cf_id: &str) {
         let _ = response
             .headers_mut()
             .try_insert(X_AMZ_CF_ID, cf_id.to_string());
+        let _ = response.headers_mut().try_insert(VIA, via(cf_id));
     }
 }
 
@@ -3736,962 +4033,7 @@ fn query_of(uri: &str) -> &str {
     }
 }
 
+/// The unit tests of the pure rules this module owns, in their own file so the serving path
+/// above stays one readable file.
 #[cfg(test)]
-mod tests {
-    //! The pure rules this module owns that a wire test cannot vary cheaply: how a URI is
-    //! split into an addressing, and how an origin request URI is built. The served
-    //! behaviour is pinned end to end in `tests/all/edge_data_plane.rs`.
-
-    use super::*;
-    use crate::ops::types::CustomOriginConfig;
-
-    #[test]
-    fn the_origins_own_response_headers_are_served_except_the_listed_ones() {
-        // Rows differ along WHY a header is or is not relayed: a header the origin stated
-        // about the object, each class the exclusion list carries (a hop-by-hop header, the
-        // three that describe the bytes being served, the two the edge states itself), the
-        // same names spelled in another case, and a name that merely resembles one of them.
-        let cases: [(&str, &str, bool); 13] = [
-            ("the object's entity tag", "etag", true),
-            ("a cache directive", "cache-control", true),
-            ("user metadata", "x-amz-meta-note", true),
-            ("a cookie the origin set", "set-cookie", true),
-            ("a header name in upper case", "ETag", true),
-            ("a hop-by-hop header", "connection", false),
-            ("another hop-by-hop header", "transfer-encoding", false),
-            ("a hop-by-hop header in mixed case", "Keep-Alive", false),
-            ("the length of the bytes served", "content-length", false),
-            ("the media type the edge restates", "content-type", false),
-            ("the coding the edge restates", "content-encoding", false),
-            ("the cache outcome the edge states", X_CACHE, false),
-            ("a name that merely resembles one", "x-connection-note", true),
-        ];
-        for (case, name, expected) in cases {
-            let actual = is_served_from_origin(name);
-            assert_eq!(
-                actual, expected,
-                "case {case:?} ({name:?}): expected is_served_from_origin == {expected}, got \
-                 {actual}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_rewritten_uri_keeps_the_addressing_the_viewer_dialled() {
-        // Rows differ along the addressing the request arrived under (a distribution's own
-        // host in origin form, the same absolute, the reserved data-plane path), along what
-        // the function returned for the URI (a path, a path with no leading slash) and along
-        // whether it returned a query string.
-        // (case, the request's URI, the viewer path within the distribution, the URI the
-        //  function returned, the query it returned, the URI the edge then serves)
-        type Row = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str);
-        let cases: [Row; 5] = [
-            (
-                "a host-addressed request",
-                "/original.txt",
-                "/original.txt",
-                "/rewritten.txt",
-                "",
-                "/rewritten.txt",
-            ),
-            (
-                "an absolute request URI",
-                "http://d111.cloudfront.net/original.txt",
-                "/original.txt",
-                "/rewritten.txt",
-                "",
-                "http://d111.cloudfront.net/rewritten.txt",
-            ),
-            (
-                "the reserved data-plane path",
-                "/_aws/cloudfront/E123/original.txt",
-                "/original.txt",
-                "/rewritten.txt",
-                "",
-                "/_aws/cloudfront/E123/rewritten.txt",
-            ),
-            (
-                "a URI the function returned without a leading slash",
-                "/original.txt",
-                "/original.txt",
-                "rewritten.txt",
-                "",
-                "/rewritten.txt",
-            ),
-            (
-                "a query string the function returned",
-                "/original.txt?a=1",
-                "/original.txt",
-                "/rewritten.txt",
-                "b=2",
-                "/rewritten.txt?b=2",
-            ),
-        ];
-        for (case, uri, viewer_path, rewritten, query, expected) in cases {
-            let mut req = RtRequest::new(SdkBody::empty());
-            req.set_uri(uri.to_string()).expect("a valid URI");
-            req.headers_mut()
-                .insert("host".to_string(), "d111.cloudfront.net".to_string());
-            let rewrite = functions::Request {
-                uri: rewritten.to_string(),
-                query: query.to_string(),
-                headers: vec![("host".to_string(), "d111.cloudfront.net".to_string())],
-            };
-            let request =
-                rewritten_request(&req, viewer_path, &rewrite).expect("the rewrite renders");
-            assert_eq!(
-                request.uri(),
-                expected,
-                "case {case:?}: expected the edge to serve {expected:?}, got {:?}",
-                request.uri()
-            );
-        }
-    }
-
-    #[test]
-    fn a_uri_is_split_into_its_path_and_its_query() {
-        // Rows differ along the form of the URI (origin-form, absolute), whether it
-        // carries a query, and whether it carries a path at all.
-        let cases: [(&str, &str, &str); 6] = [
-            ("/", "/", ""),
-            ("/opt/thing", "/opt/thing", ""),
-            ("/opt/thing?a=1&b=2", "/opt/thing", "a=1&b=2"),
-            ("https://d1.cloudfront.net/opt", "/opt", ""),
-            ("https://d1.cloudfront.net/opt?a=1", "/opt", "a=1"),
-            ("https://d1.cloudfront.net", "/", ""),
-        ];
-        for (uri, path, query) in cases {
-            let (actual_path, actual_query) = (path_of(uri), query_of(uri));
-            assert_eq!(
-                (actual_path, actual_query),
-                (path, query),
-                "case {uri:?}: expected the path {path:?} and the query {query:?}, got \
-                 {actual_path:?} and {actual_query:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_data_plane_path_prefix_names_the_distribution_before_the_viewer_path() {
-        // Rows differ along what follows the prefix (an id with a viewer path, an id
-        // alone), along the spelling of the prefix itself, and along paths that carry no
-        // prefix at all.
-        let cases: [(&str, Option<(&str, &str)>); 6] = [
-            ("/_aws/cloudfront/E123/opt/x", Some(("E123", "/opt/x"))),
-            ("/_aws/cloudfront/E123", Some(("E123", "/"))),
-            ("/_aws/cloudfront/E123/", Some(("E123", "/"))),
-            ("/_aws/cloudfront", None),
-            ("/_aws/execute-api/abc/stage", None),
-            ("/2020-05-31/distribution", None),
-        ];
-        for (path, expected) in cases {
-            let actual = split_edge_prefix(path);
-            assert_eq!(
-                actual, expected,
-                "case {path:?}: expected {expected:?}, got {actual:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_origin_request_uri_carries_the_origins_scheme_port_and_path() {
-        // Rows differ along the origin protocol policy, the ports, the origin path and
-        // the viewer query — everything the rule generalises over.
-        let custom = |policy: &str, http_port: i32, https_port: i32| CustomOriginConfig {
-            http_port,
-            https_port,
-            origin_protocol_policy: policy.to_string(),
-            ..CustomOriginConfig::default()
-        };
-        let origin = |config: Option<CustomOriginConfig>, origin_path: Option<&str>| Origin {
-            id: "primary".to_string(),
-            domain_name: "origin.example.com".to_string(),
-            origin_path: origin_path.map(str::to_string),
-            custom_origin_config: config,
-            ..Origin::default()
-        };
-        // (case, the origin, the scheme the viewer dialled, the viewer path, the query, the
-        // origin URI)
-        let cases: [(&str, Origin, &str, &str, &str, &str); 9] = [
-            (
-                "an https-only origin on the default port",
-                origin(Some(custom("https-only", 80, 443)), None),
-                "https",
-                "/index.html",
-                "",
-                "https://origin.example.com/index.html",
-            ),
-            (
-                "an http-only origin on the default port",
-                origin(Some(custom("http-only", 80, 443)), None),
-                "https",
-                "/index.html",
-                "",
-                "http://origin.example.com/index.html",
-            ),
-            (
-                "a match-viewer origin for a viewer that dialled plaintext",
-                origin(Some(custom("match-viewer", 80, 443)), None),
-                "http",
-                "/index.html",
-                "",
-                "http://origin.example.com/index.html",
-            ),
-            (
-                "a match-viewer origin for a viewer that dialled TLS",
-                origin(Some(custom("match-viewer", 80, 443)), None),
-                "https",
-                "/index.html",
-                "",
-                "https://origin.example.com/index.html",
-            ),
-            (
-                "a match-viewer origin on an http port of its own",
-                origin(Some(custom("match-viewer", 8080, 443)), None),
-                "http",
-                "/index.html",
-                "",
-                "http://origin.example.com:8080/index.html",
-            ),
-            (
-                "an https origin on a port of its own",
-                origin(Some(custom("https-only", 80, 8443)), None),
-                "https",
-                "/index.html",
-                "",
-                "https://origin.example.com:8443/index.html",
-            ),
-            (
-                "an origin path the viewer path is appended to",
-                origin(Some(custom("https-only", 80, 443)), Some("/prefix")),
-                "https",
-                "/index.html",
-                "",
-                "https://origin.example.com/prefix/index.html",
-            ),
-            (
-                "an S3 origin, over https, carrying the viewer query",
-                origin(None, None),
-                "http",
-                "/key",
-                "a=1",
-                "https://origin.example.com/key?a=1",
-            ),
-            (
-                // A domain name that already states a port is the whole address, so the
-                // configured port is not written after it.
-                "an origin whose domain name states the address it is served at",
-                Origin {
-                    domain_name: "127.0.0.1:34567".to_string(),
-                    ..origin(Some(custom("http-only", 8080, 443)), None)
-                },
-                "https",
-                "/index.html",
-                "",
-                "http://127.0.0.1:34567/index.html",
-            ),
-        ];
-        for (case, origin, viewer_scheme, viewer_path, query, expected) in cases {
-            let actual = origin_uri(&origin, None, viewer_scheme, viewer_path, query);
-            assert_eq!(
-                actual, expected,
-                "case {case:?}: expected the origin URI {expected:?}, got {actual:?}"
-            );
-        }
-    }
-
-    /// A VPC ORIGIN states the protocol policy and the ports of its fetch on the VPC origin
-    /// resource the origin NAMES, so an origin carrying no `CustomOriginConfig` at all is
-    /// addressed by that endpoint configuration rather than as an Amazon S3 origin.
-    #[test]
-    fn a_vpc_origins_request_uri_is_addressed_by_its_endpoint_configuration() {
-        let endpoint = |policy: &str, http_port: i32, https_port: i32| VpcOriginEndpointConfig {
-            name: "endpoint".to_string(),
-            arn: "arn:aws:elasticloadbalancing:us-west-2:000000000000:loadbalancer/app/edge/0"
-                .to_string(),
-            http_port,
-            https_port,
-            origin_protocol_policy: policy.to_string(),
-            ..VpcOriginEndpointConfig::default()
-        };
-        let origin = |domain: &str| Origin {
-            id: "vpc".to_string(),
-            domain_name: domain.to_string(),
-            vpc_origin_config: Some(crate::ops::types::VpcOriginConfig {
-                vpc_origin_id: "vo_0123456789abcdef".to_string(),
-                ..crate::ops::types::VpcOriginConfig::default()
-            }),
-            ..Origin::default()
-        };
-        // (case, the origin, the endpoint configuration of the VPC origin it names, the
-        // scheme the viewer dialled, the origin URI)
-        let cases: [(&str, Origin, VpcOriginEndpointConfig, &str, &str); 5] = [
-            (
-                "http-only on the default port, to a host",
-                origin("origin.example.com"),
-                endpoint("http-only", 80, 443),
-                "https",
-                "http://origin.example.com/index.html",
-            ),
-            (
-                "https-only on a port of its own",
-                origin("origin.example.com"),
-                endpoint("https-only", 80, 8443),
-                "http",
-                "https://origin.example.com:8443/index.html",
-            ),
-            (
-                "match-viewer for a viewer that dialled plaintext",
-                origin("origin.example.com"),
-                endpoint("match-viewer", 8080, 8443),
-                "http",
-                "http://origin.example.com:8080/index.html",
-            ),
-            (
-                "match-viewer for a viewer that dialled TLS",
-                origin("origin.example.com"),
-                endpoint("match-viewer", 8080, 8443),
-                "https",
-                "https://origin.example.com:8443/index.html",
-            ),
-            (
-                // The address the load balancer behind a VPC origin publishes names its own
-                // port, and that address is where the fetch goes.
-                "http-only, to the address the endpoint is served at",
-                origin("127.0.0.1:34567"),
-                endpoint("http-only", 80, 443),
-                "https",
-                "http://127.0.0.1:34567/index.html",
-            ),
-        ];
-        for (case, origin, endpoint, viewer_scheme, expected) in cases {
-            let actual = origin_uri(&origin, Some(&endpoint), viewer_scheme, "/index.html", "");
-            assert_eq!(
-                actual, expected,
-                "case {case:?}: expected the origin URI {expected:?}, got {actual:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_origin_addressed_over_a_scheme_it_does_not_serve_cannot_be_connected_to() {
-        // Rows differ along the scheme the origin request is addressed over and along the
-        // KIND of host it names: an AWS service endpoint this emulator serves (which is
-        // served over TLS alone), a bucket's own virtual-hosted endpoint, a bucket's WEBSITE
-        // endpoint (which is the other way round: plaintext and no TLS), a per-resource
-        // listener of this emulator (which negotiates its encryption in band), and a host
-        // nothing here serves.
-        let cases: [(&str, &str, bool); 13] = [
-            (
-                "an api stage over TLS",
-                "https://abcdef1234.execute-api.us-east-1.amazonaws.com/live/echo",
-                true,
-            ),
-            (
-                "an api stage over plaintext",
-                "http://abcdef1234.execute-api.us-east-1.amazonaws.com/live/echo",
-                false,
-            ),
-            (
-                "a bucket endpoint over TLS",
-                "https://shelf.s3.us-east-1.amazonaws.com/key",
-                true,
-            ),
-            (
-                "a bucket endpoint over plaintext",
-                "http://shelf.s3.us-east-1.amazonaws.com/key",
-                false,
-            ),
-            (
-                "a bucket's website endpoint over plaintext",
-                "http://shelf.s3-website-us-east-1.amazonaws.com/index.html",
-                true,
-            ),
-            (
-                "a bucket's website endpoint over TLS, which it does not serve",
-                "https://shelf.s3-website-us-east-1.amazonaws.com/index.html",
-                false,
-            ),
-            (
-                "the dotted spelling of a website endpoint over plaintext",
-                "http://shelf.s3-website.us-east-1.amazonaws.com/index.html",
-                true,
-            ),
-            (
-                "the dotted spelling of a website endpoint over TLS",
-                "https://shelf.s3-website.us-east-1.amazonaws.com/index.html",
-                false,
-            ),
-            (
-                "a host whose label merely begins like the website endpoint, over plaintext",
-                "http://shelf.s3-websitely.us-east-1.amazonaws.com/index.html",
-                false,
-            ),
-            (
-                "a per-resource listener over plaintext",
-                "http://127.0.0.1:38211/index.html",
-                true,
-            ),
-            (
-                "a per-resource listener over TLS",
-                "https://127.0.0.1:38211/index.html",
-                true,
-            ),
-            (
-                "a host nothing here serves, over plaintext",
-                "http://origin.example.com/index.html",
-                true,
-            ),
-            (
-                "a distribution's own edge domain, over plaintext",
-                "http://d111111abcdef8.cloudfront.net/index.html",
-                true,
-            ),
-        ];
-        for (case, uri, expected) in cases {
-            let actual = origin_accepts_scheme(uri);
-            assert_eq!(
-                actual, expected,
-                "case {case:?} ({uri:?}): expected origin_accepts_scheme == {expected}, got \
-                 {actual}"
-            );
-        }
-        // An origin-form URI names no scheme at all, so there is nothing to refuse.
-        assert!(
-            origin_accepts_scheme("/index.html"),
-            "an origin-form URI names no scheme, so it is addressed over the one the request \
-             is made on"
-        );
-    }
-
-    #[test]
-    fn an_origin_request_carries_no_viewer_credential_whatever_the_policy_forwards() {
-        // The rows differ along the origin request policy's header behaviour — none (the
-        // default), `allViewer` and `allViewerExceptHostHeader`, the AWS-managed policies
-        // whose ids `MANAGED_ORIGIN_REQUEST_POLICIES` publishes — and along the viewer
-        // header: a credential, a hop-by-hop header, and an ordinary one.
-        const ALL_VIEWER: &str = "216adef6-5c7f-47e4-b989-5492eafa07d3";
-        const ALL_VIEWER_EXCEPT_HOST: &str = "b689b0a8-53d0-40ab-baf2-68738e2966ac";
-        let store = ComAmazonawsCloudfrontCloudfront20200531State::default();
-        let origin = Origin {
-            id: "primary".to_string(),
-            domain_name: "origin.example.com".to_string(),
-            ..Origin::default()
-        };
-        // (case, the policy the behaviour names, the viewer header, forwarded)
-        let cases: [(&str, Option<&str>, &str, bool); 9] = [
-            ("no policy, a credential", None, "authorization", false),
-            ("no policy, an ordinary header", None, "accept-language", false),
-            (
-                "allViewer, a credential",
-                Some(ALL_VIEWER),
-                "authorization",
-                false,
-            ),
-            (
-                "allViewer, a session token",
-                Some(ALL_VIEWER),
-                "x-amz-security-token",
-                false,
-            ),
-            (
-                "allViewer, a hop-by-hop header",
-                Some(ALL_VIEWER),
-                "connection",
-                false,
-            ),
-            (
-                "allViewer, an ordinary header",
-                Some(ALL_VIEWER),
-                "accept-language",
-                true,
-            ),
-            (
-                "allViewerExceptHostHeader, a credential",
-                Some(ALL_VIEWER_EXCEPT_HOST),
-                "authorization",
-                false,
-            ),
-            (
-                "allViewerExceptHostHeader, an ordinary header",
-                Some(ALL_VIEWER_EXCEPT_HOST),
-                "accept-language",
-                true,
-            ),
-            (
-                "a policy this account does not hold",
-                Some("00000000-0000-0000-0000-000000000000"),
-                "accept-language",
-                false,
-            ),
-        ];
-        for (case, policy, header, forwarded) in cases {
-            let behavior = Behavior {
-                path_pattern: None,
-                realtime_log_config_arn: None,
-                target_origin_id: "primary".to_string(),
-                viewer_protocol_policy: "allow-all".to_string(),
-                allowed_methods: None,
-                trusted_key_groups: None,
-                cache_policy_id: None,
-                origin_request_policy_id: policy.map(str::to_string),
-                compress: false,
-                min_ttl: None,
-                default_ttl: None,
-                max_ttl: None,
-                forwarded_values: None,
-                response_headers_policy_id: None,
-                field_level_encryption_id: None,
-                function_associations: None,
-                lambda_function_associations: None,
-            };
-            let mut req = RtRequest::new(SdkBody::empty());
-            req.set_uri("/index.html").expect("a valid URI");
-            req.headers_mut().insert(header.to_string(), "v".to_string());
-            let headers =
-                origin_request_headers(&store, &behavior, &origin, &req, "cfid", VIEWER_HOST);
-            let carried = headers.iter().any(|(name, _)| name == header);
-            assert_eq!(
-                carried, forwarded,
-                "case {case:?}: expected the origin request to carry {header:?} == \
-                 {forwarded}, got {carried} (headers {headers:?})"
-            );
-            // The origin here carries no `CustomOriginConfig`, so it is an Amazon S3 origin:
-            // such an origin is addressed by its OWN host whatever a behaviour forwards
-            // ([`origin_request_host`]), and the request names what it is being made for.
-            assert!(
-                headers
-                    .iter()
-                    .any(|(name, value)| name == "host" && value == &origin.domain_name)
-                    && headers.iter().any(|(name, _)| name == X_AMZ_CF_ID),
-                "case {case:?}: expected the origin's host and an X-Amz-Cf-Id, got \
-                 {headers:?}"
-            );
-        }
-    }
-
-    /// The host the viewer addressed in the rows below: the name a distribution publishes.
-    const VIEWER_HOST: &str = "d111111abcdef8.cloudfront.net";
-
-    #[test]
-    fn an_origin_request_carries_the_viewers_host_exactly_where_the_behaviour_forwards_it() {
-        // Rows differ along what the rule generalises over: WHICH reading names the headers
-        // that reach the origin (an AWS-managed origin request policy, the legacy
-        // `ForwardedValues` whitelist, neither), the header BEHAVIOUR that reading carries
-        // (`allViewer`, `allViewerExceptHostHeader`, a whitelist that names `Host`, one that
-        // names another header, the list naming every header), and the KIND of origin (a
-        // custom origin, an Amazon S3 one).
-        const ALL_VIEWER: &str = "216adef6-5c7f-47e4-b989-5492eafa07d3";
-        const ALL_VIEWER_EXCEPT_HOST: &str = "b689b0a8-53d0-40ab-baf2-68738e2966ac";
-        const ORIGIN_HOST: &str = "origin.example.com";
-        let store = ComAmazonawsCloudfrontCloudfront20200531State::default();
-        let custom = Some(CustomOriginConfig {
-            http_port: 80,
-            https_port: 443,
-            origin_protocol_policy: "https-only".to_string(),
-            ..CustomOriginConfig::default()
-        });
-        let whitelist = |names: &[&str]| ForwardedValues {
-            query_string: false,
-            headers: Some(crate::ops::types::Headers {
-                quantity: i32::try_from(names.len()).expect("a small list"),
-                items: Some(names.iter().map(|name| (*name).to_string()).collect()),
-            }),
-            ..ForwardedValues::default()
-        };
-        // (case, the origin request policy, the legacy member, a custom origin, the host)
-        type Row = (&'static str, Option<&'static str>, Option<ForwardedValues>, bool, &'static str);
-        let cases: [Row; 8] = [
-            ("no policy and no legacy member", None, None, true, ORIGIN_HOST),
-            ("allViewer over a custom origin", Some(ALL_VIEWER), None, true, VIEWER_HOST),
-            ("allViewer over an S3 origin", Some(ALL_VIEWER), None, false, ORIGIN_HOST),
-            (
-                "allViewerExceptHostHeader over a custom origin",
-                Some(ALL_VIEWER_EXCEPT_HOST),
-                None,
-                true,
-                ORIGIN_HOST,
-            ),
-            (
-                "a legacy whitelist naming Host",
-                None,
-                Some(whitelist(&["Host"])),
-                true,
-                VIEWER_HOST,
-            ),
-            (
-                "a legacy whitelist naming another header",
-                None,
-                Some(whitelist(&["Accept-Language"])),
-                true,
-                ORIGIN_HOST,
-            ),
-            (
-                "a legacy whitelist naming every header",
-                None,
-                Some(whitelist(&["*"])),
-                true,
-                VIEWER_HOST,
-            ),
-            (
-                "a legacy whitelist naming every header, over an S3 origin",
-                None,
-                Some(whitelist(&["*"])),
-                false,
-                ORIGIN_HOST,
-            ),
-        ];
-        for (case, policy, forwarded_values, custom_origin, expected) in cases {
-            let origin = Origin {
-                id: "primary".to_string(),
-                domain_name: ORIGIN_HOST.to_string(),
-                custom_origin_config: custom_origin.then(|| custom.clone().expect("the config")),
-                ..Origin::default()
-            };
-            let behavior = Behavior {
-                path_pattern: None,
-                realtime_log_config_arn: None,
-                target_origin_id: "primary".to_string(),
-                viewer_protocol_policy: "allow-all".to_string(),
-                allowed_methods: None,
-                trusted_key_groups: None,
-                cache_policy_id: None,
-                origin_request_policy_id: policy.map(str::to_string),
-                compress: false,
-                min_ttl: None,
-                default_ttl: None,
-                max_ttl: None,
-                forwarded_values,
-                response_headers_policy_id: None,
-                field_level_encryption_id: None,
-                function_associations: None,
-                lambda_function_associations: None,
-            };
-            let mut req = RtRequest::new(SdkBody::empty());
-            req.set_uri("/index.html").expect("a valid URI");
-            req.headers_mut()
-                .insert("host".to_string(), VIEWER_HOST.to_string());
-            let headers =
-                origin_request_headers(&store, &behavior, &origin, &req, "cfid", VIEWER_HOST);
-            let carried: Vec<&String> = headers
-                .iter()
-                .filter(|(name, _)| name == "host")
-                .map(|(_, value)| value)
-                .collect();
-            assert_eq!(
-                carried,
-                vec![&expected.to_string()],
-                "case {case:?}: expected the origin request to carry the one host \
-                 {expected:?}, got {carried:?} (headers {headers:?})"
-            );
-        }
-    }
-
-    #[test]
-    fn an_alias_may_not_claim_an_address_this_emulator_is_reached_at() {
-        // Rows differ along the shape of the stored alternate domain name: a customer
-        // domain, the loopback names and IP literals a client on this machine dials, a
-        // host that names a service endpoint, and the empty name.
-        let cases: [(&str, &str, bool); 11] = [
-            ("a customer domain", "cdn.example.com", true),
-            ("a wildcard-free subdomain", "assets.cdn.example.com", true),
-            ("the loopback name", "localhost", false),
-            ("the loopback name with a port", "localhost:9297", false),
-            ("a name under the loopback name", "edge.localhost", false),
-            ("an IPv4 literal", "127.0.0.1", false),
-            ("an IPv4 literal with a port", "127.0.0.1:9297", false),
-            ("a bracketed IPv6 literal", "[::1]:9297", false),
-            ("another service's endpoint", "s3.us-east-1.amazonaws.com", false),
-            ("an edge domain CloudFront assigns", "d111.cloudfront.net", false),
-            ("the empty name", "", false),
-        ];
-        for (case, alias, expected) in cases {
-            let actual = addressable_alias(alias);
-            assert_eq!(
-                actual, expected,
-                "case {case:?} ({alias:?}): expected addressable_alias == {expected}, got \
-                 {actual}"
-            );
-        }
-    }
-
-    /// The policies one behaviour names, held in a store so the shaping below reads them
-    /// exactly as a served request does: a cache policy that keys on one cookie and
-    /// normalizes the content coding, and an origin request policy that forwards one other
-    /// cookie, one viewer header and one header the EDGE generates.
-    fn store_with_policies() -> ComAmazonawsCloudfrontCloudfront20200531State {
-        use crate::ops::types::{
-            CachePolicyConfig, CachePolicyCookiesConfig, CachePolicyHeadersConfig,
-            CachePolicyQueryStringsConfig, CookieNames, Headers,
-            OriginRequestPolicyConfig, OriginRequestPolicyCookiesConfig,
-            OriginRequestPolicyHeadersConfig, OriginRequestPolicyQueryStringsConfig,
-            ParametersInCacheKeyAndForwardedToOrigin, QueryStringNames,
-        };
-        let name_list = |names: &[&str]| {
-            Some((
-                i32::try_from(names.len()).unwrap_or_default(),
-                Some(names.iter().map(|name| (*name).to_string()).collect()),
-            ))
-        };
-        let mut store = ComAmazonawsCloudfrontCloudfront20200531State::default();
-        let cookies = name_list(&["sim_key"]).expect("the list is not empty");
-        store.cache_policies.insert(
-            CACHE_POLICY.to_string(),
-            crate::state::StoredCachePolicy {
-                id: CACHE_POLICY.to_string(),
-                config: CachePolicyConfig {
-                    name: "keys-on-one-cookie".to_string(),
-                    min_ttl: 0,
-                    default_ttl: Some(60),
-                    max_ttl: Some(60),
-                    comment: None,
-                    parameters_in_cache_key_and_forwarded_to_origin: Some(
-                        ParametersInCacheKeyAndForwardedToOrigin {
-                            enable_accept_encoding_gzip: true,
-                            enable_accept_encoding_brotli: Some(true),
-                            headers_config: CachePolicyHeadersConfig {
-                                header_behavior: "none".to_string(),
-                                headers: None,
-                            },
-                            cookies_config: CachePolicyCookiesConfig {
-                                cookie_behavior: "whitelist".to_string(),
-                                cookies: Some(CookieNames {
-                                    quantity: cookies.0,
-                                    items: cookies.1,
-                                }),
-                            },
-                            query_strings_config: CachePolicyQueryStringsConfig {
-                                query_string_behavior: "none".to_string(),
-                                query_strings: None,
-                            },
-                        },
-                    ),
-                },
-                last_modified_time: SystemTime::UNIX_EPOCH,
-                etag: "E1".to_string(),
-            },
-        );
-        let headers = name_list(&["x-fwd", "CloudFront-Viewer-Country"])
-            .expect("the list is not empty");
-        let forwarded_cookies = name_list(&["sim_fwd"]).expect("the list is not empty");
-        let forwarded_queries = name_list(&["keep"]).expect("the list is not empty");
-        store.origin_request_policies.insert(
-            ORIGIN_REQUEST_POLICY.to_string(),
-            crate::state::StoredOriginRequestPolicy {
-                id: ORIGIN_REQUEST_POLICY.to_string(),
-                config: OriginRequestPolicyConfig {
-                    name: "forwards-what-the-key-excludes".to_string(),
-                    comment: None,
-                    headers_config: OriginRequestPolicyHeadersConfig {
-                        header_behavior: "whitelist".to_string(),
-                        headers: Some(Headers {
-                            quantity: headers.0,
-                            items: headers.1,
-                        }),
-                    },
-                    cookies_config: OriginRequestPolicyCookiesConfig {
-                        cookie_behavior: "whitelist".to_string(),
-                        cookies: Some(CookieNames {
-                            quantity: forwarded_cookies.0,
-                            items: forwarded_cookies.1,
-                        }),
-                    },
-                    query_strings_config: OriginRequestPolicyQueryStringsConfig {
-                        query_string_behavior: "whitelist".to_string(),
-                        query_strings: Some(QueryStringNames {
-                            quantity: forwarded_queries.0,
-                            items: forwarded_queries.1,
-                        }),
-                    },
-                },
-                last_modified_time: SystemTime::UNIX_EPOCH,
-                etag: "E2".to_string(),
-            },
-        );
-        store
-    }
-
-    /// The id the cache policy of [`store_with_policies`] is held under.
-    const CACHE_POLICY: &str = "11111111-1111-1111-1111-111111111111";
-
-    /// The id the origin request policy of [`store_with_policies`] is held under.
-    const ORIGIN_REQUEST_POLICY: &str = "22222222-2222-2222-2222-222222222222";
-
-    /// RULE: the origin request carries the UNION of what the cache key names and what the
-    /// origin request policy forwards, and nothing else — and a header CloudFront generates
-    /// itself carries the EDGE's value, never a value the viewer stated for it.
-    ///
-    /// The rows differ along what the viewer sent and what is asked about: a cookie the cache
-    /// key names, a cookie only the origin request policy names, a cookie neither names, a
-    /// header the policy names, a header it does not, a header the edge generates (both for a
-    /// viewer that stated nothing and for one that stated a value of its own), and the
-    /// content coding the cache policy normalizes.
-    #[test]
-    fn the_origin_request_carries_what_the_policies_name_and_the_edge_generated_values() {
-        let store = store_with_policies();
-        let origin = Origin {
-            id: "primary".to_string(),
-            domain_name: "origin.example.com".to_string(),
-            ..Origin::default()
-        };
-        let behavior = behavior_under_test();
-        // What one viewer sent: two cookies the policies name and one neither does, a header
-        // the policy names and one it does not, a value spoofed for a header the edge
-        // generates, and a content coding it accepts.
-        let mut req = RtRequest::new(SdkBody::empty());
-        req.set_uri("/obj?keep=1&drop=2").expect("a valid URI");
-        for (name, value) in [
-            (COOKIE, "sim_fwd=c1; sim_unl=leak; sim_key=k1"),
-            ("x-fwd", "forwarded"),
-            ("x-unlisted", "withheld"),
-            (generated_headers::VIEWER_COUNTRY, "ZZ"),
-            (ACCEPT_ENCODING, "gzip, deflate, br"),
-        ] {
-            req.headers_mut().insert(name.to_string(), value.to_string());
-        }
-        let headers =
-            origin_request_headers(&store, &behavior, &origin, &req, "cfid", VIEWER_HOST);
-        let carried = |name: &str| {
-            headers
-                .iter()
-                .find(|(carried, _)| carried == name)
-                .map(|(_, value)| value.clone())
-        };
-
-        // (case, the header the origin request carries, the value it must carry)
-        let cases: [(&str, &str, Option<&str>); 7] = [
-            (
-                "the cookies the two policies name, in name order, and no other",
-                COOKIE,
-                Some("sim_fwd=c1; sim_key=k1"),
-            ),
-            (
-                "a viewer header the origin request policy names",
-                "x-fwd",
-                Some("forwarded"),
-            ),
-            (
-                "a viewer header neither policy names",
-                "x-unlisted",
-                None,
-            ),
-            (
-                "the country the EDGE resolved, not the one the viewer stated",
-                generated_headers::VIEWER_COUNTRY,
-                Some("US"),
-            ),
-            (
-                "a generated header the policy does not name",
-                generated_headers::FORWARDED_PROTO,
-                None,
-            ),
-            (
-                "the normalized content coding, which takes precedence for brotli",
-                ACCEPT_ENCODING,
-                Some("br"),
-            ),
-            (
-                "the origin's own host, the policies naming no viewer Host beside it",
-                "host",
-                Some("origin.example.com"),
-            ),
-        ];
-        for (case, header, expected) in cases {
-            let actual = carried(header);
-            assert_eq!(
-                actual.as_deref(),
-                expected,
-                "case {case:?}: expected the origin request to carry {header:?} == \
-                 {expected:?}, got {actual:?} (headers {headers:?})"
-            );
-        }
-    }
-
-    #[test]
-    fn the_origin_is_asked_for_the_query_strings_the_policies_name() {
-        let store = store_with_policies();
-        let keyed = forwarding::cache_key_parameters(&store, &behavior_under_test());
-        let forwarded = forwarding::forwarded_parameters(&store, &behavior_under_test());
-        // Rows differ along the viewer's query: a named parameter, an unnamed one, both, the
-        // order they arrived in, and no query at all.
-        let cases: [(&str, &str, &str); 5] = [
-            ("a named parameter alone", "keep=1", "keep=1"),
-            ("an unnamed parameter is withheld", "drop=2", ""),
-            (
-                "the named one travels and the unnamed one does not",
-                "drop=2&keep=1",
-                "keep=1",
-            ),
-            (
-                "the viewer's order is kept",
-                "keep=1&drop=2&keep=3",
-                "keep=1&keep=3",
-            ),
-            ("no query at all", "", ""),
-        ];
-        for (case, query, expected) in cases {
-            let actual = origin_query(&keyed, &forwarded, query);
-            assert_eq!(
-                actual, expected,
-                "case {case:?}: expected the origin to be asked for {expected:?}, got \
-                 {actual:?}"
-            );
-        }
-    }
-
-    /// The behaviour the two shaping tests above drive: it names both policies of
-    /// [`store_with_policies`] and asks for automatic compression.
-    fn behavior_under_test() -> Behavior {
-        Behavior {
-            path_pattern: None,
-            realtime_log_config_arn: None,
-            target_origin_id: "primary".to_string(),
-            viewer_protocol_policy: "allow-all".to_string(),
-            allowed_methods: None,
-            trusted_key_groups: None,
-            cache_policy_id: Some(CACHE_POLICY.to_string()),
-            origin_request_policy_id: Some(ORIGIN_REQUEST_POLICY.to_string()),
-            compress: true,
-            min_ttl: None,
-            default_ttl: None,
-            max_ttl: None,
-            forwarded_values: None,
-            response_headers_policy_id: None,
-            field_level_encryption_id: None,
-            function_associations: None,
-            lambda_function_associations: None,
-        }
-    }
-
-    #[test]
-    fn a_request_that_has_already_been_through_an_edge_is_recognised() {
-        // Rows differ along the `Via` the request carries: one an edge of this emulator
-        // stamped, one another proxy did, a chain ending in one, and none at all.
-        let cases: [(&str, Option<&str>, bool); 4] = [
-            ("no Via at all", None, false),
-            (
-                "a Via an edge stamped",
-                Some("1.1 cfid.cloudfront.net (CloudFront)"),
-                true,
-            ),
-            ("another proxy's Via", Some("1.1 proxy.internal"), false),
-            (
-                "a chain whose last hop is an edge",
-                Some("1.1 proxy.internal, 1.1 cfid.cloudfront.net (CloudFront)"),
-                true,
-            ),
-        ];
-        for (case, via, expected) in cases {
-            let mut req = RtRequest::new(SdkBody::empty());
-            req.set_uri("/index.html").expect("a valid URI");
-            if let Some(via) = via {
-                req.headers_mut().insert("via".to_string(), via.to_string());
-            }
-            let actual = carries_cloudfront_via(&req);
-            assert_eq!(
-                actual, expected,
-                "case {case:?}: expected carries_cloudfront_via == {expected}, got {actual}"
-            );
-        }
-    }
-}
+mod tests;

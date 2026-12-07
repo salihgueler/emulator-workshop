@@ -6,7 +6,7 @@
 pub(super) const SQL_SOURCE: &str = r#"
 """The Spark session of one application, and the rows a dataset of them holds."""
 
-from pyspark import filesystem, parquet
+from pyspark import catalog, filesystem, parquet
 from pyspark.conf import SparkConf
 from pyspark.context import SparkContext
 from pyspark.jvm import JavaSparkContext, SPARK_VERSION, gateway
@@ -112,113 +112,44 @@ MALFORMED_RECORD = (
 # is what a partition column holding no value is written under and read back from.
 HIVE_NULL_PARTITION = "__HIVE_DEFAULT_PARTITION__"
 
+# How a part file of a write is NAMED: the `part-` prefix, the zero-padded index of the task
+# that wrote it, the UUID the write job was minted with, the `-c` file counter of that task,
+# and the extension of the format the part was written in. That is the template Spark's file
+# output committer lands a part under, and it is what lets a client attribute a file to the
+# write that produced it and select the parts of a format by their suffix.
+PART_NAME = "part-%05d-%s-c%03d%s"
+
+# The counter a part carries: it tells apart the files ONE task of ONE write leaves for the
+# same output directory, and a task that writes its rows as a single file leaves the first.
+FILE_COUNTER = 0
+
+# The extension a part carries for the format that wrote it, where the format is not named by
+# its own extension: the text source writes `.txt` files. Every other format's parts carry the
+# name of the format itself (`.json`, `.csv`, `.parquet`).
+FORMAT_SUFFIXES = {"text": ".txt"}
+
 # The expression surface a projection, a filter and a grouping are given, and the primitives
 # for reading a value as a type and for folding a column's values into one: stated ONCE,
 # where PySpark's own column expressions live, and used by both this engine and the function
 # catalog over it ([`pyspark.sql.column`], [`pyspark.sql.functions`]).
 from pyspark.sql.column import (
-    AGGREGATES,
     CAST_TYPES,
     Column,
     aggregate as _aggregate_of,
+    cast_expression_value as _cast_expression_value,
     cast_value as _cast_value,
     field as _field,
     sort_key as _sort_key,
     type_of as _type_of,
-    values_aggregate as _values_aggregate,
 )
 
+# The SQL EXPRESSION GRAMMAR a projection's expressions are read by, stated once beside the
+# expression surface it builds ([`pyspark.sql.expression`]).
+from pyspark.sql.expression import read_sql_expression
 
-class _Read(object):
-    """One SQL expression of a projection, as its own grammar reads it.
-
-    `selectExpr` takes "SQL expressions" (`DataFrame.selectExpr`), and this is the reading of
-    the ones this engine computes: a column, optionally cast, optionally inside an aggregate
-    function, optionally named by an alias. It is read by walking the expression's own
-    grammar — the function's parentheses, the `cast(<column> as <type>)` form and the trailing
-    `as <alias>` — and never by matching the expression's text against a known one.
-    """
-
-    def __init__(self, function, column, cast, alias):
-        self.function = function
-        self.column = column
-        self.cast = cast
-        self.alias = alias
-
-
-def _split_alias(text):
-    """`text` and the alias a trailing `as <name>` gives it, or `None` when it names none.
-
-    The `as` that names an alias is one OUTSIDE every bracket: the `cast(<column> as <type>)`
-    form carries an `as` of its own, so the split is made at bracket depth zero and never
-    inside a call. The LAST such `as` is the alias marker, as the expression's own grammar
-    puts it at the end.
-    """
-    lowered = text.lower()
-    depth = 0
-    at = -1
-    for index, character in enumerate(text):
-        if character == "(":
-            depth += 1
-        elif character == ")":
-            depth -= 1
-        elif depth == 0 and lowered[index : index + 4] == " as ":
-            at = index
-    if at < 0:
-        return text.strip(), None
-    alias = text[at + 4 :].strip().strip("`").strip('"')
-    return text[:at].strip(), alias or None
-
-
-def _call(text):
-    """The function `text` calls and its argument, or `None` when it calls none."""
-    if not text.endswith(")"):
-        return None
-    at = text.find("(")
-    if at <= 0:
-        return None
-    return text[:at].strip().lower(), text[at + 1 : -1].strip()
-
-
-def _read_expression(text):
-    """[`_Read`] of one SQL expression."""
-    body, alias = _split_alias(text.strip())
-    function = None
-    called = _call(body)
-    if called is not None and called[0] in AGGREGATES:
-        function, body = called
-    cast = None
-    called = _call(body)
-    if called is not None and called[0] == "cast":
-        inner, kind = _split_alias(called[1])
-        if kind is None:
-            raise AnalysisException("a cast names the type to read the value as: %s" % (text,))
-        if kind.lower() not in CAST_TYPES:
-            raise AnalysisException("cannot resolve the data type %s" % (kind,))
-        cast = kind.lower()
-        body = inner.strip()
-    column = body.strip().strip("`")
-    if alias is None:
-        alias = text.strip()
-    return _Read(function, column, cast, alias)
-
-
-def read_sql_expression(text):
-    """One SQL expression of a projection, as the COLUMN EXPRESSION it names.
-
-    The grammar is the one `selectExpr` takes ([`_read_expression`]), so a form outside it
-    raises that grammar's own analysis failure rather than answering an expression nothing
-    computes.
-    """
-    read = _read_expression(text)
-    if read.function and read.column in ("*", "1", ""):
-        return _aggregate_of(read.function, None).alias(read.alias)
-    held = _field(read.column)
-    if read.cast is not None:
-        held = held.cast(read.cast)
-    if read.function:
-        return _aggregate_of(read.function, held).alias(read.alias)
-    return held.alias(read.alias)
+# WHERE a statement this session submits is planned and run: the engine the environment the
+# program runs in supplies, reached as [`pyspark.sql.statements`] reaches it.
+from pyspark.sql.statements import run as _submitted_statement
 
 
 def _range_aggregate(function, span):
@@ -315,6 +246,35 @@ def _partition_values(path, held):
     return values
 
 
+def _write_job_uuid():
+    """The UUID of ONE write job, which every part file that write leaves carries.
+
+    Spark mints it per write — not per part and not per application — so the parts of one
+    write share it and the parts of another do not: that is what attributes a file to the
+    write that produced it, and what keeps a later write of the same output from taking the
+    names of an earlier one's files.
+    """
+    import uuid
+
+    return str(uuid.uuid4())
+
+
+def _format_suffix(kind):
+    """The extension a part file written in the format `kind` carries ([`FORMAT_SUFFIXES`])."""
+    return FORMAT_SUFFIXES.get(kind, ".%s" % (kind,))
+
+
+def _part_name(index, job, suffix):
+    """The name one part file of a write takes ([`PART_NAME`]).
+
+    `index` is the task that wrote it — the index of the dataset partition whose rows it
+    holds — `job` the UUID of the write job, and `suffix` the extension of the format it was
+    written in, which for a columnar part carries the codec its pages are stored under ahead
+    of the format itself.
+    """
+    return PART_NAME % (index, job, FILE_COUNTER, suffix)
+
+
 def _partition_text(value):
     """One partition column's value, as the Hive layout spells it in a path.
 
@@ -330,6 +290,21 @@ def _partition_text(value):
     if isinstance(value, bool):
         return "true" if value else "false"
     return filesystem.escape_path_name(str(value))
+
+
+def _partition_of(within, column):
+    """The value one partition column holds in the path a partitioned write laid rows under.
+
+    The path is the Hive layout's `<name>=<value>` segments ([`DataFrameWriter._grouped`]), so
+    the value is the one the segment of that column spells — read back through the layout's own
+    escaping, and left as the name Hive gives the partition of an absent value where that is
+    what the segment carries, because that is the value the catalog holds for it.
+    """
+    for segment in str(within).strip("/").split("/"):
+        name, _marker, value = segment.partition("=")
+        if filesystem.unescape_path_name(name) == column:
+            return filesystem.unescape_path_name(value)
+    return ""
 
 
 class DataFrameReader(object):
@@ -571,7 +546,9 @@ class DataFrameReader(object):
         if schema is not None:
             self.schema(schema)
         self.options(**named)
-        return self._read(format or self._format or "csv", path)
+        # The format a read names NOTHING for is the session's default source format,
+        # `spark.sql.sources.default`, which is `parquet`.
+        return self._read(format or self._format or "parquet", path)
 
     def csv(self, path, schema=None, **named):
         if schema is not None:
@@ -599,15 +576,30 @@ class DataFrameReader(object):
         return read
 
 
+# The save modes a write may name, as `DataFrameWriter.mode` documents them — `append`,
+# `overwrite`, `error`/`errorifexists` and `ignore` — with the `default` spelling Spark's own
+# reading of the member maps onto `errorifexists` beside them. A value outside this set names no
+# behaviour, which is what makes it a refusal rather than a choice.
+SAVE_MODES = ("append", "overwrite", "error", "errorifexists", "default", "ignore")
+
+# The modes that REFUSE an output already there, which is what a write naming no mode does.
+REFUSING_MODES = ("error", "errorifexists", "default")
+
+
 class DataFrameWriter(object):
     """Where a dataset of rows is WRITTEN: through the filesystem its path resolves in.
 
     The output is the layout Spark leaves: one part file per non-empty partition of the
-    dataset under the path, the `_SUCCESS` marker beside them, and — where the write names
+    dataset under the path, named as the write job that produced it names one
+    ([`_part_name`]), the `_SUCCESS` marker beside them, and — where the write names
     columns to partition BY — one `name=value` directory level per such column, holding the
     part files of the rows whose values those are. The partition columns are in the
     directories rather than in the files, which is what a read of the output resolves them
     from again.
+
+    What a write does with an output ALREADY at that destination is its SAVE MODE's
+    ([`mode`], [`_committed`]): every write of this class goes through that, so a path write
+    and a table write treat what is there the same way.
     """
 
     def __init__(self, frame):
@@ -618,7 +610,21 @@ class DataFrameWriter(object):
         self._partitions = []
 
     def mode(self, saveMode):
-        self._mode = str(saveMode).lower()
+        """The save mode this write names, which decides what an output ALREADY THERE means.
+
+        "Specifies the behavior when data or table already exists" (`DataFrameWriter.mode`):
+        `append`, `overwrite`, `error`/`errorifexists` (the default) and `ignore`. A value
+        outside them names no behaviour at all, so it is REFUSED the way Spark refuses one
+        rather than read as any of them — a misspelled `overwrite` must not be what deletes a
+        table's data.
+        """
+        held = str(saveMode).lower()
+        if held not in SAVE_MODES:
+            raise ValueError(
+                "Unknown save mode: %s. Accepted save modes are 'overwrite', 'append', "
+                "'ignore', 'error', 'errorifexists'." % (saveMode,)
+            )
+        self._mode = held
         return self
 
     def format(self, source):
@@ -684,7 +690,47 @@ class DataFrameWriter(object):
             grouped[within].append(row)
         return [(within, grouped[within]) for within in order]
 
-    def _write(self, kind, path):
+    def _committed(self, kind, path, mode=None):
+        """Write this dataset out at `path`, as the save mode in force treats what is THERE.
+
+        "Specifies the behavior when data or table already exists" (`DataFrameWriter.mode`),
+        and what is already at a destination is the objects under it — whatever wrote them,
+        and whether or not anything registered a table over them. So `overwrite` REPLACES
+        them: the objects the destination holds are DELETED before this write's own are
+        committed, which is what makes a second overwrite write of one output leave exactly
+        one copy of its rows instead of a copy beside the one already there. `append` leaves
+        this write's parts beside them ([`_write`]'s `part_offset`), `ignore` leaves the
+        output as it stands and writes nothing, and the refusing modes fail the write naming
+        the destination. A destination holding nothing is the first write of it, whichever
+        mode it names.
+
+        `mode` is the mode to honour where the caller resolves one against something else as
+        well ([`saveAsTable`]), and defaults to the one the write itself names. The answer is
+        [`_write`]'s — the directories the rows were laid under — or None for a write a mode
+        left undone.
+        """
+        if path is None:
+            raise AnalysisException("a write names no path")
+        prefix = filesystem._text(path).rstrip("/")
+        held = mode or self._mode
+        stored = filesystem.list_objects(prefix)
+        if not stored:
+            return self._write(kind, prefix)
+        if held in REFUSING_MODES:
+            raise AnalysisException("path %s already exists." % (prefix,))
+        if held == "ignore":
+            return None
+        if held == "append":
+            return self._write(
+                kind, prefix, len([key for key, _size in stored if not _hidden(key)])
+            )
+        bucket, _key = filesystem.prefix_of(prefix)
+        store = filesystem.FileSystem.get(prefix)
+        for key, _size in stored:
+            store.delete(filesystem.uri(bucket, key))
+        return self._write(kind, prefix)
+
+    def _write(self, kind, path, part_offset=0):
         if path is None:
             raise AnalysisException("a write names no path")
         prefix = filesystem._text(path).rstrip("/")
@@ -693,38 +739,49 @@ class DataFrameWriter(object):
         held = [
             column for column in self._frame.columns if column not in self._partitions
         ]
+        # ONE write is ONE write job, so its parts all carry the SAME write-job UUID — the
+        # one minted here, before the first of them is written ([`_write_job_uuid`]).
+        job = _write_job_uuid()
+        written = []
         for within, rows in self._grouped():
             at = "%s/%s" % (prefix, within) if within else prefix
             if kind == "parquet":
-                self._parquet_parts(at, held, rows)
+                self._parquet_parts(at, held, rows, job, part_offset)
             else:
-                self._text_parts(kind, at, held, rows)
+                self._text_parts(kind, at, held, rows, job, part_offset)
+            written.append((within, at))
         if MARKS_SUCCESSFUL_JOBS:
             filesystem.write_text("%s/_SUCCESS" % (prefix,), "")
-        return None
+        # The directories this write laid its rows out under, which is what a PARTITIONED
+        # table's partitions are registered from ([`DataFrameWriter.saveAsTable`]).
+        return written
 
-    def _text_parts(self, kind, at, held, rows):
+    def _text_parts(self, kind, at, held, rows, job, part_offset=0):
         """One part file per PARTITION of the dataset, as text.
 
         That is the output layout a write leaves: `coalesce` and `repartition` are what a
         program names that count with, so a write of a dataset coalesced to one partition
         leaves one part file, and a write of one repartitioned leaves a part per partition
-        the rows were spread over.
+        the rows were spread over. `part_offset` is where the numbering starts, so a write
+        that APPENDS to a path leaves its parts beside the ones already there instead of
+        over them. Each part is named as the format that wrote it names one
+        ([`_part_name`]), so the extension a reader selects by is the format's own.
         """
         lines = self._rendered(kind, [_without(row, held) for row in rows])
+        suffix = _format_suffix(kind)
         for index, part in enumerate(slices(lines, self._frame.partitions())):
             filesystem.write_text(
-                "%s/part-%05d" % (at, index),
+                "%s/%s" % (at, _part_name(index + part_offset, job, suffix)),
                 "".join("%s\n" % (line,) for line in part),
             )
 
-    def _parquet_parts(self, at, held, rows):
+    def _parquet_parts(self, at, held, rows, job, part_offset=0):
         """The same part files, each one an Apache Parquet file of its own rows.
 
         The bytes are the format's own ([`pyspark.parquet`]): the values themselves in the
         file's pages, and the row count, the schema and each column's bounds in its footer.
-        The part carries the suffix of the codec its pages are stored under, which is how
-        Spark names a Parquet part file.
+        The part carries the suffix of the codec its pages are stored under ahead of the
+        format's own, which is how Spark names a Parquet part file.
         """
         declared = dict(self._frame.dtypes)
         compression = self._options.get("compression", "snappy")
@@ -736,19 +793,26 @@ class DataFrameWriter(object):
                 declared,
                 compression,
             )
-            filesystem.write_bytes("%s/part-%05d%s.parquet" % (at, index, suffix), body)
+            filesystem.write_bytes(
+                "%s/%s"
+                % (at, _part_name(index + part_offset, job, "%s.parquet" % (suffix,))),
+                body,
+            )
 
     def csv(self, path, **named):
         self.options(**named)
-        return self._write("csv", path)
+        self._committed("csv", path)
+        return None
 
     def text(self, path, **named):
         self.options(**named)
-        return self._write("text", path)
+        self._committed("text", path)
+        return None
 
     def json(self, path, **named):
         self.options(**named)
-        return self._write("json", path)
+        self._committed("json", path)
+        return None
 
     def parquet(self, path, mode=None, partitionBy=None, compression=None, **named):
         if mode is not None:
@@ -758,7 +822,8 @@ class DataFrameWriter(object):
         if compression is not None:
             self.option("compression", compression)
         self.options(**named)
-        return self._write("parquet", path)
+        self._committed("parquet", path)
+        return None
 
     def save(self, path=None, format=None, mode=None, partitionBy=None, **named):
         if format is not None:
@@ -768,7 +833,119 @@ class DataFrameWriter(object):
         if partitionBy is not None:
             self.partitionBy(partitionBy)
         self.options(**named)
-        return self._write(self._format or "parquet", path)
+        self._committed(self._format or "parquet", path)
+        return None
+
+    def saveAsTable(self, name, format=None, mode=None, partitionBy=None, **named):
+        """Write this dataset as the TABLE `name` of the session's data catalog.
+
+        "Saves the content of the DataFrame as the specified table" (`saveAsTable`): the rows
+        are written as the table's data and the TABLE ITSELF is registered in the catalog —
+        its columns, the partition keys it is laid out by and the location its data lives at —
+        so another engine over the same catalog resolves the table a program wrote. Both
+        halves are real here: the data is written through the filesystem the path resolves in
+        ([`pyspark.filesystem`]) and the registration is a call to the catalog itself
+        ([`pyspark.catalog`]), signed as the identity the program runs as, so a program whose
+        role may not register a table in that catalog fails with the catalog's own refusal.
+
+        WHERE the data goes is resolved the way Spark resolves a table's location: the `path`
+        option the write names, else the location the registered table already has, else the
+        database's own location with the table's name under it, else the session's warehouse
+        directory ([`pyspark.catalog.table_location`]).
+
+        The `mode` decides what a table that is ALREADY there means: the default fails,
+        `ignore` leaves it alone, `overwrite` replaces its data and its definition, and
+        `append` adds this dataset's rows to it. A table the catalog holds NONE of is created
+        here, and the data it is created with is this dataset: the location's own output is
+        replaced, so a write whose earlier attempt left files under that location registers a
+        table holding one copy of these rows rather than those files as well.
+        """
+        if format is not None:
+            self.format(format)
+        if mode is not None:
+            self.mode(mode)
+        if partitionBy is not None:
+            self.partitionBy(partitionBy)
+        self.options(**named)
+        kind = self._format or "parquet"
+        session = SparkSession.getActiveSession()
+        current = session.catalog.currentDatabase() if session is not None else None
+        database_name, table_name = catalog.resolve(name, current)
+        # The catalog is asked about the database and the table BEFORE anything is written:
+        # where the data goes is read off them, and a mode that forbids replacing a table
+        # that is there must not have written its rows first.
+        database_record = catalog.database(database_name)
+        existing = catalog.table(database_name, table_name)
+        if existing is not None and self._mode in REFUSING_MODES:
+            raise AnalysisException(
+                "Table `%s`.`%s` already exists." % (database_name, table_name)
+            )
+        if existing is not None and self._mode == "ignore":
+            return None
+        warehouse = None
+        if session is not None:
+            warehouse = session.conf.get(catalog.WAREHOUSE_PROPERTY)
+        location = catalog.table_location(
+            self._options.get("path"),
+            existing,
+            database_record,
+            warehouse,
+            database_name,
+            table_name,
+        )
+        if location is None:
+            raise AnalysisException(
+                "Table `%s`.`%s` names no location: neither the write, the table nor the "
+                "database `%s` states one and the session configures no %s."
+                % (
+                    database_name,
+                    table_name,
+                    database_name,
+                    catalog.WAREHOUSE_PROPERTY,
+                )
+            )
+        held = [
+            column for column in self._frame.columns if column not in self._partitions
+        ]
+        types = dict(self._frame.dtypes)
+        # WHAT the write then does with an output already at that location follows from the
+        # TABLE: a table the catalog HOLDS is added to by an append — this dataset's parts go
+        # beside the ones already there, so the table holds both — and replaced by anything
+        # else, "existing data is expected to be overwritten by the contents of the
+        # DataFrame". A table the catalog holds NONE of is being created here, so its data is
+        # this dataset alone: whatever an earlier write left under the location is replaced
+        # rather than served as rows of the table now being registered over it.
+        written = self._committed(
+            kind,
+            location,
+            "append" if (self._mode == "append" and existing is not None) else "overwrite",
+        )
+        definition = catalog.table_definition(
+            table_name,
+            held,
+            types,
+            self._partitions,
+            location,
+            kind,
+            existing,
+        )
+        if existing is None:
+            catalog.create_table(database_name, definition)
+        else:
+            catalog.update_table(database_name, definition)
+        if self._partitions:
+            # Each directory the write laid rows under is one partition of the table, which a
+            # partitioned table holds in the catalog beside its definition.
+            inputs = []
+            for within, at in written:
+                values = [
+                    _partition_of(within, column) for column in self._partitions
+                ]
+                inputs.append(
+                    catalog.partition_input(values, at, kind, held, types)
+                )
+            catalog.create_partitions(database_name, table_name, inputs)
+        return None
 
 
 def _without(row, held):
@@ -849,6 +1026,52 @@ class DataFrame(object):
     def printSchema(self):
         print(self.schema.simpleString())
         return None
+
+    def __getattr__(self, name):
+        """The column this dataset holds under `name`.
+
+        `DataFrame.__getattr__` "returns the Column denoted by name", which is how an
+        application writes `frame.id` for the column `id`. A name this dataset holds no
+        column under is no attribute of it, so it raises exactly as any other missing
+        attribute does — a program asking `hasattr` about one is told the truth.
+        """
+        if name.startswith("_"):
+            raise AttributeError("'DataFrame' object has no attribute %r" % (name,))
+        if name in (self.__dict__.get("_columns") or []):
+            return _field(name)
+        raise AttributeError("'DataFrame' object has no attribute %r" % (name,))
+
+    def __getitem__(self, item):
+        """What `DataFrame.__getitem__` answers for each of the forms it takes: a NAME or a
+        POSITION is the column it names, a LIST of them is the projection of those columns,
+        and a column EXPRESSION is the rows it holds for (`frame[frame.id > 3]`).
+        """
+        if isinstance(item, Column):
+            return self.filter(item)
+        if isinstance(item, (list, tuple)):
+            return self.select(*item)
+        if isinstance(item, bool):
+            raise AnalysisException("a column is named by a name, a position or an expression")
+        if isinstance(item, int):
+            if item < 0 or item >= len(self._columns):
+                raise AnalysisException(
+                    "this dataset holds no column at position %d" % (item,)
+                )
+            return _field(self._columns[item])
+        return self._resolved(str(item))
+
+    def toJSON(self, use_unicode=True):
+        """This dataset as the strings `DataFrame.toJSON` answers: "a new RDD of JSON
+        strings", one per row, each the row's own columns as a JSON document.
+        """
+        import json
+
+        return RDD(
+            slices(
+                [json.dumps(row.asDict(), default=str) for row in self._frame_rows()],
+                self._partitions,
+            )
+        )
 
     def _column_type(self, name):
         """The type the column `name` carries: the one it was built with, or the one the first
@@ -1136,12 +1359,15 @@ class DataFrame(object):
         """The types a projection carries over: those of the columns it refers to.
 
         An expression that is a bare reference projects the column it names, so the type
-        that column already carries is the type of the projected one; anything else is
-        typed by the values it computes.
+        that column already carries is the type of the projected one; one that READS that
+        column as another type carries the type the cast names; anything else is typed by
+        the values it computes.
         """
         held = {}
         for column in columns:
-            if column._field is not None and column._field in self._columns:
+            if column._cast is not None:
+                held[column._name] = CAST_TYPES[column._cast][0]
+            elif column._field is not None and column._field in self._columns:
                 held[column._name] = self._column_type(column._field)
         return held
 
@@ -1149,18 +1375,34 @@ class DataFrame(object):
         """The ONE row every aggregate answers, over `rows` or over this whole dataset."""
         values = {}
         kinds = {}
-        held = self._frame_rows() if rows is None else rows
+        # The rows are made only where an aggregate really needs them: one answered from a
+        # SPAN's own definition needs none, which is what lets a dataset far larger than this
+        # process could hold rows for be aggregated at all.
+        held = rows
         for column in columns:
-            if (
+            inner = column._inner
+            over_the_span = (
                 rows is None
                 and self._span is not None
-                and column._inner is not None
-                and column._inner._field is not None
-                and column._inner._field == self._columns[0]
-            ):
+                and bool(self._columns)
+                and (
+                    # `count(*)` counts the values of the span, which is how many it holds.
+                    (inner is None and column._aggregate == "count")
+                    or (inner is not None and inner._field == self._columns[0])
+                )
+            )
+            if over_the_span:
                 # The span's own definition answers it, so no row of it is ever made.
                 value, kind = _range_aggregate(column._aggregate, self._span)
+                if inner is not None and inner._cast is not None:
+                    # A cast inside the aggregate reads every value as that type, so the
+                    # aggregate's own type is that one and its value is read as it — under
+                    # the dialect in force, as every other explicit cast is.
+                    value = _cast_expression_value(value, inner._cast)
+                    kind = CAST_TYPES[inner._cast][0]
             else:
+                if held is None:
+                    held = self._frame_rows()
                 value, kind = column.over(held)
             values[column._name] = value
             kinds[column._name] = kind
@@ -1230,9 +1472,13 @@ class DataFrame(object):
     def filter(self, condition):
         """The rows of this dataset the condition holds for.
 
-        The condition is a column expression over a row ([`pyspark.sql.column`]) or a
-        function of one, which is what a filter of this engine applies to each row.
+        `DataFrame.filter` takes "a Column of types.BooleanType or a string of SQL
+        expressions", so a condition spelled as SQL text is read by the same expression
+        grammar `selectExpr` reads ([`pyspark.sql.expression`]) and then applied to each row
+        exactly as a column expression is; a function of a row is applied the same way.
         """
+        if isinstance(condition, str):
+            condition = read_sql_expression(condition)
         if isinstance(condition, Column):
             kept = [row for row in self._frame_rows() if condition.of(row)]
         elif callable(condition):
@@ -1304,72 +1550,20 @@ class DataFrame(object):
     def selectExpr(self, *exprs):
         """The dataset the SQL expressions project, as `selectExpr` takes them.
 
-        Each expression is read by its own grammar ([`_read_expression`]) and then COMPUTED
-        over this dataset: a projection answers one row per row of it, and an aggregate
-        answers the one row every aggregate answers — over the span's own definition where
-        this dataset is a span, and over its values otherwise.
+        Each expression is read by the SQL expression grammar
+        ([`pyspark.sql.expression`]) and then computed over this dataset exactly as the
+        column expressions `select` takes are: a projection answers one row per row of it,
+        and an aggregate answers the one row every aggregate answers — over the span's own
+        definition where this dataset is a span, and over its values otherwise. The name `*`
+        stands for every column of the dataset, as it does in a projection's own grammar.
         """
-        reads = [_read_expression(str(expr)) for expr in exprs]
-        if not reads:
+        held = []
+        for expr in _flattened(exprs):
+            spelled = str(expr)
+            held.append("*" if spelled.strip() == "*" else read_sql_expression(spelled))
+        if not held:
             raise AnalysisException("a projection names no expression")
-        aggregates = [read for read in reads if read.function]
-        if aggregates and len(aggregates) != len(reads):
-            raise AnalysisException(
-                "grouping expressions sequence is empty, and %s is not an aggregate function"
-                % (reads[0].alias,)
-            )
-        if aggregates:
-            values = {}
-            types = {}
-            for read in reads:
-                value, kind = self._aggregate(read)
-                values[read.alias] = value
-                types[read.alias] = kind
-            names = [read.alias for read in reads]
-            return DataFrame([Row(**values)], names, 1, None, types)
-        names = [read.alias for read in reads]
-        rows = []
-        for row in self._frame_rows():
-            projected = {}
-            for read in reads:
-                projected[read.alias] = _cast_value(self._value_of(row, read.column), read.cast)
-            rows.append(Row(**projected))
-        types = {}
-        for read in reads:
-            if read.cast is not None:
-                types[read.alias] = CAST_TYPES[read.cast][0]
-            else:
-                types[read.alias] = self._column_type(read.column)
-        return DataFrame(rows, names, self._partitions, None, types)
-
-    def _value_of(self, row, column):
-        if column not in self._columns:
-            raise AnalysisException("cannot resolve the column %s" % (column,))
-        return row[column]
-
-    def _aggregate(self, read):
-        """What one aggregate expression comes to over this dataset, and the type it has."""
-        if read.function == "count" and read.column in ("*", "1", ""):
-            return self.count(), BIGINT
-        if read.column not in self._columns:
-            raise AnalysisException("cannot resolve the column %s" % (read.column,))
-        if self._span is not None and read.column == self._columns[0]:
-            # The span's own definition answers it, so no row of it is ever made.
-            value, kind = _range_aggregate(read.function, self._span)
-        else:
-            values = [
-                _cast_value(row[read.column], read.cast) for row in self._frame_rows()
-            ]
-            value, kind = _values_aggregate(read.function, values)
-            return value, kind
-        if read.cast is None or value is None:
-            return value, kind
-        # A cast inside the aggregate reads every value as that type, so the aggregate's own
-        # type is that one. The value is the aggregate of the span, read as the cast type:
-        # the sum of a progression is exact in whole numbers, so reading it as a double is
-        # ONE rounding of the true total — which is what a client comparing the two sees the
-        # loss of, rather than the accumulation order of an engine it cannot observe.
-        return _cast_value(value, read.cast), CAST_TYPES[read.cast][0]
+        return self.select(*held)
 
     def show(self, n=20, truncate=True, vertical=False):
         for row in self.take(n):
@@ -1386,6 +1580,26 @@ def _flattened(columns):
         else:
             held.append(column)
     return held
+
+
+def _frame_of(answered):
+    """The dataset the engine's answer to a statement IS: its columns, their types, its rows.
+
+    The engine names each column of its answer and states the type it holds where it knows
+    one — a column of a table carries the type the catalog declares for it, while a computed
+    one has none stated and takes the type of the values the engine answered. A statement that
+    changed the catalog rather than reading answers neither columns nor rows, which is the
+    empty dataset Spark answers such a statement with.
+    """
+    columns, rows = answered
+    names = [str(column.get("name") or "") for column in columns]
+    types = {}
+    for column in columns:
+        declared = type_by_name(str(column.get("type") or ""))
+        if declared is not None:
+            types[str(column.get("name") or "")] = declared.simpleString()
+    built = [Row(**dict(zip(names, list(row)))) for row in rows]
+    return DataFrame(built, names, 1, None, types)
 
 
 class GroupedData(object):
@@ -1451,7 +1665,9 @@ class GroupedData(object):
         for key in self._keys:
             if key._field is not None:
                 types[key._name] = self._frame._column_type(key._field)
-        return DataFrame(rows, names, 1, None, types)
+        return DataFrame(
+            rows, names, _shuffle_partitions(self._frame._partitions), None, types
+        )
 
     def count(self):
         """How many rows each group holds, under the name Spark gives that column."""
@@ -1489,6 +1705,38 @@ class GroupedData(object):
         return self.agg([_aggregate_of(function, _field(name)) for name in named])
 
 
+# "spark.sql.shuffle.partitions": "the default number of partitions to use when shuffling
+# data for joins or aggregations" (the Spark SQL configuration documentation), which is what
+# a GROUPED aggregate's own partitioning is.
+SHUFFLE_PARTITIONS_PROPERTY = "spark.sql.shuffle.partitions"
+
+
+def _shuffle_partitions(held):
+    """How many partitions a SHUFFLE of this engine answers over.
+
+    The property above is what the environment sets it to, so a grouping answers that many
+    partitions where the environment the program runs in sets one — which is what a write of
+    the aggregate then leaves.
+
+    Where NOTHING sets it the answer is `held`, the partitioning of the dataset that was
+    grouped, and that is a DEVIATION stated here rather than Spark's own default of 200: this
+    engine computes a whole group in one process, so there is no exchange to spread a grouping
+    across and 200 partitions would be 199 empty ones in every write. A program that wants a
+    width names it, the way one does on a real cluster, and gets it.
+    """
+    session = SparkSession.getActiveSession()
+    if session is None:
+        return held
+    spelled = session.conf.get(SHUFFLE_PARTITIONS_PROPERTY)
+    if spelled is None:
+        return held
+    try:
+        asked = int(str(spelled))
+    except ValueError:
+        return held
+    return asked if asked > 0 else held
+
+
 class SparkSession(object):
     """The session an application runs in, as `SparkSession.builder` hands one out."""
 
@@ -1523,6 +1771,12 @@ class SparkSession(object):
                 SparkSession._active = SparkSession(
                     SparkContext.getOrCreate(self._conf)
                 )
+            else:
+                # "In case an existing SparkSession is returned, the config options
+                # specified in this builder will be applied to the existing SparkSession"
+                # (`SparkSession.builder.getOrCreate`), so a program that configures the
+                # session it already has gets it configured.
+                SparkSession._active.conf.setAll(self._conf.getAll())
             return SparkSession._active
 
     _active = None
@@ -1532,6 +1786,7 @@ class SparkSession(object):
         self._jvm_gateway = gateway()
         self._java_context = JavaSparkContext(sparkContext.getConf())
         self._stopped = False
+        self._catalog = None
         SparkSession._active = self
 
     @property
@@ -1551,6 +1806,19 @@ class SparkSession(object):
         """Returns a DataFrameReader that can be used to read data in as a DataFrame."""
         return DataFrameReader(self)
 
+    @property
+    def catalog(self):
+        """The interface through which the user may create, drop, alter or query underlying
+        databases, tables and functions — the session's data catalog
+        ([`pyspark.catalog`]), which is the account's own AWS Glue Data Catalog.
+
+        One per session, because the current database is a property of the session: a
+        program that sets it sees it set for every later table name it resolves.
+        """
+        if self._catalog is None:
+            self._catalog = catalog.Catalog(self)
+        return self._catalog
+
     # The gateway and the Java context an application reaches the Hadoop filesystem
     # through, under the names PySpark gives them.
     @property
@@ -1564,6 +1832,32 @@ class SparkSession(object):
     @property
     def _sc(self):
         return self._context
+
+    def sql(self, sqlQuery, args=None, **kwargs):
+        """Returns a `DataFrame` representing the result of the given query.
+
+        The statement is resolved and run where a driver resolves and runs one: against the
+        catalog this session's table names resolve in and the data its tables point at, by the
+        engine the environment supplies ([`pyspark.sql.statements`]). What this answers is the
+        columns and rows that engine computed. A name the statement spells without a database
+        is resolved in the session's current database, exactly as every other name this session
+        resolves is.
+        """
+        if args is not None:
+            raise SparkException(
+                "this engine runs a statement as it stands, so a parameterised one is not run"
+            )
+        return _frame_of(_submitted_statement(sqlQuery, self.catalog.currentDatabase()))
+
+    def table(self, tableName):
+        """Returns the specified table as a `DataFrame`.
+
+        The table is the one the session's catalog holds under that name — the database it
+        names, or the session's current one — and its rows are read the way the statement that
+        names it reads them.
+        """
+        database, name = catalog.resolve(tableName, self.catalog.currentDatabase())
+        return self.sql("SELECT * FROM `%s`.`%s`" % (database, name))
 
     def createDataFrame(self, data, schema=None, **named):
         """The dataset the values hold, under the schema one was stated as.

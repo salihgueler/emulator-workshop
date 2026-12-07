@@ -172,15 +172,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The FORM of the `If-Match` header: `InvalidIfMatchVersion` is "the If-Match
         // version is missing or not valid", a property of the request alone, so it is
         // decided before the id is resolved — no version of any key could make an absent or
-        // malformed header valid. The same order `UpdatePublicKey` answers in, so the two
-        // mutations of one record cannot disagree about what a header says.
-        let Some(submitted_version) = crate::state::if_match_version(input.if_match.as_deref())
-        else {
+        // malformed header valid.
+        if crate::state::if_match_version(input.if_match.as_deref()).is_none() {
             return Err(DeletePublicKeyErrorModeled::InvalidIfMatchVersion(
                 crate::state::invalid_if_match_version(),
             )
             .into());
-        };
+        }
 
         let mut store = state.lock();
         // Materialise whatever the clock already owes the rest of the store before this call
@@ -190,21 +188,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         store.settle(::std::time::SystemTime::now());
 
         // The key being deleted is resolved first: every refusal below is about the record
-        // this id names, and nothing is removed for an id the store does not hold. The STORE
-        // is what resolves the `Id` — the model constrains that member no further than
-        // `string` — so an `Id` no key answers to is the key that is absent, whatever form
-        // the value takes ([`crate::state::no_such_public_key`]).
-        let Some(stored) = store.public_key(&input.id) else {
+        // this id names, and nothing is removed for an id the store does not hold. Whether the
+        // value could be an identifier CloudFront issued for a public key at all decides which
+        // of the one code's two sentences the refusal carries, and every other `Id` no key
+        // answers to is the key that is absent ([`crate::state::unresolved_public_key`]).
+        let Some(key) = store.public_key(&input.id) else {
             return Err(DeletePublicKeyErrorModeled::NoSuchPublicKey(
-                crate::state::no_such_public_key(),
+                crate::state::unresolved_public_key(&input.id),
             )
             .into());
         };
 
-        // The precondition is checked against the STORED version, the way HTTP evaluates
-        // one: a caller holding a version that is no longer current is told that before
-        // anything about what the key is referenced by.
-        if submitted_version != stored.etag {
+        // "The value of the ETag header that you received when retrieving the public key
+        // identity to delete": the delete is gated on the key's OWN version token, as every
+        // conditional request of this service is ([`crate::state::check_if_match`]), so a
+        // token that is not the one this key is currently at is a precondition that
+        // evaluated to false and the caller has to read the key back before deleting it.
+        if crate::state::check_if_match(&key.etag, input.if_match.as_deref())
+            == crate::state::IfMatch::Stale
+        {
             return Err(DeletePublicKeyErrorModeled::PreconditionFailed(
                 crate::state::precondition_failed(),
             )

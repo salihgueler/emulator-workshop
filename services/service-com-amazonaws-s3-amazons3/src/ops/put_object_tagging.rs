@@ -187,7 +187,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // `x-amz-request-id` / `x-amz-id-2` headers, and every notification this write
         // owes names the call it came of by them.
         let correlation = crate::state::request_ids::RequestCorrelation::mint();
-        let output = self.store(input, ctx, &correlation)?;
+        // The role the bucket replicates under, resolved HERE because the resolution reaches
+        // IAM: an object's tag set is part of what replication keeps a replica in step with,
+        // and every copy it makes is made under that role. The store seam below is where the
+        // guard is taken, so the hop is paid before it.
+        let replication_role =
+            crate::state::replication::role_access(&*self.engine, ctx, &input.bucket).await;
+        let output = self.store(input, ctx, &correlation, &replication_role)?;
         // Recorded LAST, so the response carries the pair the notifications already named
         // this call by.
         correlation.answer();
@@ -206,17 +212,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObjectTagging<
         input: PutObjectTaggingInput,
         ctx: &smithy_server_runtime::OperationContext<'_>,
         correlation: &crate::state::request_ids::RequestCorrelation,
+        replication_role: &crate::state::replication::RoleAccess,
     ) -> Result<PutObjectTaggingOutput, PutObjectTaggingError> {
         // "If the account ID that you provide does not match the actual owner of the
         // bucket, the request fails with the HTTP status code 403 Forbidden (access
         // denied)" — `PutObjectTaggingRequest$ExpectedBucketOwner`, judged the way every
         // other handler here judges it: this emulator serves one account, so the owner of
         // every bucket it holds is that account.
-        if input
-            .expected_bucket_owner
-            .as_deref()
-            .is_some_and(|expected| expected != ::engine::emulator_account_id())
-        {
+        if crate::service::authorization::names_another_bucket_owner(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
+            input.expected_bucket_owner.as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 "AccessDenied",
                 403,
@@ -342,28 +348,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> PutObjectTagging<
             Some(crate::state::ObjectTagWrite::NoSuchKey) => {
                 return Err(PutObjectTaggingErrorModeled::NoSuchKey(NoSuchKey {}).into())
             }
-            // The emulator's own ceilings, not AWS limits (S3 bounds neither the number of
-            // objects nor their total size), so no AWS error code describes them: they go
-            // out through the framework's 400 `ValidationException` channel, the same
-            // channel `PutObject` uses for the same two budgets.
-            Some(crate::state::ObjectTagWrite::ByteBudgetReached { would_hold }) => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "tagging {:?} would leave the bucket {:?} holding {would_hold} bytes \
-                     of objects, past the {} bytes this emulator keeps per bucket",
-                    input.key,
-                    input.bucket,
-                    crate::state::MAX_OBJECT_BYTES_PER_BUCKET
-                )));
-            }
-            Some(crate::state::ObjectTagWrite::TotalByteBudgetReached { would_hold }) => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "tagging {:?} would leave this emulator holding {would_hold} bytes of \
-                     objects across every bucket, past the {} bytes it keeps in total",
-                    input.key,
-                    crate::state::MAX_OBJECT_BYTES_TOTAL
-                )));
+            // The store's own memory guard, which is no quota of the API: S3 bounds neither
+            // what a bucket holds nor what an account holds, so the answer is the code it
+            // publishes for a request it cannot handle, worded where every write of this
+            // service words it ([`crate::service::object_write::store_full`]).
+            Some(crate::state::ObjectTagWrite::TotalByteBudgetReached { .. }) => {
+                return Err(crate::service::object_write::store_full());
             }
         }
+
+        // The tag set a replicated version now carries reaches the replicas of that version:
+        // replication keeps a replica in step with its source, so the change is replicated
+        // like the version itself
+        // ([`crate::state::ComAmazonawsS3Amazons3State::replicate_metadata`]).
+        let _ = store.replicate_metadata(&input.bucket, &input.key, version_id, replication_role);
 
         // The tag set this call placed on the object is an object event of its own
         // (`s3:ObjectTagging:Put`), published to whatever destinations the bucket's

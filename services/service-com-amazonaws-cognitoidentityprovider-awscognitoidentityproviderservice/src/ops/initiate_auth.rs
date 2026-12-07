@@ -6,6 +6,9 @@
 //! triple, `REFRESH_TOKEN_AUTH` / `REFRESH_TOKEN` exchange a refresh token this
 //! emulator issued for a fresh access and id token, and a user that still has to change
 //! its password gets the `NEW_PASSWORD_REQUIRED` challenge with a persisted `Session`.
+//! `USER_SRP_AUTH` sends no password at all: it answers with the `PASSWORD_VERIFIER`
+//! challenge of one secure-remote-password exchange, which the challenge response
+//! proves the stored password through ([`crate::state::user_srp_auth`]).
 //! The app client's `ClientId` is what names the user pool, since this operation models
 //! no `UserPoolId`. The two admin flows are refused as the model documents, and every
 //! remaining `AuthFlow` answers 501 until it is implemented.
@@ -25,7 +28,10 @@
 //! A pool whose `LambdaConfig` names a `PreAuthentication` function has that function
 //! gate the password sign-in, and one that names a pre-token-generation function has it
 //! gate the tokens a password sign-in or a refresh mints
-//! ([`crate::state::lambda_triggers`]).
+//! ([`crate::state::lambda_triggers`]). An app client that hides user existence answers a
+//! name the pool holds nobody under as a wrong credential rather than as a missing user,
+//! so that attempt is a sign-in event too and reaches the pre-authentication stage before
+//! it is refused.
 //!
 //! Every attempt this call terminates — a completed sign-in or refresh, and every refusal
 //! of one — is also an OBSERVATION of the app client it ran against, published into the
@@ -367,7 +373,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             attempted_for.as_deref().filter(|_| served),
             sign_in_event(counter),
         ) {
-            crate::state::auth_events::record(
+            crate::state::auth_events::log_export::record_and_export(
+                ctx,
                 &*self.engine,
                 &crate::state::auth_events::Logged {
                     user_pool_id: None,
@@ -384,10 +391,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     outstanding_session: answered
                         .as_ref()
                         .ok()
-                        .and_then(|output| output.session.clone()),
+                        .and_then(outstanding_continuation),
                 },
                 ::std::time::SystemTime::now(),
-            );
+            )
+            .await;
         }
         answered
     }
@@ -405,6 +413,23 @@ fn sign_in_event(
         crate::state::auth_metrics::Counter::TokenRefresh
         | crate::state::auth_metrics::Counter::Registration => None,
     }
+}
+
+/// What the attempt this call logs is left WAITING ON, which is what identifies
+/// the attempt a later call CONTINUES: the `Session` of the challenge the
+/// sign-in answered with, or — for a challenge whose continuation is its own
+/// parameters rather than a session — the `SECRET_BLOCK` that continuation
+/// travels in, which the response answering it echoes for the same reason.
+///
+/// `None` for a response that leaves no challenge outstanding.
+fn outstanding_continuation(output: &InitiateAuthOutput) -> Option<String> {
+    output.session.clone().or_else(|| {
+        output
+            .challenge_parameters
+            .as_ref()?
+            .get(crate::state::SECRET_BLOCK_PARAMETER)
+            .cloned()
+    })
 }
 
 /// The `ChallengeName` a sign-in in `auth_flow` CHECKED in this call, or `None` for
@@ -498,7 +523,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> InitiateAuth<Eng>
             }
             USER_AUTH => {
                 // The code is minted under this service's lock, which this statement owns
-                // and releases: the pool's custom sender is invoked on no lock at all, like
+                // and releases: the pool's message trigger is invoked on no lock at all, like
                 // every other trigger of this service.
                 let (answer, issued) = email_otp_sign_in(
                     &mut state.lock(),
@@ -506,16 +531,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> InitiateAuth<Eng>
                     &auth_parameters,
                     now,
                 )?;
-                // A pool that routes a medium's messages to a custom sender delivers this
-                // one-time password by handing it to that function instead of sending it.
+                // Whatever this pool's `LambdaConfig` puts over the message this one-time
+                // password travels in is fired here: a custom sender for the medium it travels
+                // over is handed the code and delivers it, and a pool that delivers the
+                // message itself has its custom message function word it
+                // ([`crate::state::lambda_triggers::message_delivery`]).
                 if let Some(issued) = issued {
-                    crate::state::lambda_triggers::custom_sender::fire_over_attribute(
+                    crate::state::lambda_triggers::message_delivery::fire_over_attribute(
                         ctx,
                         &state,
                         &issued.user_pool_id,
                         &issued.username,
                         &issued.attribute,
-                        crate::state::lambda_triggers::custom_sender::Stage::Authentication,
+                        crate::state::lambda_triggers::message_delivery::Stage::Authentication,
                         caller,
                         client_metadata,
                         &issued.code,
@@ -525,6 +553,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> InitiateAuth<Eng>
                 }
                 Ok(answer)
             }
+            USER_SRP_AUTH => srp_sign_in(&state, &input.client_id, &auth_parameters, now),
             REFRESH_TOKEN_AUTH | REFRESH_TOKEN => {
                 refresh_sign_in(
                     &state,
@@ -604,6 +633,10 @@ fn trigger_failed(failure: crate::state::lambda_triggers::Failure) -> InitiateAu
 /// `AuthFlowType`'s client-side username-password flow.
 const USER_PASSWORD_AUTH: &str = "USER_PASSWORD_AUTH";
 
+/// `AuthFlowType`'s secure-remote-password flow, read from the one place this
+/// service names it ([`crate::state::USER_SRP_AUTH_FLOW`]).
+const USER_SRP_AUTH: &str = crate::state::USER_SRP_AUTH_FLOW;
+
 /// `AuthFlowType`'s refresh-token flow, and the alias the same enum carries for it.
 const REFRESH_TOKEN_AUTH: &str = "REFRESH_TOKEN_AUTH";
 const REFRESH_TOKEN: &str = "REFRESH_TOKEN";
@@ -679,10 +712,10 @@ async fn password_sign_in(
 ) -> Result<InitiateAuthOutput, InitiateAuthError> {
     let username = auth_parameters
         .get("USERNAME")
-        .ok_or_else(|| missing_auth_parameter("USERNAME", USER_PASSWORD_AUTH))?;
+        .ok_or_else(|| missing_auth_parameter("USERNAME"))?;
     let password = auth_parameters
         .get("PASSWORD")
-        .ok_or_else(|| missing_auth_parameter("PASSWORD", USER_PASSWORD_AUTH))?;
+        .ok_or_else(|| missing_auth_parameter("PASSWORD"))?;
 
     let outcome = {
         let mut decided = decide_password_sign_in(
@@ -729,6 +762,25 @@ async fn password_sign_in(
         }
         match decided {
             Decided::Outcome(outcome) => outcome,
+            // An app client that hides user existence reveals nothing about the name the
+            // request presented, so the attempt is a sign-in event of that name: the
+            // pre-authentication trigger "can evaluate and modify user sign-in events"
+            // (`LambdaConfigType$PreAuthentication`) and is reached here, with the event
+            // reporting that the pool holds no user under it, before the attempt is
+            // refused as a wrong credential.
+            Decided::AbsentUser { user_pool_id } => {
+                crate::state::lambda_triggers::fire_pre_authentication(
+                    ctx,
+                    store,
+                    &user_pool_id,
+                    username,
+                    caller,
+                    client_metadata,
+                )
+                .await
+                .map_err(trigger_failed)?;
+                return Err(incorrect_credentials());
+            }
             // The second pass asks for no migration, so this cannot be reached.
             Decided::MigrateUser { .. } => return Err(user_not_found()),
         }
@@ -837,19 +889,21 @@ async fn password_sign_in(
                     code,
                 },
             );
-            // A pool that routes a medium's messages to a custom sender delivers
-            // a one-time password it sent over that medium by handing it to the
-            // configured function instead of sending it, as the challenge of the
-            // choice-based flow does. Which sender receives it is decided by the
-            // attribute the challenge addressed its message to.
+            // Whatever this pool's `LambdaConfig` puts over the message a one-time
+            // password it sent travels in is fired here, as the challenge of the
+            // choice-based flow does: a custom sender for the medium is handed the code
+            // and delivers it, and a pool that delivers the message itself has its custom
+            // message function word it
+            // ([`crate::state::lambda_triggers::message_delivery`]). Which medium that is
+            // was decided by the attribute the challenge addressed its message to.
             if let Some((delivered, attribute)) = delivered {
-                crate::state::lambda_triggers::custom_sender::fire_over_attribute(
+                crate::state::lambda_triggers::message_delivery::fire_over_attribute(
                     ctx,
                     store,
                     &user_pool_id,
                     &username,
                     &attribute,
-                    crate::state::lambda_triggers::custom_sender::Stage::Authentication,
+                    crate::state::lambda_triggers::message_delivery::Stage::Authentication,
                     caller,
                     client_metadata,
                     &delivered,
@@ -921,6 +975,11 @@ enum Decided {
     /// The pool holds no such user and names a migrate-user function, so the function
     /// decides whether this username names a user at all.
     MigrateUser { user_pool_id: String },
+    /// The pool holds no user under the name the request presented, and the app client
+    /// HIDES user existence, so the attempt is not answered as a missing user: it is a
+    /// sign-in attempt that reaches the pre-authentication stage for that name and is then
+    /// refused as a wrong credential.
+    AbsentUser { user_pool_id: String },
 }
 
 /// Decide the password sign-in of `username` through `client_id` from the STORED state,
@@ -980,12 +1039,15 @@ fn decide_password_sign_in(
             return Ok(Decided::MigrateUser { user_pool_id });
         }
         // `PreventUserExistenceErrors=ENABLED` "suppresses messages that might
-        // indicate a valid user exists"; `LEGACY` answers `UserNotFoundException`.
-        return Err(if hides_user_existence {
-            incorrect_credentials()
-        } else {
-            user_not_found()
-        });
+        // indicate a valid user exists", so the attempt is not answered as a missing
+        // user at all: it stays a sign-in attempt of the name presented, which the
+        // pre-authentication stage is reached for before it is refused as a wrong
+        // credential. `LEGACY` answers `UserNotFoundException` instead, and reaches no
+        // later stage of a sign-in.
+        if hides_user_existence {
+            return Ok(Decided::AbsentUser { user_pool_id });
+        }
+        return Err(user_not_found());
     };
     // The stored user's own state is read FIRST, as the administrative sign-in
     // reads it: a user that never confirmed its sign-up, one Amazon Cognito put in
@@ -1006,6 +1068,15 @@ fn decide_password_sign_in(
         return Err(not_authorized(
             "Temporary password has expired and must be reset by an administrator.",
         ));
+    }
+    // The request has proved it holds this user's password, so the DEVICE it
+    // presented is read: a `DEVICE_KEY` names the device the sign-in comes from,
+    // and a key naming no device this pool registered to that user names a
+    // device that does not exist — one no sign-in minted, one minted for another
+    // user, or one a forget removed. Asked after the credential, so no caller
+    // learns from this refusal which devices a user holds.
+    if pool.registers_no_presented_device(user, presented_device_key) {
+        return Err(device_not_found());
     }
 
     Ok(Decided::Outcome(
@@ -1038,6 +1109,112 @@ fn decide_password_sign_in(
     ))
 }
 
+/// `AuthFlow=USER_SRP_AUTH`: "Username-password authentication with the Secure
+/// Remote Password (SRP) protocol" (`InitiateAuth.AuthFlow` in this service's model),
+/// whose `AuthParameters` are `USERNAME` and `SRP_A`.
+///
+/// The password is never sent, so this call checks no credential of the user: it
+/// answers with the `PASSWORD_VERIFIER` challenge the stored password is proved
+/// through
+/// ([`crate::state::serve_user_srp`]), and `RespondToAuthChallenge` is what checks
+/// that claim. The stored user's own state is read here, as every other sign-in
+/// flow of this service reads it — a user that cannot sign in is served no
+/// exchange — and the factors a user owes once its password is PROVED are decided
+/// where that proof arrives, exactly as the direct password flow decides them once
+/// the stored password matched.
+///
+/// The continuation of that challenge travels in the `SECRET_BLOCK` its parameters
+/// carry rather than in a `Session`: the challenge response echoes that block, so the
+/// exchange its claim is checked against is the one the block names and the response
+/// needs no session token. No two sign-ins of one user share a public value or a
+/// block, and the challenge is answerable for the window this app client gives one.
+fn srp_sign_in(
+    store: &Store,
+    client_id: &str,
+    auth_parameters: &::std::collections::HashMap<String, String>,
+    now: ::std::time::SystemTime,
+) -> Result<InitiateAuthOutput, InitiateAuthError> {
+    let username = auth_parameters
+        .get("USERNAME")
+        .ok_or_else(|| missing_auth_parameter("USERNAME"))?;
+    let presented_public_value = auth_parameters
+        .get(crate::state::SRP_A_PARAMETER)
+        .ok_or_else(|| missing_auth_parameter(crate::state::SRP_A_PARAMETER))?;
+
+    let state = &mut *store.lock();
+    // Everything the challenge is built from is read under the lock and OWNED before
+    // the exchange it serves is held: the stored pool and user are borrowed from the
+    // same store that exchange is written to.
+    let served = {
+        let pool = state
+            .pool_of_client(client_id)
+            .ok_or_else(|| client_not_found(client_id))?;
+        let client = pool
+            .clients
+            .get(client_id)
+            .ok_or_else(|| client_not_found(client_id))?;
+        // `ExplicitAuthFlows` is "the authentication flows that you want your user
+        // pool client to support", so a client that does not enable this one is not
+        // configured for the flow the request asked for.
+        if !client.allows_user_srp_auth() {
+            return Err(invalid_parameter(
+                crate::state::auth_flow_not_enabled_message(USER_SRP_AUTH),
+            ));
+        }
+        // A CONFIDENTIAL app client authenticates its caller by the secret it holds
+        // ([`SECRET_HASH`]), over the username this flow signs in plus the app client.
+        // Asked before the pool is searched for that username and before any exchange
+        // is served, so a caller that does not hold the secret starts no challenge.
+        if let Some(defect) = client.secret_hash_defect(
+            username,
+            auth_parameters.get(SECRET_HASH).map(String::as_str),
+        ) {
+            return Err(not_authorized(&defect.message(client_id)));
+        }
+        let hides_user_existence = client.hides_user_existence();
+        let session_validity = client.auth_session_validity();
+        let Some(user) = pool.user(username) else {
+            // `PreventUserExistenceErrors=ENABLED` "suppresses messages that might
+            // indicate a valid user exists"; `LEGACY` answers
+            // `UserNotFoundException`, as the direct password flow answers it.
+            return Err(if hides_user_existence {
+                incorrect_credentials()
+            } else {
+                user_not_found()
+            });
+        };
+        // The stored user's own state is read FIRST, as every other sign-in flow of
+        // this service reads it: a user that never confirmed its sign-up, one Amazon
+        // Cognito put in `RESET_REQUIRED` and a disabled one cannot sign in whatever
+        // credential the exchange would go on to prove, so each is reported for what
+        // it is rather than served an exchange that can never complete.
+        refuse_unusable_user(user)?;
+        // The challenge stands for the window this app client gives a challenge of
+        // its sign-ins, which is what `AuthSessionValidity` states.
+        crate::state::serve_user_srp(
+            pool,
+            user,
+            client_id,
+            presented_public_value,
+            now + session_validity,
+        )
+        .ok_or_else(|| invalid_parameter(crate::state::INVALID_SRP_A_MESSAGE.to_string()))?
+    };
+
+    // The claim is checked against the values THIS exchange served, and the block it
+    // served is what a response names it by.
+    state.start_user_srp_exchange(now, served.exchange);
+    Ok(InitiateAuthOutput {
+        challenge_name: Some(crate::state::PASSWORD_VERIFIER_CHALLENGE.to_string()),
+        // The continuation is in the challenge parameters, so this challenge carries
+        // no session for the caller to echo.
+        session: None,
+        challenge_parameters: Some(served.challenge_parameters),
+        authentication_result: None,
+        available_challenges: None,
+    })
+}
+
 /// `AuthFlow=USER_AUTH` with `PREFERRED_CHALLENGE=EMAIL_OTP`: the choice-based entry
 /// point, answered by DELIVERING a one-time password and asking for it back.
 ///
@@ -1057,7 +1234,7 @@ fn email_otp_sign_in(
 ) -> Result<(InitiateAuthOutput, Option<IssuedCode>), InitiateAuthError> {
     let username = auth_parameters
         .get("USERNAME")
-        .ok_or_else(|| missing_auth_parameter("USERNAME", USER_AUTH))?;
+        .ok_or_else(|| missing_auth_parameter("USERNAME"))?;
     let preferred = auth_parameters
         .get(PREFERRED_CHALLENGE)
         .map(String::as_str)
@@ -1227,7 +1404,7 @@ async fn refresh_sign_in(
 ) -> Result<InitiateAuthOutput, InitiateAuthError> {
     let refresh_token = auth_parameters
         .get("REFRESH_TOKEN")
-        .ok_or_else(|| missing_auth_parameter("REFRESH_TOKEN", auth_flow))?;
+        .ok_or_else(|| missing_auth_parameter("REFRESH_TOKEN"))?;
 
     let (user_pool_id, username) = {
         let state = &*store.lock();
@@ -1374,6 +1551,18 @@ fn client_not_found(client_id: &str) -> InitiateAuthError {
     .into()
 }
 
+/// This operation's `ResourceNotFoundException` for a presented [`DEVICE_KEY`]
+/// that names no device the pool has registered to the signing-in user
+/// ([`crate::state::UserPool::registers_no_presented_device`]). Carries the
+/// fixed sentence every device lookup of this service answers
+/// ([`crate::state::DEVICE_NOT_FOUND_MESSAGE`]), which quotes no key back.
+fn device_not_found() -> InitiateAuthError {
+    InitiateAuthErrorModeled::ResourceNotFoundException(ResourceNotFoundException {
+        message: Some(crate::state::DEVICE_NOT_FOUND_MESSAGE.to_string()),
+    })
+    .into()
+}
+
 /// This operation's `UserNotFoundException` for an absent user. Carries the
 /// fixed message of [`crate::state::USER_NOT_FOUND_MESSAGE`], which names no
 /// username.
@@ -1441,10 +1630,15 @@ fn user_not_confirmed() -> InitiateAuthError {
 
 /// The refusal for an `AuthParameters` entry this flow requires and the request did not
 /// carry.
-fn missing_auth_parameter(parameter: &str, auth_flow: &str) -> InitiateAuthError {
-    invalid_parameter(format!(
-        "Missing required parameter {parameter} in AuthParameters for AuthFlow {auth_flow}"
-    ))
+///
+/// The sentence is fixed text whose only variable part is the ENTRY the request has to
+/// carry, which is the one thing the caller has to add — the flow it is missing from is
+/// the `AuthFlow` the request itself named, so it is not quoted back. It is the sentence
+/// every refusal of an absent parameter of this service carries
+/// ([`crate::state::missing_required_parameter_message`]), so one absent entry is not
+/// worded two ways by two sign-in operations.
+fn missing_auth_parameter(parameter: &str) -> InitiateAuthError {
+    invalid_parameter(crate::state::missing_required_parameter_message(parameter))
 }
 
 /// This operation's `InvalidParameterException`, carrying `message`.

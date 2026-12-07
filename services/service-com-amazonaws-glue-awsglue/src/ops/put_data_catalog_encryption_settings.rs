@@ -12,6 +12,12 @@
 //! this one is encrypted under that key — see `crate::state::catalog_encryption` and
 //! `crate::ops::create_table`.
 //!
+//! Such a mode selected with NO key of the caller's is served by the account's AWS managed
+//! key for this service, which the service resolves on the account's behalf and the stored
+//! record then names ([`crate::state::catalog_encryption::stored_encryption_at_rest`]), so
+//! a read of the settings reports the key the catalog's writes are sealed under rather than
+//! no key at all.
+//!
 //! ## Shape of an operation
 //!
 //! Each operation is a struct that owns the shared engine and implements
@@ -158,6 +164,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         let catalog_id = crate::state::resolve_catalog_id(input.catalog_id.as_ref());
         let region = crate::state::request_region(ctx.parts());
+        // An id that is no Data Catalog id at all is refused on its spelling, ahead of the
+        // authorization decision below (see `crate::state::invalid_data_catalog_id`).
+        if let Some(message) = crate::state::invalid_data_catalog_id(&catalog_id) {
+            return Err(
+                PutDataCatalogEncryptionSettingsErrorModeled::InvalidInputException(
+                    InvalidInputException {
+                        message: Some(message),
+                        from_federation_source: None,
+                    },
+                )
+                .into(),
+            );
+        }
         // A `CatalogId` this emulator holds no Data Catalog under must not be conjured
         // into existence by the write: any id but this account's names another account's
         // catalog, reachable only through that catalog's own resource policy, so the write
@@ -180,7 +199,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // identifier is resolved against KMS before the setting is stored, and a key KMS
         // cannot resolve is invalid input rather than a setting that reads back healthy and
         // fails at the first write (see `crate::state::catalog_encryption`).
-        if let Some(key) = input
+        //
+        // A keyed mode that names NO key is served by the account's AWS managed key for
+        // this service, which the stored record then carries
+        // (`crate::state::catalog_encryption::stored_encryption_at_rest`). Resolving THAT
+        // key is how the service brings it into existence on the account's behalf — "Amazon
+        // Web Services services use DescribeKey to create Amazon Web Services managed keys
+        // from a predefined Amazon Web Services alias with no key ID" — so the same
+        // resolution is made for it, and its answer refuses nothing: the caller named no key,
+        // so no answer about the service's own key is a verdict on this request.
+        if let Some(at_rest) = input
             .data_catalog_encryption_settings
             .encryption_at_rest
             .as_ref()
@@ -188,20 +216,41 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 crate::state::catalog_encryption::KEYED_ENCRYPTION_MODES
                     .contains(&at_rest.catalog_encryption_mode.as_str())
             })
-            .and_then(|at_rest| at_rest.sse_aws_kms_key_id.as_deref())
         {
-            if let Err(message) =
-                crate::state::catalog_encryption::resolvable_key(ctx, &region, key).await
+            match at_rest
+                .sse_aws_kms_key_id
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
             {
-                return Err(
-                    PutDataCatalogEncryptionSettingsErrorModeled::InvalidInputException(
-                        InvalidInputException {
-                            message: Some(message),
-                            from_federation_source: None,
-                        },
-                    )
-                    .into(),
-                );
+                Some(key) => {
+                    if let Err(message) =
+                        crate::state::catalog_encryption::resolvable_key(ctx, &region, key).await
+                    {
+                        return Err(
+                            PutDataCatalogEncryptionSettingsErrorModeled::InvalidInputException(
+                                InvalidInputException {
+                                    message: Some(message),
+                                    from_federation_source: None,
+                                },
+                            )
+                            .into(),
+                        );
+                    }
+                }
+                None => {
+                    let managed = crate::state::catalog_encryption::AWS_MANAGED_GLUE_KEY_ALIAS;
+                    if let Err(message) =
+                        crate::state::catalog_encryption::resolvable_key(ctx, &region, managed)
+                            .await
+                    {
+                        ::tracing::warn!(
+                            kms_key = managed,
+                            answer = %message,
+                            "the Key Management Service refused this service's own managed \
+                             key; the catalog's setting still names it"
+                        );
+                    }
+                }
             }
         }
 
@@ -227,8 +276,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
         // The write carries the WHOLE settings structure, so it replaces the record
         // rather than merging into it: a setting this request does not name reads back
-        // as that setting's default, not as what an earlier write left there.
-        catalog.encryption_settings = Some(input.data_catalog_encryption_settings);
+        // as that setting's default, not as what an earlier write left there. The members
+        // the SERVICE fills in are written here, beside what the request sent, so a read of
+        // the catalog reports the settings as they are in force (see
+        // `crate::state::catalog_encryption::stored_data_catalog_encryption_settings`).
+        catalog.encryption_settings = Some(
+            crate::state::catalog_encryption::stored_data_catalog_encryption_settings(
+                input.data_catalog_encryption_settings,
+            ),
+        );
         ::tracing::info!(
             operation = "PutDataCatalogEncryptionSettings",
             catalog_id = %catalog_id,

@@ -381,6 +381,24 @@ pub fn asset_type_not_found_message(identifier: &str) -> String {
     catalog_refusal_document(&format!("Asset type {identifier} not found."))
 }
 
+/// The message the catalog refuses a `DeleteFormType` of a form type an ASSET TYPE still
+/// references with: the value of that refusal's `ConflictException$Message`.
+///
+/// "A form type cannot be deleted if it is still referenced by an asset type" (the
+/// operation's own documentation), so the refusal states exactly that about the form type
+/// the delete addressed and names the asset type whose form list holds the reference.
+/// Worded the way this surface words every refusal ([`form_type_not_found_message`]): the
+/// text is itself a JSON document carrying the sentence under a `Message` key, so that text
+/// — braces and all — is what the modelled member carries. No recording states the
+/// sentence, so its two variable parts are taken from the request and from this store: the
+/// identifier the delete addressed, and the name of the referencing asset type.
+pub fn form_type_referenced_by_asset_type_message(identifier: &str, asset_type: &str) -> String {
+    catalog_refusal_document(&format!(
+        "Metadata form type {identifier} cannot be deleted because it is referenced by asset \
+         type {asset_type}."
+    ))
+}
+
 /// The message the catalog's asset surface refuses an identifier it holds no asset under
 /// with: the value of that refusal's `EntityNotFoundException$Message`.
 ///
@@ -621,6 +639,41 @@ impl AssetEntry {
             client_token,
             glossary_terms: Vec::new(),
             attachments: BTreeMap::new(),
+        }
+    }
+
+    /// Apply an `UpdateAsset` request to this record, as served at `now`.
+    ///
+    /// "Updates the name and description of an existing asset in Glue Data Catalog. Only the
+    /// fields that you provide are updated": both updatable members are optional on the
+    /// request, so the ones it NAMES replace what is stored and the ones it omits are left
+    /// where the last write that named them put them — the one way this surface applies an
+    /// update, exactly as a glossary's and a glossary term's own do
+    /// ([`GlossaryEntry::apply_update`], [`GlossaryTermEntry::apply_update`]).
+    ///
+    /// Every other member of the asset is no member of this request and so cannot move: the
+    /// identifier that addresses it, the asset type it is an instance of, its forms, its
+    /// attachments, its glossary terms and [`Self::created_at`] are each left exactly as the
+    /// write that owns them left them, so an update of an asset's name or description is not
+    /// a put of the asset.
+    ///
+    /// [`Self::updated_at`] moves to `now` when the request named a member and stays where it
+    /// is for one that named none: it reports when this asset last CHANGED.
+    ///
+    /// [`Self::client_token`] keeps the PUT's token, which is what a retry of that put is
+    /// recognised by and not something an update of the asset restates.
+    pub fn apply_update(&mut self, input: &UpdateAssetInput, now: SystemTime) {
+        let mut changed = false;
+        if let Some(name) = input.name.clone() {
+            self.name = name;
+            changed = true;
+        }
+        if let Some(description) = input.description.clone() {
+            self.description = Some(description);
+            changed = true;
+        }
+        if changed {
+            self.updated_at = now;
         }
     }
 
@@ -1283,6 +1336,31 @@ fn catalog_table_reference(identifier: &str) -> Option<(String, String)> {
 }
 
 impl ComAmazonawsGlueAwsglueState {
+    /// The first asset type whose form list REFERENCES the form type `identifier`
+    /// addresses, or `None` when no asset type this store holds names it.
+    ///
+    /// "Each entry references the form type that defines the form's schema"
+    /// (`AssetTypeFormReference$FormTypeIdentifier`), and a put stores that reference only
+    /// after resolving it against this store's form types
+    /// ([`Self::form_type_by_reference`]) — so a stored reference names a form type by the
+    /// identifier that resolution accepts, which is the form type's own name. The form type
+    /// the identifier addresses is resolved the same way first, so the two are compared as
+    /// the one record each resolves to and an identifier of either form finds the same
+    /// references.
+    ///
+    /// The walk is over [`Self::asset_types`], which is ordered by name, so the asset type
+    /// answered for one identifier is the same on every call; it is bounded by
+    /// [`MAX_ASSET_TYPES`] asset types each holding at most [`MAX_ASSET_FORMS`] forms.
+    pub fn asset_type_referencing_form_type(&self, identifier: &str) -> Option<&AssetTypeEntry> {
+        let form_type = self.form_type_by_reference(identifier)?;
+        self.asset_types.values().find(|asset_type| {
+            asset_type
+                .forms
+                .values()
+                .any(|referenced| referenced == &form_type.name)
+        })
+    }
+
     /// The asset the business catalog has indexed for the Data Catalog entity `identifier`
     /// names, or `None` when the identifier names no such entity this store holds.
     ///

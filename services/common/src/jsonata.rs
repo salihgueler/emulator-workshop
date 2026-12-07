@@ -28,6 +28,13 @@
 //! caller's expression has no primitive with which to reach outside this process. No
 //! host surface is opened by evaluating one, and nothing here has to close one.
 //!
+//! SUPPLIED HERE, because that binding set is INCOMPLETE: a few of the functions the
+//! language defines have no binding in this engine at all, so an expression calling one
+//! throws instead of computing ([`library`]). Each of them is added on the engine's own
+//! extension seam, computes from the arguments it is handed exactly as the language
+//! defines that function, and opens no primitive the engine does not already open — the
+//! language's `eval` is deliberately not among them.
+//!
 //! ENFORCED HERE, because the engine does not bound them:
 //!
 //! * the EXPRESSION TEXT: at most [`MAX_EXPRESSION_BYTES`], carrying at most
@@ -71,6 +78,13 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
+
+mod clock;
+mod library;
+mod shadowed;
+mod signature;
+
+pub use library::bind as bind_library;
 
 /// The most bytes of expression TEXT this module evaluates.
 ///
@@ -183,7 +197,10 @@ compile_error!(
 /// EVERYTHING ELSE IS EVALUATED: the growth of every other function is charged to the
 /// arena, which refuses an over-ceiling layout before asking the system for it, and
 /// the ones that take a function call it once per member, which is a step the engine's
-/// own clock can interrupt.
+/// own clock can interrupt. The functions this module BINDS itself are outside that
+/// argument — a native function is one step, and a walk inside one that allocates
+/// nothing is charged to neither the arena nor the clock — so each of them carries a
+/// node budget of its own, ahead of the step ([`library`]).
 ///
 /// The decision is read off the ENGINE's own parse, never off the expression's text:
 /// whether a `/` opens a regular expression or divides, and whether `$pad` is the
@@ -197,8 +214,21 @@ const UNBOUNDED_CONSTRUCT_NODES: &[(&str, &str)] = &[
     (r#"Var("distinct")"#, "$distinct"),
 ];
 
-/// How one `$pad` call opens in the engine's own parse ([`unboundable_pad`]).
+/// How one `$pad` CALL opens in the engine's own parse ([`unboundable_pad`]): the node a
+/// call is written as, the member its function's name sits in, and that name TERMINATED
+/// by the closing quote of the rendered string.
+///
+/// The quote is what makes this a WHOLE-name match: a call of a longer name that merely
+/// begins with it (`$padded`, `$padx`, a binding a caller named after the function)
+/// renders another byte before its own closing quote, so it is not matched here — and is
+/// therefore not counted as a call this reading bounded ([`PAD_CALLEE_BOUNDARY`]).
 const PAD_CALL: &str = r#"Function { name: "pad""#;
+
+/// That terminator, asserted where the needle is written: the reading below counts a
+/// match of [`PAD_CALL`] as one whole `$pad` call, which holds only while the needle ends
+/// at the name's own boundary.
+const PAD_CALLEE_BOUNDARY: u8 = b'"';
+const _: () = assert!(PAD_CALL.as_bytes()[PAD_CALL.len() - 1] == PAD_CALLEE_BOUNDARY);
 
 /// How the `$pad` BINDING itself is written in that parse, wherever the expression
 /// reaches it: the callee of a call written `$pad(…)` is one, and so is a reference
@@ -235,18 +265,33 @@ const PAD_WIDTH_ARGUMENT: usize = 1;
 /// the end, a call that does not write a width where this function reads one — a chained
 /// or piped invocation — and a reference that reaches the binding WITHOUT calling it
 /// there (binding it to a variable, handing it to a higher-order function) are each
-/// refused, since none of them names a width this reading can bound. That is what the
-/// count below holds: every appearance of the binding must be the callee of a call this
-/// scan bounded, so no other way of reaching `$pad` is evaluated.
+/// refused, since none of them names a width this reading can bound.
+///
+/// Every reference to the binding is RESOLVED to the call it is the callee of, rather
+/// than answered for by a count: a call writes the binding it invokes between its own
+/// name and its arguments, so the callee of each call this scan bounded sits at a known
+/// place in the rendering, and an appearance of the binding anywhere else is a `$pad`
+/// whose width this reading never saw. Nothing is therefore cancelled out by an
+/// appearance of the function's name that this scan read as something else.
 fn unboundable_pad(rendered: &str, allowance: usize) -> Option<String> {
-    let mut bounded = 0usize;
+    let unreadable = || Some("a call this emulator cannot read the width of".to_string());
+    // The span of each bounded call's own HEAD: from the end of its name to the start of
+    // its arguments, which is where the call writes the binding it invokes.
+    let mut callees: Vec<(usize, usize)> = Vec::new();
     for opened in unquoted_matches(rendered, PAD_CALL) {
-        let rest = &rendered[opened + PAD_CALL.len()..];
+        let head_from = opened + PAD_CALL.len();
+        let rest = &rendered[head_from..];
         let Some(arguments) = rest.find(CALL_ARGUMENTS) else {
-            return Some("a call this emulator cannot read the width of".to_string());
+            return unreadable();
         };
+        // The callee this call invokes, written exactly once in that head. A head this
+        // reading cannot resolve to one appearance of the binding is a shape it does not
+        // bound, so the expression is not evaluated for it.
+        if unquoted_matches(&rest[..arguments], PAD_TERM).len() != 1 {
+            return unreadable();
+        }
         let Some(listed) = balanced(&rest[arguments + CALL_ARGUMENTS.len()..], b']') else {
-            return Some("a call this emulator cannot read the width of".to_string());
+            return unreadable();
         };
         match argument_kind(listed, PAD_WIDTH_ARGUMENT) {
             // A call that writes no width where this reading takes one — the width
@@ -254,16 +299,21 @@ fn unboundable_pad(rendered: &str, allowance: usize) -> Option<String> {
             // number to hold to the allowance.
             None => return Some("a call that writes its width elsewhere".to_string()),
             Some(kind) => match literal_number(kind) {
-                Some(width) if width.abs() <= allowance as f64 => bounded += 1,
+                Some(width) if width.abs() <= allowance as f64 => {
+                    callees.push((head_from, head_from + arguments));
+                }
                 Some(width) => return Some(format!("a width of {width}")),
                 None => return Some("a width it computes".to_string()),
             },
         }
     }
-    // And every OTHER way the expression reaches the binding: a reference that is not
+    // And every OTHER way the expression reaches the binding: an appearance that is not
     // the callee of one of the calls above is a `$pad` whose width this reading never
     // saw, so the expression is not evaluated for it.
-    match unquoted_matches(rendered, PAD_TERM).len() > bounded {
+    let unresolved = unquoted_matches(rendered, PAD_TERM)
+        .into_iter()
+        .any(|at| !callees.iter().any(|(from, to)| at >= *from && at < *to));
+    match unresolved {
         true => Some("a reference this emulator cannot read a width for".to_string()),
         false => None,
     }
@@ -431,6 +481,15 @@ pub struct Expression<'a> {
     pub allowed_ms: usize,
     /// The most bytes the value it produces may serialize to.
     pub allowance: usize,
+    /// The instant the CALLING SERVICE's own clock stands at, for the functions of the
+    /// language that SAMPLE the time (`$now`, `$millis`) to answer from.
+    ///
+    /// `None` keeps the engine's own bindings, which read this host's clock: a service
+    /// whose clock IS this host's supplies none. One that simulates the spans its API
+    /// documents — moving a run's clock forward by a wait instead of sleeping for it —
+    /// supplies the instant that run stands at, so an expression of it measures the
+    /// spans the run was charged ([`clock`]).
+    pub clock: Option<::std::time::SystemTime>,
 }
 
 /// Evaluate `expression`, and report the value it produced beside the bytes that value
@@ -654,10 +713,24 @@ fn contained(
     input: &str,
 ) -> Result<Option<(Value, usize)>, Refused> {
     let text = expression.text;
+    // What the ENGINE is handed: the expression as the BODY of a block that binds the
+    // names whose binding in this engine is not the language's — the functions it
+    // computes something else for ([`shadowed`]) and, where the calling service supplied
+    // the instant its own clock stands at, the language's two clock functions
+    // ([`clock`]) — which is the only binding of those names the engine leaves standing.
+    // The block adds a FIXED prefix and one closing bracket, whose size and nesting are
+    // this module's own and not a caller's, so the ceilings already applied to the
+    // caller's text still bound what is parsed here. Every diagnosis quotes the
+    // expression the CALLER wrote.
+    let composed = shadowed::binding_block(text, expression.clock);
+    let handed = composed.as_str();
+    // Nothing a previous evaluation on this thread worded is this evaluation's to report
+    // ([`worded`]).
+    let _forgotten = taken_wording();
     let evaluated = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
         let arena = ::bumpalo::Bump::new();
         arena.set_allocation_limit(Some(MAX_EVALUATION_ARENA_BYTES));
-        let parsed = ::jsonata_rs::JsonAta::new(text, &arena).map_err(|why| {
+        let parsed = ::jsonata_rs::JsonAta::new(handed, &arena).map_err(|why| {
             Refused::NotEvaluated(format!("'{text}' is not a valid JSONata expression: {why}"))
         })?;
         // Read off the ENGINE's own parse, before anything is evaluated: a step this
@@ -681,6 +754,16 @@ fn contained(
             let bound = arena_value(&arena, value, MAX_EVALUATION_DEPTH)?;
             parsed.assign_var(name, bound);
         }
+        // The functions of the language's library this engine leaves unbound, supplied
+        // before anything is evaluated, so a caller's expression computes with the
+        // library the language defines rather than throwing on a function that is not
+        // there ([`library`]).
+        library::bind(&parsed);
+        // And the replacements for the functions this engine binds to something other
+        // than what the language defines, under the names this crate binds them by: the
+        // block above is what puts each under the name the language calls it by
+        // ([`shadowed`]).
+        shadowed::bind(&parsed);
         let answer = parsed
             .evaluate_timeboxed(
                 Some(input),
@@ -705,7 +788,10 @@ fn contained(
         let built = expression.allowance.saturating_sub(allowance);
         let serialized = answer.serialize(false);
         ::serde_json::from_str::<Value>(&serialized)
-            .map(|value| Some((value, built.max(serialized.len()))))
+            .map(|mut value| {
+                one_zero(&mut value);
+                Some((value, built.max(serialized.len())))
+            })
             .map_err(|_| {
                 Refused::NotEvaluated(format!(
                     "'{text}' produces a value that is not a JSON document"
@@ -773,8 +859,9 @@ fn evaluation_failure(text: &str, why: &::jsonata_rs::Error, allowed_ms: usize) 
              it"
         )),
         ::jsonata_rs::Error::U1001StackOverflow => Refused::NotEvaluated(format!(
-            "'{text}' nested deeper than the {MAX_EVALUATION_DEPTH} evaluations this emulator \
-             allows one expression"
+            "'{text}' asked for more structure than this emulator evaluates for one \
+             expression: it nested deeper than the {MAX_EVALUATION_DEPTH} evaluations allowed \
+             one expression, or asked one function for more values than it walks"
         )),
         thrown => Refused::Threw(thrown_account(thrown)),
     }
@@ -794,6 +881,13 @@ fn evaluation_failure(text: &str, why: &::jsonata_rs::Error, allowed_ms: usize) 
 /// engine's failures: the offset is dropped, every token is written in double quotes,
 /// and every number is written as the language writes one ([`language_number`]).
 fn thrown_account(why: &::jsonata_rs::Error) -> String {
+    // The account a replacement or a reading WORDED for itself, where the failure is one
+    // the language carries under a code the engine's error type has no variant of: it is
+    // taken first, because the error the refusal was carried out of says something else
+    // ([`worded`]).
+    if let Some(worded) = taken_wording() {
+        return worded;
+    }
     // The one failure whose message substitutes VALUES as well as a token, which the
     // engine renders with the token unquoted: it is built from the parts rather than
     // repaired from the sentence, so each part is written as the language writes it.
@@ -806,6 +900,23 @@ fn thrown_account(why: &::jsonata_rs::Error) -> String {
             substituted(operator)
         );
     }
+    // The two SIGNATURE failures, for the same reason: each substitutes the name of the
+    // function called, which the language writes in double quotes and this engine writes
+    // with none, and the second substitutes the kind of value the array must hold, which
+    // the language names in the plural.
+    if let ::jsonata_rs::Error::T0410ArgumentNotValid(_, argument, name) = why {
+        return format!(
+            "T0410: Argument {argument} of function {} does not match function signature",
+            substituted(name)
+        );
+    }
+    if let ::jsonata_rs::Error::T0412ArgumentMustBeArrayOfType(_, argument, name, kind) = why {
+        return format!(
+            "T0412: Argument {argument} of function {} must be an array of {}",
+            substituted(name),
+            substituted(&format!("{kind}s"))
+        );
+    }
     let rendered = language_numbers(&why.to_string().replace('`', "\""));
     let Some((code, message)) = rendered.split_once(": ") else {
         return rendered;
@@ -813,6 +924,61 @@ fn thrown_account(why: &::jsonata_rs::Error) -> String {
     match code.split_once(" @ ") {
         Some((code, _offset)) => format!("{code}: {message}"),
         None => rendered,
+    }
+}
+
+/// The account a REPLACEMENT or a READING worded for a failure the language carries
+/// under a code the engine's error type has no variant of — its own refusal of a call
+/// whose context item is of a kind the signature's first parameter does not take, among
+/// them.
+///
+/// It is carried on the thread the evaluation RUNS on, which is a thread of this
+/// evaluation's own ([`evaluate`] spawns one per expression), so the account belongs to
+/// the expression whose failure is being reported and to no other. The refusal itself is
+/// carried out of the function as an error of the engine's, because that is the only
+/// failure type its own calling convention takes; the account worded here is what the
+/// caller is told ([`thrown_account`]).
+pub(super) fn worded(account: String) {
+    WORDED.with(|held| {
+        held.replace(Some(account));
+    });
+}
+
+/// The account [`worded`] left on this thread, taken rather than read so nothing of one
+/// failure is reported for another.
+fn taken_wording() -> Option<String> {
+    WORDED.with(|held| held.borrow_mut().take())
+}
+
+thread_local! {
+    /// The account [`worded`] holds for this evaluation.
+    static WORDED: ::std::cell::RefCell<Option<String>> =
+        const { ::std::cell::RefCell::new(None) };
+}
+
+/// `document` with every NEGATIVE ZERO in it written as the one zero the language has.
+///
+/// The engine holds every number as a double, which carries two zeros, and the language
+/// writes one: a figure of zero is the whole number zero wherever it came from — a cast
+/// of a text spelling it, a product that underflowed to it — so a document carrying the
+/// other one is not a document the language would have written.
+///
+/// The walk is ITERATIVE, over an explicit stack, because the document is a caller's and
+/// nests as deeply as the ceiling the value was already held to admits.
+fn one_zero(document: &mut Value) {
+    let mut pending: Vec<&mut Value> = vec![document];
+    while let Some(value) = pending.pop() {
+        if let Some(number) = value.as_f64() {
+            if number == 0.0 && !value.is_u64() && !value.is_i64() {
+                *value = Value::from(0_u64);
+            }
+            continue;
+        }
+        match value {
+            Value::Array(members) => pending.extend(members.iter_mut()),
+            Value::Object(members) => pending.extend(members.values_mut()),
+            _ => {}
+        }
     }
 }
 
@@ -1020,7 +1186,90 @@ mod tests {
             variables: &[],
             allowed_ms: 250,
             allowance: 1024,
+            clock: None,
         })
+    }
+
+    /// The same expression, with the instant a calling service's own clock stands at.
+    fn over_at(
+        text: &str,
+        input: &Value,
+        clock: ::std::time::SystemTime,
+    ) -> Result<Option<(Value, usize)>, Refused> {
+        evaluate(&Expression {
+            text,
+            input,
+            variables: &[],
+            allowed_ms: 250,
+            allowance: 1024,
+            clock: Some(clock),
+        })
+    }
+
+    /// The two functions of the language that SAMPLE the time answer from the instant
+    /// the calling service supplied, and from this host's clock when it supplies none.
+    ///
+    /// The rows differ along the instant handed in (the epoch, a calendar instant, one
+    /// carrying a millisecond fraction) and along which of the two functions reads it.
+    #[test]
+    fn the_clock_functions_answer_from_the_instant_the_caller_supplied() {
+        // (case, milliseconds since the epoch, how `$now()` renders that instant)
+        let rows: [(&str, u64, &str); 4] = [
+            ("the epoch itself", 0, "1970-01-01T00:00:00.000Z"),
+            ("a whole second", 1_767_225_600_000, "2026-01-01T00:00:00.000Z"),
+            (
+                "an instant carrying a millisecond fraction",
+                1_767_225_600_820,
+                "2026-01-01T00:00:00.820Z",
+            ),
+            (
+                "one five seconds later, the span a retry of it would wait",
+                1_767_225_605_000,
+                "2026-01-01T00:00:05.000Z",
+            ),
+        ];
+        let input = json!({});
+        for (case, millis, rendered) in rows {
+            let clock = ::std::time::UNIX_EPOCH + ::std::time::Duration::from_millis(millis);
+            let answered = over_at("$now()", &input, clock);
+            assert_eq!(
+                answered.as_ref().ok().and_then(Clone::clone).map(|(value, _)| value),
+                Some(json!(rendered)),
+                "case {case:?}: expected $now() to render the supplied instant as \
+                 {rendered:?}, got {answered:?}"
+            );
+            let sampled = over_at("$millis()", &input, clock);
+            assert_eq!(
+                sampled.as_ref().ok().and_then(Clone::clone).map(|(value, _)| value),
+                Some(json!(millis)),
+                "case {case:?}: expected $millis() to report {millis}, got {sampled:?}"
+            );
+            let round_tripped = over_at("$toMillis($now())", &input, clock);
+            assert_eq!(
+                round_tripped
+                    .as_ref()
+                    .ok()
+                    .and_then(Clone::clone)
+                    .map(|(value, _)| value),
+                Some(json!(millis)),
+                "case {case:?}: expected the rendered instant to read back as {millis}, got \
+                 {round_tripped:?}"
+            );
+        }
+
+        // With no instant supplied the functions answer this host's clock, which is what
+        // the engine's own bindings read: the figure is a real one rather than nothing.
+        let host = over("$millis()", &input);
+        let reported = host
+            .as_ref()
+            .ok()
+            .and_then(Clone::clone)
+            .and_then(|(value, _)| value.as_f64());
+        assert!(
+            reported.is_some_and(|millis| millis > 0.0),
+            "case \"no instant supplied\": expected $millis() to report this host's clock, got \
+             {host:?}"
+        );
     }
 
     /// The name of the class a refusal belongs to, for a test's own message.
@@ -1122,6 +1371,7 @@ mod tests {
             variables: &[("states", &input), ("extra", &total)],
             allowed_ms: 250,
             allowance: 1024,
+            clock: None,
         })
         .expect("the expression is evaluated");
         let (value, bytes) = answered.expect("it produces a value");
@@ -1138,6 +1388,19 @@ mod tests {
         assert!(
             answered.is_none(),
             "a field an expression resolves nothing for carries no value, got {answered:?}"
+        );
+    }
+
+    /// The other side of the `$pad` reading: a call written with a width inside the
+    /// allowance IS evaluated, so the reading refuses what it cannot bound rather than
+    /// everything that names the function.
+    #[test]
+    fn a_pad_call_whose_width_is_inside_the_allowance_is_evaluated() {
+        let answered = over("$pad('x', 8)", &json!({})).expect("it is evaluated");
+        assert_eq!(
+            answered.map(|(value, _)| value),
+            Some(json!("x       ")),
+            "a bounded $pad builds its result"
         );
     }
 
@@ -1247,6 +1510,24 @@ mod tests {
                 "NotEvaluated",
             ),
             (
+                // A call of a LONGER name that merely begins with the function's is not
+                // a `$pad` call at all, so it answers for nothing: the aliased `$pad`
+                // beside it is still a reference this reading never saw a width for.
+                "an expression calling a pad-prefixed name beside an aliased $pad",
+                "$padx('y', 2) & ( $p := $pad; $p('z', 1e12) )",
+                json!({}),
+                1024,
+                "NotEvaluated",
+            ),
+            (
+                // And two of them, so no number of such calls can answer for it either.
+                "two pad-prefixed calls beside an aliased $pad",
+                "$padx('y', 2) & $padded('y', 2) & ( $p := $pad; $p('z', 1e12) )",
+                json!({}),
+                1024,
+                "NotEvaluated",
+            ),
+            (
                 // A literal spelling this module's own reading of the parse is the
                 // caller's DATA, so it answers for nothing.
                 "an expression whose literal spells a bounded call beside an aliased $pad",
@@ -1285,6 +1566,7 @@ mod tests {
                 variables: &[],
                 allowed_ms: 250,
                 allowance,
+                clock: None,
             });
             let refused = answered
                 .as_ref()
@@ -1413,6 +1695,314 @@ mod tests {
                 "case {case:?}: expected a charge between {least} and {most} covering the \
                  {written} bytes of {value}, got {bytes}"
             );
+        }
+    }
+
+    /// Every function whose binding in this engine is shadowed computes what the
+    /// language defines for it ([`shadowed`]), and the names the shadowing binds the
+    /// replacements under are left bound to nothing.
+    ///
+    /// Rows vary along the function and along the reading each one's own replacement is
+    /// for: a notation, a position, an order, an edge of a range, a signature.
+    #[test]
+    fn the_shadowed_functions_compute_what_the_language_defines() {
+        // (case, the expression, the value it produces)
+        let cases: [(&str, &str, Value); 15] = [
+            ("a hexadecimal cast", r#"$number("0x12")"#, json!(18)),
+            ("a cast with a leading zero", r#"$number("012")"#, json!(12)),
+            ("an octal cast", r#"$number("0o17")"#, json!(0)),
+            ("a binary cast", r#"$number("0b101")"#, json!(0)),
+            ("a negative zero cast", r#"$number("-0")"#, json!(0)),
+            ("a half taken to the even number", "$round(2.5)", json!(2)),
+            ("an empty array sorted", "$sort([])", json!([])),
+            (
+                "a sort over the astral planes",
+                "$sort($.words)",
+                json!(["A", "Z", "a", "ab", "z", "é", "😀", "ｚ"]),
+            ),
+            (
+                "the position a fold hands its reducer",
+                "$reduce([10, 20, 30], function($a, $b, $i) { $a + $i })",
+                json!(13),
+            ),
+            (
+                "a fold given an initial value",
+                "$reduce([1, 2, 3], function($a, $b, $i) { $a + $i }, 0)",
+                json!(3),
+            ),
+            (
+                "a substring starting past the end",
+                r#"$substring("word", 10)"#,
+                json!(""),
+            ),
+            (
+                "a substring over characters outside the basic plane",
+                r#"$substring("😀中ßé", 1, 2)"#,
+                json!("中ß"),
+            ),
+            (
+                "a prettified document",
+                "$string($.pair, true)",
+                json!("{\n  \"one\": 1,\n  \"two\": [\n    2\n  ]\n}"),
+            ),
+            (
+                "a name the shadowing bound a replacement under",
+                "$exists($rbRnd)",
+                json!(false),
+            ),
+            ("the count of an array", "$count([1, 2, 3])", json!(3)),
+        ];
+        let input = json!({
+            "singleton": [3.5],
+            "words": ["A", "Z", "a", "ab", "z", "é", "ｚ", "😀"],
+            "pair": { "one": 1, "two": [2] },
+        });
+        for (case, text, expected) in cases {
+            let answered = over(text, &input);
+            let Ok(Some((value, _))) = answered.as_ref() else {
+                panic!("case {case:?}: expected a value, got {answered:?}");
+            };
+            assert_eq!(
+                value, &expected,
+                "case {case:?}: expected {expected}, got {value}"
+            );
+        }
+    }
+
+    /// A call a function's signature does not admit is refused in the language's own
+    /// terms: the code, the argument position the reading stopped at, the function's name
+    /// in double quotes, and — where the parameter takes an array of one kind — that kind
+    /// in the plural.
+    ///
+    /// Rows vary along the function, the code and which argument the position names.
+    #[test]
+    fn a_call_a_signature_does_not_admit_is_refused_in_the_languages_terms() {
+        // (case, the expression, the account)
+        let cases: [(&str, &str, &str); 9] = [
+            (
+                "a single-argument sort over values it does not order",
+                r#"$sort([1, "a"])"#,
+                "D3070: The single argument form of the sort function can only be applied to an \
+                 array of strings or an array of numbers. Use the second argument to specify a \
+                 comparison function",
+            ),
+            (
+                "an argument the signature declares no parameter for",
+                "$count([1, 2], 2)",
+                "T0410: Argument 2 of function \"count\" does not match function signature",
+            ),
+            (
+                "a probe handed a second argument",
+                "$exists(1, 2)",
+                "T0410: Argument 2 of function \"exists\" does not match function signature",
+            ),
+            (
+                "a string function handed a number",
+                "$uppercase(7)",
+                "T0410: Argument 1 of function \"uppercase\" does not match function signature",
+            ),
+            (
+                "a numeric function handed a string",
+                r#"$round("3.7")"#,
+                "T0410: Argument 1 of function \"round\" does not match function signature",
+            ),
+            (
+                "a comparator that is not a function",
+                r#"$sort([3, 1], "nope")"#,
+                "T0410: Argument 2 of function \"sort\" does not match function signature",
+            ),
+            (
+                "a substring whose string parameter is read as left out",
+                r#"$substring(7, 0, "two")"#,
+                "T0410: Argument 3 of function \"substring\" does not match function signature",
+            ),
+            (
+                "a cast of a value no notation spells",
+                r#"$number("0b123")"#,
+                "D3030: Unable to cast value to a number: \"0b123\"",
+            ),
+            (
+                "an array of another kind",
+                r#"$join([1, 2], "/")"#,
+                "T0412: Argument 1 of function \"join\" must be an array of \"strings\"",
+            ),
+        ];
+        for (case, text, expected) in cases {
+            let answered = over(text, &json!({}));
+            let Some(Refused::Threw(account)) = answered.as_ref().err() else {
+                panic!("case {case:?}: expected a thrown refusal, got {answered:?}");
+            };
+            assert_eq!(
+                account, expected,
+                "case {case:?}: expected the account {expected:?}, got {account:?}"
+            );
+        }
+    }
+
+    /// A call that hands a shadowed function NO arguments at all is answered in the
+    /// language's own terms rather than ending the evaluation: a parameter the signature
+    /// says may be taken from the expression's context item takes it, and a call the
+    /// context item is no value for is refused under the language's own code for that.
+    ///
+    /// Rows vary along the kinds the first parameter takes, which is what decides whether
+    /// the context item — an object here — is a value for it, and along whether the
+    /// signature reaches the context item at all.
+    #[test]
+    fn a_call_handing_no_arguments_is_read_against_the_context_item() {
+        // (case, the expression, the value it produces, or the account it is refused
+        //  with)
+        let cases: [(&str, &str, Result<&str, &str>); 7] = [
+            (
+                "a cast of the context item",
+                "$number()",
+                Err(
+                    "T0411: Context value is not a compatible type with argument 1 of function \
+                     \"number\"",
+                ),
+            ),
+            (
+                "a rounding of the context item",
+                "$round()",
+                Err(
+                    "T0411: Context value is not a compatible type with argument 1 of function \
+                     \"round\"",
+                ),
+            ),
+            (
+                "a raising of the context item",
+                "$uppercase()",
+                Err(
+                    "T0411: Context value is not a compatible type with argument 1 of function \
+                     \"uppercase\"",
+                ),
+            ),
+            (
+                "a sort, whose parameter takes no context item",
+                "$sort()",
+                Err("T0410: Argument 1 of function \"sort\" does not match function signature"),
+            ),
+            (
+                "a count, whose parameter takes no context item",
+                "$count()",
+                Err("T0410: Argument 1 of function \"count\" does not match function signature"),
+            ),
+            (
+                // The offset is a parameter no context item supplies, so the signature
+                // does not read the call at all and never reaches the context.
+                "a selection, whose offset no call supplied",
+                "$substring()",
+                Err(
+                    "T0410: Argument 1 of function \"substring\" does not match function \
+                     signature",
+                ),
+            ),
+            // The one parameter an object IS a value for: the cast to text of the
+            // context item is the text of that document.
+            ("a cast to text of the context item", "$string()", Ok("{}")),
+        ];
+        for (case, text, expected) in cases {
+            let answered = over(text, &json!({}));
+            match expected {
+                Ok(produced) => {
+                    let Ok(Some((value, _))) = answered.as_ref() else {
+                        panic!("case {case:?}: expected a value, got {answered:?}");
+                    };
+                    assert_eq!(
+                        value,
+                        &json!(produced),
+                        "case {case:?}: expected {produced:?}, got {value}"
+                    );
+                }
+                Err(account) => {
+                    let Some(Refused::Threw(worded)) = answered.as_ref().err() else {
+                        panic!("case {case:?}: expected a thrown refusal, got {answered:?}");
+                    };
+                    assert_eq!(
+                        worded, account,
+                        "case {case:?}: expected the account {account:?}, got {worded:?}"
+                    );
+                }
+            }
+        }
+
+        // And a call written inside a step over a STRING takes that string, which is
+        // what the context item is there.
+        let raised = over("w.$uppercase()", &json!({ "w": "ab" }));
+        let Ok(Some((value, _))) = raised.as_ref() else {
+            panic!("expected the context item to be raised, got {raised:?}");
+        };
+        assert_eq!(
+            value,
+            &json!("AB"),
+            "expected the context item raised, got {value}"
+        );
+    }
+
+    /// And a reading in front of a binding this seam does not replace holds a call to the
+    /// function's own signature, while a call that signature admits computes exactly what
+    /// the engine computes for it.
+    ///
+    /// Rows vary along how many arguments the call writes and along whether the signature
+    /// admits them, which is what the reading generalises over.
+    #[test]
+    fn a_guarded_binding_reads_the_call_and_then_computes_it() {
+        // (case, the expression, the value it produces, or the account it is refused
+        //  with)
+        let cases: [(&str, &str, Result<&str, &str>); 5] = [
+            (
+                "every occurrence replaced",
+                r#"$replace("abcabc", "b", "X")"#,
+                Ok("aXcaXc"),
+            ),
+            (
+                "as many occurrences as the call allows",
+                r#"$replace("abcabc", "b", "X", 1)"#,
+                Ok("aXcabc"),
+            ),
+            (
+                // The reading admits the call only by taking the string from the
+                // expression's context item, which is a document here.
+                "a replacement of a kind the signature does not take",
+                r#"$replace("abc", "b", 3)"#,
+                Err(
+                    "T0411: Context value is not a compatible type with argument 1 of function \
+                     \"replace\"",
+                ),
+            ),
+            (
+                "a pattern the function itself refuses",
+                r#"$replace("abc", "", "X")"#,
+                Err("D3010: Second argument of replace function cannot be an empty string"),
+            ),
+            (
+                "a count the function itself refuses",
+                r#"$replace("abc", "b", "X", -1)"#,
+                Err("D3011: Fourth argument of replace function must evaluate to a positive number"),
+            ),
+        ];
+        for (case, text, expected) in cases {
+            let answered = over(text, &json!({}));
+            match expected {
+                Ok(produced) => {
+                    let Ok(Some((value, _))) = answered.as_ref() else {
+                        panic!("case {case:?}: expected a value, got {answered:?}");
+                    };
+                    assert_eq!(
+                        value,
+                        &json!(produced),
+                        "case {case:?}: expected {produced:?}, got {value}"
+                    );
+                }
+                Err(account) => {
+                    let Some(Refused::Threw(worded)) = answered.as_ref().err() else {
+                        panic!("case {case:?}: expected a thrown refusal, got {answered:?}");
+                    };
+                    assert_eq!(
+                        worded, account,
+                        "case {case:?}: expected the account {account:?}, got {worded:?}"
+                    );
+                }
+            }
         }
     }
 }

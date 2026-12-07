@@ -85,6 +85,7 @@
 //! * `CNAMEAlreadyExists` (HTTP 409) — The CNAME specified is already defined for CloudFront.
 //! * `ContinuousDeploymentPolicyInUse` (HTTP 409) — You cannot delete a continuous deployment
 //!   policy that is associated with a primary distribution.
+//! * `EntityLimitExceeded` (HTTP 400) — The entity limit has been exceeded.
 //! * `EntityNotFound` (HTTP 404) — The entity was not found.
 //! * `IllegalFieldLevelEncryptionConfigAssociationWithCacheBehavior` (HTTP 400) — The
 //!   specified configuration for field-level encryption can't be associated with the
@@ -241,6 +242,7 @@ pub enum UpdateDistributionErrorModeled {
     AccessDenied(AccessDenied),
     CNAMEAlreadyExists(CNAMEAlreadyExists),
     ContinuousDeploymentPolicyInUse(ContinuousDeploymentPolicyInUse),
+    EntityLimitExceeded(EntityLimitExceeded),
     EntityNotFound(EntityNotFound),
     IllegalFieldLevelEncryptionConfigAssociationWithCacheBehavior(IllegalFieldLevelEncryptionConfigAssociationWithCacheBehavior),
     IllegalOriginAccessConfiguration(IllegalOriginAccessConfiguration),
@@ -347,8 +349,10 @@ fn current_record(
             )
         })
         .ok_or_else(|| {
-            UpdateDistributionErrorModeled::NoSuchDistribution(crate::state::no_such_distribution())
-                .into()
+            UpdateDistributionErrorModeled::NoSuchDistribution(
+                crate::state::unresolved_distribution_id(crate::state::ADDRESSED_BY_ID, id),
+            )
+            .into()
         })
 }
 
@@ -525,14 +529,31 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // And the other half of it: the certificate the configuration names, resolved against
         // the records of the services that HOLD certificates, so an update cannot leave a
         // distribution presenting one CloudFront could not serve the alias under.
-        if let Some(message) =
-            crate::state::unusable_viewer_certificate(&*self.engine, &input.distribution_config)
-        {
+        if let Some(message) = crate::state::unusable_viewer_certificate(
+            &*self.engine,
+            &input.distribution_config,
+            now,
+        ) {
             return Err(UpdateDistributionErrorModeled::InvalidViewerCertificate(
                 InvalidViewerCertificate {
                     message: Some(message.to_string()),
                 },
             )
+            .into());
+        }
+
+        // The same rule the create path applies: a distribution reports the web ACL in front
+        // of it through `WebACLId`, so an update cannot leave a distribution claiming a
+        // protection no web ACL WAF holds backs
+        // (`crate::service::web_acl::inaccessible_web_acl`). Read here, with no store guard
+        // held, because it locks the WAFv2 store.
+        if let Some(message) = crate::service::web_acl::inaccessible_web_acl(
+            &*self.engine,
+            &input.distribution_config,
+        ) {
+            return Err(UpdateDistributionErrorModeled::InvalidWebACLId(InvalidWebACLId {
+                message: Some(message.to_string()),
+            })
             .into());
         }
 
@@ -600,9 +621,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
 
         // The same rule the create path applies: a configuration may reference a tenant
-        // parameter only where it declares one, so an update cannot leave a distribution
-        // carrying a reference CloudFront could never substitute either.
+        // parameter only where it declares one — and a configuration that serves its own
+        // traffic may reference none at all — so an update cannot leave a distribution
+        // carrying a reference CloudFront could never substitute either. Read BEFORE the
+        // `TenantConfig` member rule below, as the create path reads them.
         if let Some(message) = crate::state::tenant_parameter_refusal(&input.distribution_config) {
+            return Err(UpdateDistributionErrorModeled::InvalidArgument(InvalidArgument {
+                message: Some(message),
+            })
+            .into());
+        }
+
+        // The same rule the create path applies: `TenantConfig` is the multi-tenant-only
+        // member, and the schemas its definitions declare are what a tenant's values are
+        // admitted by, so an update cannot leave a distribution carrying one a create could
+        // not have stored.
+        if let Some(message) = crate::state::tenant_config_refusal(&input.distribution_config) {
             return Err(UpdateDistributionErrorModeled::InvalidArgument(InvalidArgument {
                 message: Some(message),
             })

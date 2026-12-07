@@ -832,16 +832,9 @@ impl ImageRecord {
     /// them in: ascending push instant, and the digest where two images were pushed in
     /// the same instant, so the order is total and the same on every call.
     ///
-    /// Rendered as a key [`paginate`] can compare: the push instant as a fixed-width
-    /// count of nanoseconds since the epoch, so comparing the rendered keys as text
-    /// orders them the same way comparing the instants does, followed by the digest.
+    /// Rendered as a key [`paginate`] can compare ([`chronological_key`]).
     pub fn push_order_key(&self) -> String {
-        let since_epoch = self
-            .pushed_at
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        format!("{since_epoch:039}\u{1}{}", self.digest)
+        chronological_key(self.pushed_at, &self.digest)
     }
 
     /// The byte length of the stored manifest document — `imageManifestSize`, the size of
@@ -2261,22 +2254,35 @@ impl Repo {
 
     /// The `Repository` every operation that reports this repository returns.
     ///
-    /// `repositoryUri` is composed here rather than stored on the record, from the endpoint
-    /// this emulator answers the CALLING client's registry requests at
-    /// (`published_registry_endpoint`, read with [`announced_registry_endpoint`]) and this
-    /// record's own name: the member is an ADDRESS a container client dials to push and pull,
-    /// so the authority ahead of the first `/` is a host and port this process serves, and the
-    /// path after it is exactly the repository's name (see
-    /// [`registry_address`](crate::state::registry_address)). Which registry HOLDS the
-    /// repository is reported BESIDE the address by the members that carry that identity, read
-    /// off this same record and moved by no reader: `registryId`, and the ARN, which names the
-    /// Region.
-    pub fn to_repository(&self, published_registry_endpoint: &str) -> Repository {
+    /// `repositoryUri` is composed here rather than stored on the record, from this record's
+    /// own registry id, Region and name, over the zone this emulator announces its own names
+    /// in — read off `announced_authority`, the endpoint this emulator answers the CALLER's
+    /// registry requests at ([`announced_registry_endpoint`]). The member is the registry's
+    /// own name followed by `/` and the repository's name: a container client splits it on the
+    /// first `/` and takes what is ahead of that `/` as the REGISTRY, so the authority carries
+    /// the owning account, the two fixed labels and the Region, and no port (see
+    /// [`registry_address`](crate::state::registry_address)). The zone is never one AWS serves
+    /// its own registries in, and this registry's `/v2` plane answers a request addressed to
+    /// the published name whatever host it arrived on. It is composed by the one function that
+    /// mints the name this registry is published under
+    /// ([`registry_address::published_repository_authority`]); the URL a `docker login` is
+    /// pointed at is an ADDRESS dialled as given instead
+    /// ([`registry_address::registry_login_url`]), and the credential it was issued with is
+    /// honoured whichever of the two a client addresses. Which registry HOLDS the
+    /// repository is reported BESIDE it by the members that carry that identity, read off this
+    /// same record and moved by no reader: `registryId`, and the ARN, which names the Region —
+    /// so the authority and those members cannot disagree.
+    pub fn to_repository(&self, announced_authority: &str) -> Repository {
+        let published = registry_address::published_repository_authority(
+            announced_authority,
+            &self.registry_id,
+            &self.region,
+        );
         Repository {
             repository_arn: Some(self.arn.clone()),
             registry_id: Some(self.registry_id.clone()),
             repository_name: Some(self.name.clone()),
-            repository_uri: Some(repository_uri(published_registry_endpoint, &self.name)),
+            repository_uri: Some(repository_uri(&published, &self.name)),
             created_at: Some(reported_instant(self.created_at)),
             image_tag_mutability: Some(self.image_tag_mutability.clone()),
             image_tag_mutability_exclusion_filters: if self
@@ -2290,6 +2296,15 @@ impl Repo {
             image_scanning_configuration: Some(self.image_scanning_config.clone()),
             encryption_configuration: Some(self.encryption_config.clone()),
         }
+    }
+
+    /// This repository's place in the order a paginated read of the registry reports its
+    /// repositories in: ascending creation instant, and the name where two were created in
+    /// the same instant, so the order is total and the same on every call.
+    ///
+    /// Rendered as a key [`paginate`] can compare ([`chronological_key`]).
+    pub fn creation_order_key(&self) -> String {
+        chronological_key(self.created_at, &self.name)
     }
 
     /// Whether `tag` may be moved from the image it points at to another one.
@@ -2618,11 +2633,15 @@ impl Repo {
     /// holds. An image manifest with an EMPTY `layers` array and no configuration blob is
     /// a statement, not a gap: it references no content, so its total is `0`.
     ///
-    /// What a blob's size is read from: the size its descriptor declares, else the byte
-    /// count this repository recorded when the layer upload was completed
-    /// ([`Self::layer_blobs`]) — a manifest form that states no size (a V2 schema 1
-    /// `fsLayers` entry, a descriptor without `size`) still references content the
-    /// registry has counted.
+    /// What a blob's size is read from: the byte count this repository recorded when the
+    /// layer upload was completed ([`Self::layer_blobs`]) — the registry's own count of
+    /// the content it holds — and only where it holds no record of that blob, the size the
+    /// manifest's descriptor declares for it. A descriptor's `size` is a statement by the
+    /// client that pushed the manifest, so where the registry has counted the bytes
+    /// itself, two manifests that declare different sizes for the one blob still report
+    /// the size of the blob in the repository; a manifest form that states no size at all
+    /// (a V2 schema 1 `fsLayers` entry, a descriptor without `size`) still references
+    /// content the registry has counted.
     pub fn refresh_image_sizes(&mut self) {
         // An image manifest's total rests on its own descriptors and on the blobs this
         // repository holds for them.
@@ -2632,9 +2651,11 @@ impl Repo {
             .map(|(digest, image)| {
                 let own = match &image.references {
                     ManifestContent::Blobs(blobs) => blobs.iter().try_fold(0i64, |total, blob| {
-                        let size = blob.size.or_else(|| {
-                            self.layer_blobs.get(&blob.digest).and_then(|held| held.size)
-                        })?;
+                        let size = self
+                            .layer_blobs
+                            .get(&blob.digest)
+                            .and_then(|held| held.size)
+                            .or(blob.size)?;
                         total.checked_add(size)
                     }),
                     ManifestContent::List(_) | ManifestContent::Opaque => None,
@@ -2966,6 +2987,15 @@ pub struct ComAmazonawsEcrAmazonec2containerregistryV20150921State {
     /// arrives while a task is stopping arm one of its own. See
     /// [`replication::deliver_when_due`].
     pub replication_delivery_running: bool,
+    /// The replication backfills of this registry, by the `replicationBackfillId`
+    /// `StartReplicationBackfill` answered with — the id the describe and the stop address
+    /// one by. Registry-wide, like the configuration a backfill re-runs, and a `BTreeMap`
+    /// so a listing and its pagination tokens have one deterministic order. Bounded by
+    /// [`replication_backfill::MAX_REPLICATION_BACKFILLS`], and an ended one is dropped
+    /// once it is past the window a read still reports it in
+    /// ([`replication_backfill::BACKFILL_RETENTION`]). See
+    /// `state/replication_backfill.rs`.
+    pub replication_backfills: BTreeMap<String, replication_backfill::ReplicationBackfill>,
 }
 
 impl ComAmazonawsEcrAmazonec2containerregistryV20150921State {
@@ -4383,6 +4413,24 @@ pub fn encode_token(key: &str) -> String {
     hex::encode(key.as_bytes())
 }
 
+/// The key that puts a record in the order the registry came to hold it: `at` as a
+/// fixed-width count of nanoseconds since the epoch — so comparing two rendered keys as
+/// text orders them the way comparing the two instants does — followed by `discriminator`,
+/// the record's own identifier, which makes the order total where two records carry the
+/// same instant.
+///
+/// What a paginated read of a registry's records both ORDERS and pages by
+/// ([`paginate`]): the repositories a registry holds, by the instant each was created
+/// ([`Repo::creation_order_key`]), and a repository's images, by the instant each was
+/// pushed ([`ImageRecord::push_order_key`]).
+pub fn chronological_key(at: SystemTime, discriminator: &str) -> String {
+    let since_epoch = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{since_epoch:039}\u{1}{discriminator}")
+}
+
 /// The key a pagination token was built from, or [`Fault::InvalidParameter`].
 ///
 /// A token this service did not mint is refused in the parameter-and-constraint form ECR
@@ -4488,6 +4536,11 @@ pub mod authorization;
 /// registry plane it reaches) here, so it is reached as `crate::state::registry_pull::…`
 /// like every other part of this store.
 pub mod registry_pull;
+/// What the IMAGE a pull resolved declares as its own program, read off the manifest the push
+/// stored and the configuration blob it references, in `state/image_program.rs`. Declared (and
+/// not glob re-exported, so a caller names what it asks the registry) here, so it is reached
+/// as `crate::state::image_program::…` like every other part of this store.
+pub mod image_program;
 /// The `AWS/ECR` metric this registry publishes about the pulls its data plane serves, in
 /// `state/pull_metrics.rs`. Declared (and not glob re-exported, so a caller names the
 /// publication it makes) here, so it is reached as `crate::state::pull_metrics::…` like
@@ -4504,6 +4557,12 @@ pub mod signing;
 /// of the store it reaches) here, so it is reached as `crate::state::replication::…` like
 /// every other part of this store.
 pub mod replication;
+/// The backfills that replicate the registry's EXISTING images to a destination its
+/// replication configuration already names, in `state/replication_backfill.rs`. Declared
+/// (and not glob re-exported, so a handler names the part of the store it reaches) here, so
+/// it is reached as `crate::state::replication_backfill::…` like every other part of this
+/// store.
+pub mod replication_backfill;
 /// The KMS grant a repository encrypted with a customer managed key holds on that key, in
 /// `state/key_grant.rs`. Declared (and not glob re-exported, so a handler names the KMS hop
 /// it makes) here, so it is reached as `crate::state::key_grant::…` like every other part of

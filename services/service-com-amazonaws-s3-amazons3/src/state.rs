@@ -37,6 +37,9 @@ pub mod access_points;
 // a bucket itself is named by — see `state/addressed_bucket.rs`.
 pub(crate) mod addressed_bucket;
 pub mod aws_published;
+// The names Amazon S3's SHARED bucket namespace already holds outside this account, which
+// no caller here can create a bucket under — see `state/shared_namespace.rs`.
+pub mod shared_namespace;
 // What a bucket's stored notification configuration DOES when an object changes — which
 // configured destinations are notified, what each notification carries, and the
 // in-process delivery itself — lives in `state/notifications.rs`.
@@ -187,48 +190,39 @@ pub const ARCHIVED_STORAGE_CLASSES: [&str; 2] = ["GLACIER", "DEEP_ARCHIVE"];
 /// before this check, and a key is allocated per stored object.
 pub const MAX_OBJECT_KEY_BYTES: usize = 1_024;
 
-/// How many objects one bucket in this emulator may hold.
+/// How many object versions this emulator's object store holds, across every bucket.
 ///
-/// NOT a fidelity claim: S3 publishes no such limit ("you can store any number of objects
-/// in a bucket"). It is the emulator's own ceiling, because every object it records lives
-/// in this process's memory — set generously so no realistic workflow meets it, and
-/// enforced so a caller looping on `PutObject` with fresh keys cannot grow the store
-/// without bound. A write past it is refused rather than recorded, the way a create past
-/// [`MAX_BUCKETS_PER_ACCOUNT`] is.
-pub const MAX_OBJECTS_PER_BUCKET: usize = 1_000;
+/// NOT a quota of the API, in any dimension AWS exposes: S3 bounds neither what ONE bucket
+/// holds ("you can store any number of objects in a bucket") nor how many versions one key
+/// keeps, so nothing here is judged per bucket, per key or per account, and the 1,000 figure
+/// S3 publishes about a listing is that listing's default PAGE SIZE
+/// (`smithy_query(query="operation",operation="ListObjectsV2")` reports
+/// `paginated {inputToken: ContinuationToken, outputToken: NextContinuationToken, pageSize:
+/// MaxKeys}`) rather than anything about storage. What remains is the one bound on this
+/// PROCESS: every version the store records — a current object, a noncurrent version behind
+/// it, a delete marker — occupies this emulator's memory for as long as it runs, so a caller
+/// looping on writes would otherwise grow it without end.
+///
+/// Sized orders of magnitude above the traffic the API admits, so no session an SDK or the
+/// CLI drives reaches it: a quarter of a million stored versions is far more than any
+/// workload a test double is handed, and the store's own byte budget
+/// ([`MAX_RETAINED_BYTES_TOTAL`]) bounds what those versions carry. A write that would pass
+/// it is refused with the code S3 answers a request it cannot handle with
+/// ([`SERVICE_UNAVAILABLE_CODE`]), never with a quota the API announces.
+pub const MAX_STORED_VERSIONS_TOTAL: usize = 250_000;
 
-/// How many bytes of object payload one bucket in this emulator may hold in total.
+/// How many bytes of object payload this emulator's object store retains, across every
+/// bucket.
 ///
-/// NOT a fidelity claim, in either direction: AWS bounds what one bucket holds not at all,
-/// and the only size constraints it enforces are on a SINGLE payload — 5 GiB per
-/// `PutObject`, and 5 MiB to 5 GiB per part of a multipart upload. This is the emulator's
-/// own budget, because an object's bytes are kept verbatim in this process's memory, and it
-/// is therefore set ABOVE the traffic AWS accepts rather than below it: an SDK or the CLI
-/// uploading a file of tens of MiB in 8 MiB parts, several such files into one bucket, and
-/// the parts of an upload in flight beside the objects already stored. A write past it is
-/// refused rather than recorded — a refusal that is the emulator's own and says so, never a
-/// quota the API announces.
-pub const MAX_OBJECT_BYTES_PER_BUCKET: usize = 64 * 1024 * 1024;
-
-/// How many objects this emulator will hold ACROSS every bucket.
-///
-/// The per-bucket ceilings alone would leave total memory bounded only by their product
-/// with [`MAX_BUCKETS_PER_ACCOUNT`], so the service-wide ones below are what actually
-/// bound this process: whatever a caller does — one bucket or ten thousand — the object
-/// store holds at most this many objects and [`MAX_OBJECT_BYTES_TOTAL`] bytes of payload.
-pub const MAX_OBJECTS_TOTAL: usize = 10_000;
-
-/// How many bytes of object payload this emulator will hold across every bucket.
-///
-/// Same reason as [`MAX_OBJECTS_TOTAL`], and the same order as the service-wide retained
-/// budgets of this workspace's peer services (appconfig's
-/// `MAX_TOTAL_HOSTED_CONFIGURATION_BYTES`, codeguruprofiler's `MAX_RETAINED_PROFILE_BYTES`).
-/// A write that would take the whole store past it is refused rather than recorded.
-///
-/// Sized above [`MAX_OBJECT_BYTES_PER_BUCKET`] for the same reason that one is sized above
-/// the traffic AWS accepts: several buckets each holding the multipart uploads of an
-/// ordinary session is traffic S3 serves, so it is traffic this store records.
-pub const MAX_OBJECT_BYTES_TOTAL: usize = 128 * 1024 * 1024;
+/// The bytes half of [`MAX_STORED_VERSIONS_TOTAL`], and the same kind of bound: an object's
+/// payload is kept verbatim in this process's memory, so one number has to cap what every
+/// bucket holds between them. It is NOT a fidelity claim in either direction — AWS bounds
+/// what a bucket or an account holds not at all, and the only size constraints it enforces
+/// are on a SINGLE payload (5 GiB per `PutObject`, 5 MiB to 5 GiB per part of a multipart
+/// upload) — so this is set far above the traffic AWS accepts rather than below it: a
+/// gibibyte is many times what any one request can carry and many times what an ordinary
+/// session of uploads, multipart or otherwise, leaves in the store.
+pub const MAX_RETAINED_BYTES_TOTAL: usize = 1024 * 1024 * 1024;
 
 /// How many sessions `CreateSession` keeps vended at once.
 ///
@@ -267,6 +261,14 @@ pub const VERSIONING_ENABLED_STATUS: &str = "Enabled";
 /// never versioned at all.
 pub const VERSIONING_SUSPENDED_STATUS: &str = "Suspended";
 
+/// The `MFADelete`/`MFADeleteStatus` value that puts MFA Delete in force on a bucket.
+///
+/// "Specifies whether MFA delete is enabled in the bucket versioning configuration"
+/// (`GetBucketVersioningOutput$MFADelete`), and `Enabled` is one of the two values both
+/// enums take (`M_F_A_DELETE_VALUES`) — the other, `Disabled`, is MFA Delete configured
+/// and OFF, which is not in force.
+pub const MFA_DELETE_ENABLED_STATUS: &str = "Enabled";
+
 /// Who pays for downloads from a bucket whose request payment configuration has never
 /// been set.
 ///
@@ -287,7 +289,10 @@ pub const MAX_OBJECT_METADATA_BYTES: usize = 2 * 1024;
 
 /// What [`ComAmazonawsS3Amazons3State::put_object`] did, so the caller answers each
 /// outcome without re-deriving it — and cannot record an object without having gone
-/// through the key, count and byte-budget checks, per bucket AND service-wide.
+/// through the key and metadata checks and the store's own memory guard.
+///
+/// There is no per-bucket outcome, in either dimension, because there is no per-bucket
+/// ceiling: a bucket holds as many objects, versions and bytes as the whole store does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectWrite {
     /// The object was recorded at a key the bucket did not hold.
@@ -299,17 +304,11 @@ pub enum ObjectWrite {
     /// The request's user-defined metadata is larger than
     /// [`MAX_OBJECT_METADATA_BYTES`]; nothing was written.
     MetadataTooLarge { bytes: usize },
-    /// The bucket already holds [`MAX_OBJECTS_PER_BUCKET`] objects at other keys; nothing
-    /// was written.
-    ObjectCountReached,
-    /// Recording the object would take the bucket past [`MAX_OBJECT_BYTES_PER_BUCKET`]
-    /// retained bytes; nothing was written.
-    ByteBudgetReached { would_hold: usize },
-    /// This emulator already holds [`MAX_OBJECTS_TOTAL`] objects across every bucket;
-    /// nothing was written.
-    TotalObjectCountReached,
+    /// This emulator already holds [`MAX_STORED_VERSIONS_TOTAL`] object versions across
+    /// every bucket; nothing was written.
+    TotalVersionCountReached,
     /// Recording the object would take the whole store past
-    /// [`MAX_OBJECT_BYTES_TOTAL`] retained bytes; nothing was written.
+    /// [`MAX_RETAINED_BYTES_TOTAL`] retained bytes; nothing was written.
     TotalByteBudgetReached { would_hold: usize },
 }
 
@@ -334,37 +333,30 @@ pub enum ObjectDeletion {
         version_id: Option<String>,
         displaced_object: bool,
     },
-    /// The bucket is at [`MAX_OBJECTS_PER_BUCKET`] stored versions, so the delete marker
-    /// this delete would lay was refused rather than recorded; nothing was written.
-    VersionCountReached,
-    /// This emulator is at [`MAX_OBJECTS_TOTAL`] stored versions across every bucket, so
-    /// the delete marker was refused rather than recorded; nothing was written.
+    /// This emulator is at [`MAX_STORED_VERSIONS_TOTAL`] stored versions across every
+    /// bucket, so the delete marker was refused rather than recorded; nothing was written.
     TotalVersionCountReached,
 }
 
 /// What [`ComAmazonawsS3Amazons3State::replace_object_tags`] did, so the caller answers
 /// each outcome without re-deriving it — and cannot record a tag set without having gone
-/// through the byte budgets a stored object's tags count against, per bucket AND
-/// service-wide.
+/// through the byte budget a stored object's tags count against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectTagWrite {
     /// The object's tag set is now the one that was handed in.
     Applied,
     /// The bucket exists but holds no object at that key; nothing was written.
     NoSuchKey,
-    /// Keeping the tag set would take the bucket past [`MAX_OBJECT_BYTES_PER_BUCKET`]
-    /// retained bytes; nothing was written.
-    ByteBudgetReached { would_hold: usize },
-    /// Keeping the tag set would take the whole store past [`MAX_OBJECT_BYTES_TOTAL`]
+    /// Keeping the tag set would take the whole store past [`MAX_RETAINED_BYTES_TOTAL`]
     /// retained bytes; nothing was written.
     TotalByteBudgetReached { would_hold: usize },
 }
 
 /// What [`ComAmazonawsS3Amazons3State::replace_object_retention`] did, so the caller
 /// answers each outcome without re-deriving it — and cannot record a retention without
-/// having gone through the byte budgets a stored object's members count against, per
-/// bucket AND service-wide. The shape [`ObjectTagWrite`] has, for the same reason: a
-/// retention is one more string kept beside an object.
+/// having gone through the byte budget a stored object's members count against. The shape
+/// [`ObjectTagWrite`] has, for the same reason: a retention is one more string kept beside
+/// an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectRetentionWrite {
     /// The addressed object version's retention is now the one that was handed in (or
@@ -372,20 +364,17 @@ pub enum ObjectRetentionWrite {
     Applied,
     /// The bucket exists but holds no such object version; nothing was written.
     NoSuchObject,
-    /// Keeping the retention would take the bucket past [`MAX_OBJECT_BYTES_PER_BUCKET`]
-    /// retained bytes; nothing was written.
-    ByteBudgetReached { would_hold: usize },
-    /// Keeping the retention would take the whole store past [`MAX_OBJECT_BYTES_TOTAL`]
+    /// Keeping the retention would take the whole store past [`MAX_RETAINED_BYTES_TOTAL`]
     /// retained bytes; nothing was written.
     TotalByteBudgetReached { would_hold: usize },
 }
 
 /// What [`ComAmazonawsS3Amazons3State::replace_object_encryption`] did, so the caller
 /// answers each outcome without re-deriving it — and cannot record an encryption
-/// configuration without having gone through the byte budgets a stored object's members
-/// count against, per bucket AND service-wide. The shape [`ObjectRetentionWrite`] has, for
-/// the same reason: an encryption configuration is a handful of caller-supplied strings
-/// kept beside an object ([`ObjectEncryption::retained_bytes`] counts them).
+/// configuration without having gone through the byte budget a stored object's members
+/// count against. The shape [`ObjectRetentionWrite`] has, for the same reason: an
+/// encryption configuration is a handful of caller-supplied strings kept beside an object
+/// ([`ObjectEncryption::retained_bytes`] counts them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectEncryptionWrite {
     /// The addressed object version's encryption configuration is now the one that was
@@ -393,11 +382,8 @@ pub enum ObjectEncryptionWrite {
     Applied,
     /// The bucket exists but holds no such object version; nothing was written.
     NoSuchObject,
-    /// Keeping the configuration would take the bucket past
-    /// [`MAX_OBJECT_BYTES_PER_BUCKET`] retained bytes; nothing was written.
-    ByteBudgetReached { would_hold: usize },
     /// Keeping the configuration would take the whole store past
-    /// [`MAX_OBJECT_BYTES_TOTAL`] retained bytes; nothing was written.
+    /// [`MAX_RETAINED_BYTES_TOTAL`] retained bytes; nothing was written.
     TotalByteBudgetReached { would_hold: usize },
 }
 
@@ -419,48 +405,41 @@ pub enum ObjectLegalHoldWrite {
 
 /// What [`ComAmazonawsS3Amazons3State::replace_object_acl`] did, so the caller answers
 /// each outcome without re-deriving it — and cannot record an ACL without having gone
-/// through the byte budgets a stored object's members count against, per bucket AND
-/// service-wide. The shape [`ObjectRetentionWrite`] has, for the same reason: an ACL is a
-/// list of caller-supplied strings kept beside an object ([`acl_grants_bytes`] measures
-/// it).
+/// through the byte budget a stored object's members count against. The shape
+/// [`ObjectRetentionWrite`] has, for the same reason: an ACL is a list of caller-supplied
+/// strings kept beside an object ([`acl_grants_bytes`] measures it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectAclWrite {
     /// The addressed object version's ACL is now the one that was handed in.
     Applied,
     /// The bucket exists but holds no such object version; nothing was written.
     NoSuchObject,
-    /// Keeping the ACL would take the bucket past [`MAX_OBJECT_BYTES_PER_BUCKET`] retained
-    /// bytes; nothing was written.
-    ByteBudgetReached { would_hold: usize },
-    /// Keeping the ACL would take the whole store past [`MAX_OBJECT_BYTES_TOTAL`] retained
-    /// bytes; nothing was written.
+    /// Keeping the ACL would take the whole store past [`MAX_RETAINED_BYTES_TOTAL`]
+    /// retained bytes; nothing was written.
     TotalByteBudgetReached { would_hold: usize },
 }
 
 /// What [`ComAmazonawsS3Amazons3State::restore_object_version`] did, so the caller answers
 /// each outcome without re-deriving it — and cannot record a restore without having gone
-/// through the byte budgets a stored object's members count against, per bucket AND
-/// service-wide. The shape [`ObjectRetentionWrite`] has, for the same reason: a restore is
-/// one more record kept beside an object.
+/// through the byte budget a stored object's members count against. The shape
+/// [`ObjectRetentionWrite`] has, for the same reason: a restore is one more record kept
+/// beside an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectRestoreWrite {
     /// The addressed object version now carries the restore that was handed in.
     Applied,
     /// The bucket exists but holds no such object version; nothing was written.
     NoSuchObject,
-    /// Keeping the restore would take the bucket past [`MAX_OBJECT_BYTES_PER_BUCKET`]
-    /// retained bytes; nothing was written.
-    ByteBudgetReached { would_hold: usize },
-    /// Keeping the restore would take the whole store past [`MAX_OBJECT_BYTES_TOTAL`]
+    /// Keeping the restore would take the whole store past [`MAX_RETAINED_BYTES_TOTAL`]
     /// retained bytes; nothing was written.
     TotalByteBudgetReached { would_hold: usize },
 }
 
 /// What [`ComAmazonawsS3Amazons3State::put_object_annotation`] did, so the caller answers
 /// each outcome without re-deriving it — and cannot record an annotation without having
-/// gone through the per-object annotation ceiling and the byte budgets a stored object's
-/// members count against, per bucket AND service-wide. The shape [`ObjectRestoreWrite`]
-/// has, for the same reason: an annotation is one more payload kept beside an object.
+/// gone through the per-object annotation ceiling and the byte budget a stored object's
+/// members count against. The shape [`ObjectRestoreWrite`] has, for the same reason: an
+/// annotation is one more payload kept beside an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnotationWrite {
     /// The addressed object version now carries the annotation that was handed in, under
@@ -474,11 +453,8 @@ pub enum AnnotationWrite {
     /// the ceiling in force ([`MAX_ANNOTATIONS_PER_OBJECT`]), so the caller reports the two
     /// counts the refusal states without re-deriving either.
     LimitReached { would_hold: usize, limit: usize },
-    /// Keeping the annotation would take the bucket past [`MAX_OBJECT_BYTES_PER_BUCKET`]
-    /// retained bytes; nothing was written.
-    ByteBudgetReached { would_hold: usize },
-    /// Keeping the annotation would take the whole store past [`MAX_OBJECT_BYTES_TOTAL`]
-    /// retained bytes; nothing was written.
+    /// Keeping the annotation would take the whole store past
+    /// [`MAX_RETAINED_BYTES_TOTAL`] retained bytes; nothing was written.
     TotalByteBudgetReached { would_hold: usize },
 }
 
@@ -640,7 +616,7 @@ pub fn annotation_name_rejection(name: &str) -> Option<AnnotationNameRejection> 
 /// NOT a fidelity claim: S3 publishes no limit on concurrent multipart uploads of a
 /// bucket, and the model bounds nothing either (`MultipartUploadId` is a plain string,
 /// `smithy_query(query="shape",shape="MultipartUploadId")`). It is the emulator's own
-/// ceiling, for the same reason as [`MAX_OBJECTS_PER_BUCKET`]: every upload this store
+/// ceiling, for the same reason as [`MAX_STORED_VERSIONS_TOTAL`]: every upload this store
 /// records lives in this process's memory, so a caller looping on
 /// `CreateMultipartUpload` must not grow it without bound. An initiation past it is
 /// refused rather than recorded.
@@ -648,8 +624,8 @@ pub const MAX_MULTIPART_UPLOADS_PER_BUCKET: usize = 1_000;
 
 /// How many in-progress multipart uploads this emulator keeps ACROSS every bucket.
 ///
-/// Same reason as [`MAX_OBJECTS_TOTAL`]: the per-bucket ceiling alone would leave the
-/// total bounded only by its product with [`MAX_BUCKETS_PER_ACCOUNT`], so this is what
+/// Same reason as [`MAX_STORED_VERSIONS_TOTAL`]: the per-bucket ceiling alone would leave
+/// the total bounded only by its product with [`MAX_BUCKETS_PER_ACCOUNT`], so this is what
 /// bounds the uploads this process holds whatever a caller does.
 pub const MAX_MULTIPART_UPLOADS_TOTAL: usize = 10_000;
 
@@ -667,7 +643,8 @@ pub const MAX_RETIRED_MULTIPART_UPLOADS_PER_BUCKET: usize = MAX_MULTIPART_UPLOAD
 
 /// What [`ComAmazonawsS3Amazons3State::create_multipart_upload`] did, so the caller
 /// answers each outcome without re-deriving it — and cannot record an upload without
-/// having gone through the key, metadata and count checks, per bucket AND service-wide.
+/// having gone through the key, metadata and count checks, per bucket AND service-wide —
+/// the counts of in-progress UPLOADS, which are what this emulator keeps in flight.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MultipartUploadCreation {
     /// The upload was recorded, and is addressed by this id from now on.
@@ -710,7 +687,9 @@ pub const MIN_MULTIPART_PART_BYTES: usize = 5 * 1024 * 1024;
 
 /// What [`ComAmazonawsS3Amazons3State::upload_part`] did, so the caller answers each
 /// outcome without re-deriving it — and cannot record a part without having gone through
-/// the byte budgets, per bucket AND service-wide.
+/// the store's byte budget. A part is bounded by nothing else: "Part size: 5 MiB to 5 GiB"
+/// is the only size rule S3 publishes about one, and `UploadPart` models no error at all
+/// (`smithy_query(query="operation",operation="UploadPart")` reports `errors: []`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PartUpload {
     /// The part was recorded against the upload. `replaced` is whether the upload already
@@ -721,11 +700,8 @@ pub enum PartUpload {
     /// The bucket has no such upload in progress under that id and key; nothing was
     /// written.
     NoSuchUpload,
-    /// Recording the part would leave the bucket holding more than
-    /// [`MAX_OBJECT_BYTES_PER_BUCKET`] bytes; nothing was written.
-    ByteBudgetReached { would_hold: usize },
     /// Recording the part would leave this emulator holding more than
-    /// [`MAX_OBJECT_BYTES_TOTAL`] bytes across every bucket; nothing was written.
+    /// [`MAX_RETAINED_BYTES_TOTAL`] bytes across every bucket; nothing was written.
     TotalByteBudgetReached { would_hold: usize },
 }
 
@@ -750,7 +726,7 @@ pub enum UploadAbort {
 
 /// What [`ComAmazonawsS3Amazons3State::complete_multipart_upload`] did, so the caller
 /// answers each outcome without re-deriving it — and cannot turn an upload into an object
-/// without having gone through the object-write ceilings, per bucket AND service-wide.
+/// without having gone through the object-write checks the store applies to every write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadCompletion {
     /// The parts became the object at the upload's key, and the upload is no longer in
@@ -1385,6 +1361,34 @@ pub use crate::ops::types::TYPE_VALUES;
 /// model-generated value list, like [`PERMISSION_VALUES`].
 pub use crate::ops::types::OBJECT_CANNED_A_C_L_VALUES;
 
+/// Every value the `BucketCannedACL` enum publishes. Re-exported from the
+/// model-generated value list, like [`OBJECT_CANNED_A_C_L_VALUES`] — the set a BUCKET's
+/// `x-amz-acl` is judged against, together with [`LOG_DELIVERY_WRITE_ACL`], which the
+/// published *Canned ACL* table lists for a bucket and the enum omits.
+pub use crate::ops::types::BUCKET_CANNED_A_C_L_VALUES;
+
+/// The canned ACL the published *Canned ACL* table lists for a BUCKET and only a bucket:
+/// "log-delivery-write — Applies to: Bucket — The LogDelivery group gets WRITE and
+/// READ_ACP permissions on the bucket" (Amazon S3 User Guide, *Canned ACL*).
+///
+/// Named here because `BucketCannedACL` does not publish it
+/// (`smithy_query(query="shape",shape="BucketCannedACL")`) while Amazon S3 accepts it on
+/// `x-amz-acl` for a bucket, and expanded by [`canned_acl_grants`] like every other
+/// bucket row of that table. It is NOT an object canned ACL, so
+/// [`object_canned_acl_grants`] does not expand it.
+pub const LOG_DELIVERY_WRITE_ACL: &str = "log-delivery-write";
+
+/// Whether `value` is a canned ACL a BUCKET may be given: one `BucketCannedACL`
+/// publishes, or [`LOG_DELIVERY_WRITE_ACL`], the bucket row of the published table the
+/// enum omits.
+///
+/// The ONE reading of that set, so the boundary that withholds an unpublished
+/// `x-amz-acl` from the codec and the handler that refuses it answer about the same
+/// values, and nothing outside it is ever stored.
+pub fn is_bucket_canned_acl(value: &str) -> bool {
+    BUCKET_CANNED_A_C_L_VALUES.contains(&value) || value == LOG_DELIVERY_WRITE_ACL
+}
+
 /// The `Grantee$Type` of a grantee named by its canonical user id — `TYPE_VALUES[1]`.
 pub const GRANTEE_CANONICAL_USER: &str = "CanonicalUser";
 
@@ -1551,18 +1555,23 @@ pub fn default_acl_grants() -> Vec<AclGrant> {
     )]
 }
 
-/// The grants a `BucketCannedACL` value stands for, or `None` for a value outside
-/// `BUCKET_CANNED_A_C_L_VALUES`.
+/// The grants a canned ACL a BUCKET may be given stands for, or `None` for a value
+/// outside [`is_bucket_canned_acl`].
 ///
 /// "Amazon S3 supports a set of predefined ACLs, known as canned ACLs. Each canned ACL has
 /// a predefined set of grantees and permissions" (`PutBucketAcl`'s own documentation); the
-/// four expansions are the bucket rows of the published *Canned ACL* table:
+/// expansions are the BUCKET rows of the published *Canned ACL* table:
 ///
 /// * `private` — owner `FULL_CONTROL`, nobody else;
 /// * `public-read` — owner `FULL_CONTROL`, `AllUsers` `READ`;
 /// * `public-read-write` — owner `FULL_CONTROL`, `AllUsers` `READ` and `WRITE`;
 /// * `authenticated-read` — owner `FULL_CONTROL`, `AuthenticatedUsers` `READ`;
 /// * `log-delivery-write` — owner `FULL_CONTROL`, `LogDelivery` `WRITE` and `READ_ACP`.
+///
+/// The last row is the one `BucketCannedACL` does not publish
+/// ([`LOG_DELIVERY_WRITE_ACL`]) and the table lists for a bucket alone: the `LogDelivery`
+/// group URI is one a grantee may name ([`PREDEFINED_GROUP_URIS`]), and it is the grant
+/// that lets server access logs land in the bucket.
 pub fn canned_acl_grants(canned: &str) -> Option<Vec<AclGrant>> {
     let owner = AclGrant::to_canonical_user(canonical_user_id(), PERMISSION_FULL_CONTROL);
     let grants = match canned {
@@ -1580,10 +1589,7 @@ pub fn canned_acl_grants(canned: &str) -> Option<Vec<AclGrant>> {
             owner,
             AclGrant::to_group(AUTHENTICATED_USERS_GROUP_URI, PERMISSION_READ),
         ],
-        // The fifth bucket row of that same table: "log-delivery-write — the LogDelivery
-        // group gets WRITE and READ_ACP permissions on the bucket", which is the ACL S3
-        // server access logging requires on a target bucket.
-        "log-delivery-write" => vec![
+        LOG_DELIVERY_WRITE_ACL => vec![
             owner,
             AclGrant::to_group(LOG_DELIVERY_GROUP_URI, PERMISSION_WRITE),
             AclGrant::to_group(LOG_DELIVERY_GROUP_URI, PERMISSION_READ_ACP),
@@ -1601,8 +1607,7 @@ pub fn canned_acl_grants(canned: &str) -> Option<Vec<AclGrant>> {
 ///
 /// * `private`, `public-read`, `public-read-write` and `authenticated-read` stand for the
 ///   same grants on an object as on a bucket, so they come from that one table rather than
-///   being restated here (`log-delivery-write` is a BUCKET-only value, which is why a
-///   value the object enum does not publish is refused);
+///   being restated here;
 /// * `bucket-owner-read` — "Object owner gets FULL_CONTROL. Bucket owner gets READ";
 /// * `bucket-owner-full-control` — "Both the object owner and the bucket owner get
 ///   FULL_CONTROL";
@@ -1909,10 +1914,15 @@ pub const MALFORMED_ACL_CODE: &str = "MalformedACLError";
 /// The code S3 answers a request that carries no body where one is required: "This happens
 /// when the user sends an empty XML document as a request. The error message is, 'Request
 /// body is empty'", HTTP 400 (same list) — what an ACL request that names no ACL at all
-/// gets, since the ACL travels either in the body or in the request headers.
+/// gets, since the ACL travels either in the body or in the request headers, and what every
+/// operation whose document the model REQUIRES answers a request that sent no body
+/// (`crate::service::REQUIRED_XML_DOCUMENT_PAYLOAD_MEMBERS`).
 pub const MISSING_REQUEST_BODY_CODE: &str = "MissingRequestBodyError";
-/// See [`MISSING_REQUEST_BODY_CODE`].
-pub const MISSING_REQUEST_BODY_MESSAGE: &str = "Request body is empty";
+/// The `<Message>` S3 sends with [`MISSING_REQUEST_BODY_CODE`], as the wire sends it: the
+/// error-responses list paraphrases the sentence in prose ("the error message is, 'Request
+/// body is empty'") and the element itself carries it capitalized this way, which is the
+/// text a client renders and a message-matching caller keys on.
+pub const MISSING_REQUEST_BODY_MESSAGE: &str = "Request Body is empty";
 
 /// The code S3 answers an attempt to set an ACL on a bucket whose Object Ownership setting
 /// is `BucketOwnerEnforced`: "AccessControlListNotSupported - The bucket does not allow
@@ -2305,18 +2315,19 @@ impl NotificationDestination {
     /// The ARN PATTERN this destination's member publishes, or `None` for a member S3
     /// publishes none for.
     ///
-    /// The `CloudFunction` of a Lambda destination is the one: a value that is an ARN and does
-    /// not satisfy [`CLOUD_FUNCTION_ARN_PATTERN`] is refused by QUOTING that pattern
-    /// ([`NotificationConfigurationRejection::DestinationArnPattern`]), which is recorded
-    /// behaviour — the S3 model puts no `@pattern` on any of the three ARN members
-    /// (`smithy_query(query="shape",shape="LambdaFunctionArn,QueueArn,TopicArn")` reports a
-    /// plain string for each). The other two answer `None` rather than a pattern of this
+    /// The `CloudFunction` of a Lambda destination and the `Topic` of an SNS one are the two: a
+    /// value that is an ARN and does not satisfy the pattern its member publishes is refused by
+    /// QUOTING that pattern ([`NotificationConfigurationRejection::DestinationArnPattern`]),
+    /// which is recorded behaviour for each — the S3 model puts no `@pattern` on any of the
+    /// three ARN members (`smithy_query(query="shape",shape="LambdaFunctionArn,QueueArn,TopicArn")`
+    /// reports a plain string for each). `Queue` answers `None` rather than a pattern of this
     /// crate's own invention: a refusal quoting a constraint has to quote the constraint the
     /// service really publishes, and a value that is no ARN of the member's service is already
     /// refused for that ([`NotificationConfigurationRejection::InvalidDestinationArn`]).
     pub fn arn_pattern(self) -> Option<&'static str> {
         match self {
-            Self::Topic | Self::Queue => None,
+            Self::Queue => None,
+            Self::Topic => Some(TOPIC_ARN_PATTERN),
             Self::LambdaFunction => Some(CLOUD_FUNCTION_ARN_PATTERN),
         }
     }
@@ -2350,15 +2361,19 @@ pub fn names_a_fifo_resource(arn: &str) -> bool {
         .is_some_and(|resource| resource.ends_with(FIFO_QUEUE_SUFFIX))
 }
 
-/// The member a FIFO destination of `destination`'s kind arrives on, or `None` for a kind that
-/// has no FIFO form at all — a Lambda function, whose name the `.fifo` suffix says nothing
-/// about.
+/// The member a FIFO destination of `destination`'s kind is refused for its KIND on, or `None`
+/// for a kind that earns no such refusal.
+///
+/// The `Queue` is the one. A FIFO TOPIC never reaches this refusal, and the reason is the
+/// pattern its member publishes ([`TOPIC_ARN_PATTERN`]): a topic name carrying the `.` of
+/// [`FIFO_QUEUE_SUFFIX`] does not satisfy it, so such a value is refused for the CONSTRAINT it
+/// failed, which is both what S3 answers and the wider statement — no ARN outside that pattern
+/// is a topic S3 publishes to, whatever its name ends in. A Lambda function has no FIFO form at
+/// all, the `.fifo` suffix saying nothing about a function's name.
 fn fifo_capable_member(destination: NotificationDestination) -> Option<&'static str> {
     match destination {
-        NotificationDestination::Queue | NotificationDestination::Topic => {
-            Some(destination.arn_member())
-        }
-        NotificationDestination::LambdaFunction => None,
+        NotificationDestination::Queue => Some(destination.arn_member()),
+        NotificationDestination::Topic | NotificationDestination::LambdaFunction => None,
     }
 }
 
@@ -2371,12 +2386,13 @@ fn fifo_capable_member(destination: NotificationDestination) -> Option<&'static 
 /// which is what makes the fix (use a standard queue or topic) readable from the refusal.
 pub fn fifo_destination_unsupported_message(destination: NotificationDestination) -> &'static str {
     match destination {
-        NotificationDestination::Topic => "FIFO SNS topics are not supported.",
         NotificationDestination::Queue => "FIFO SQS queues are not supported.",
-        // A Lambda function has no FIFO form at all, so nothing reaches this arm
-        // ([`fifo_capable_member`] answers `None` for one) — stated per variant rather than
-        // through a catch-all, so a destination kind added later has to be worded deliberately.
-        NotificationDestination::LambdaFunction => "FIFO destinations are not supported.",
+        // Neither of the other kinds reaches this refusal ([`fifo_capable_member`] answers
+        // `None` for both) — stated per variant rather than through a catch-all, so a
+        // destination kind added later has to be worded deliberately.
+        NotificationDestination::Topic | NotificationDestination::LambdaFunction => {
+            "FIFO destinations are not supported."
+        }
     }
 }
 
@@ -2702,15 +2718,16 @@ pub enum NotificationConfigurationRejection {
         /// The value that does not satisfy it, as the request spelled it.
         arn: String,
     },
-    /// A destination reference naming a FIFO resource: a queue or a topic whose name ends in
+    /// A destination reference naming a FIFO resource: a QUEUE whose name ends in
     /// [`FIFO_QUEUE_SUFFIX`] is a first-in-first-out one, and Amazon S3 publishes event
-    /// notifications to neither — so the destination names a resource of a KIND S3 cannot
+    /// notifications to none — so the destination names a resource of a KIND S3 cannot
     /// publish to, which S3 says in a sentence of its own
     /// ([`fifo_destination_unsupported_message`]) rather than in the generic
-    /// destination-validation text: the fix is to use a standard queue or topic, which no
-    /// "validation failed" sentence tells the caller.
+    /// destination-validation text: the fix is to use a standard queue, which no
+    /// "validation failed" sentence tells the caller. A FIFO TOPIC is refused for the ARN
+    /// pattern its member publishes instead ([`fifo_capable_member`] says why).
     FifoDestination {
-        /// The member the ARN arrived on (`Queue` or `Topic`).
+        /// The member the ARN arrived on (`Queue`).
         member: &'static str,
         /// Which destination kind it names, which is what the sentence states.
         destination: NotificationDestination,
@@ -2806,10 +2823,13 @@ impl NotificationConfigurationRejection {
     ///   two values the pair overlaps in;
     /// * an `Events` entry outside the published set names the `Event` and echoes the value as
     ///   sent;
-    /// * a document the key-name filter rules leave ambiguous, and a rule whose `Name` is no
-    ///   `FilterRuleName`, name the `FilterRule` — the rules being what the caller has to
-    ///   change — the second echoing the name as sent, the first naming no value, there being
-    ///   no single rule the ambiguity is in;
+    /// * a document the key-name filter rules leave ambiguous names the `FilterRule` — the
+    ///   rules being what the caller has to change — and no value, there being no single rule
+    ///   the ambiguity is in;
+    /// * a rule whose `Name` is no `FilterRuleName`, and a filter carrying two rules of one
+    ///   kind, name that MEMBER by its dotted path, `FilterRule.Name` — the member at fault
+    ///   rather than its container — the first echoing the name as sent, the second naming no
+    ///   value, there being no one name the pair is wrong in;
     /// * a destination reference that is no ARN of its service names the MEMBER it arrived on
     ///   (`Topic`, `Queue`, `CloudFunction`) and echoes the value as sent.
     ///
@@ -2824,14 +2844,14 @@ impl NotificationConfigurationRejection {
             Self::UnsupportedEvent { event, .. } => Some((EVENT_ARGUMENT, Some(event.as_str()))),
             Self::AmbiguousConfiguration => Some((FILTER_RULE_ARGUMENT, None)),
             Self::InvalidFilterRuleName { name } => {
-                Some((FILTER_RULE_ARGUMENT, Some(name.as_str())))
+                Some((FILTER_RULE_NAME_ARGUMENT, Some(name.as_str())))
             }
             Self::InvalidDestinationArn { member, arn, .. } => Some((member, Some(arn.as_str()))),
             Self::DestinationArnPattern { member, arn, .. } => {
                 Some((member, Some(arn.as_str())))
             }
             Self::FifoDestination { member, arn, .. } => Some((member, Some(arn.as_str()))),
-            Self::DuplicateFilterRuleKind { .. } => Some((FILTER_RULE_ARGUMENT, None)),
+            Self::DuplicateFilterRuleKind { .. } => Some((FILTER_RULE_NAME_ARGUMENT, None)),
             Self::DuplicateConfigurationId { id } => {
                 Some((CONFIGURATION_ID_ARGUMENT, Some(id.as_str())))
             }
@@ -2849,9 +2869,20 @@ const EVENT_ARGUMENT: &str = "Event";
 /// (`smithy_query(query="shape",shape="S3KeyFilter")` reports `FilterRules` as a list of
 /// `FilterRule`).
 ///
-/// The three refusals about those rules name it: a document the rules leave ambiguous, a rule
-/// whose `Name` is no `FilterRuleName`, and a filter carrying two rules of one kind.
+/// Named by the one refusal about those rules that is about no single member of one: a document
+/// the rules leave AMBIGUOUS, where the fault is the set of rules standing beside each other.
 const FILTER_RULE_ARGUMENT: &str = "FilterRule";
+
+/// The request field a refusal about one filter rule's `Name` is reported about: that MEMBER,
+/// written as the dotted path from the element that carries it
+/// (`smithy_query(query="shape",shape="FilterRule")` reports `Name` targeting `FilterRuleName`).
+///
+/// S3's document names the member actually at FAULT rather than its container, so a client that
+/// points the caller at the offending element names the field to change and a tool keyed on the
+/// exact argument name matches. The two refusals about a rule's name are both reported here: a
+/// `Name` that is no `FilterRuleName` value, and a second rule carrying a `Name` of a kind the
+/// filter already has.
+const FILTER_RULE_NAME_ARGUMENT: &str = "FilterRule.Name";
 
 /// The request field a refusal about a configuration's `Id` is reported about, as
 /// `NotificationId`'s own member is published.
@@ -2935,6 +2966,23 @@ pub const CLOUD_FUNCTION_ARN_PATTERN: &str = "^arn:aws[\\p{Alpha}\\-]*:lambda:[\
                                               [\\p{Digit}]{12}:function:[\\p{Alnum}\\-_]{1,64}\
                                               (:[\\p{Alnum}\\-_]+)?$";
 
+/// The ARN form a `Topic` notification destination has to be in, as the refusal of a value
+/// that is not QUOTES it (recorded behaviour: S3 answers such a value "The ARN failed to
+/// satisfy constraint: Member must satisfy regular expression pattern: <this>").
+///
+/// It says more than "an ARN of Amazon SNS" does: the account field is exactly twelve digits,
+/// and the resource is a topic NAME of at most 256 characters from the name alphabet — letters,
+/// digits, hyphens and underscores and nothing else. A `.` is outside that alphabet, so the
+/// name of a FIFO topic ("the name of a FIFO topic must end with the `.fifo` suffix",
+/// `CreateTopic`, Amazon SNS API reference) fails this constraint along with every other ARN
+/// shape outside it, which is what the refusal states.
+///
+/// Published as the pattern itself rather than as a reading of it, so the sentence a caller is
+/// told to satisfy and the judgement made on the value are the same text
+/// ([`matches_arn_pattern`] applies it).
+pub const TOPIC_ARN_PATTERN: &str = "^arn:aws[\\p{Alpha}\\-]*:sns:[\\p{Alnum}\\-]+:\
+                                     [\\p{Digit}]{12}:[\\p{Alnum}\\-_]{1,256}$";
+
 /// Every ARN pattern a destination member publishes, compiled once.
 ///
 /// A pattern is compiled on first use and kept for the process: a request path must not build
@@ -2943,7 +2991,7 @@ pub const CLOUD_FUNCTION_ARN_PATTERN: &str = "^arn:aws[\\p{Alpha}\\-]*:lambda:[\
 /// down — `tests` pins that every published pattern does compile, so that arm is unreachable.
 static COMPILED_ARN_PATTERNS: LazyLock<Vec<(&'static str, Option<::regex::Regex>)>> =
     LazyLock::new(|| {
-        [CLOUD_FUNCTION_ARN_PATTERN]
+        [CLOUD_FUNCTION_ARN_PATTERN, TOPIC_ARN_PATTERN]
             .into_iter()
             .map(|pattern| {
                 (
@@ -3142,12 +3190,13 @@ pub fn validate_notification_configuration(
             }
         }
 
-        // And a destination that is a FIFO queue or a FIFO topic, which S3 publishes to at
-        // all: the ARN is one of the right service and of the right form, and the KIND of
+        // And a destination that is a FIFO QUEUE, which S3 publishes to at all: the ARN is
+        // one of the right service and of the right form, and the KIND of
         // resource it names is one no notification can be delivered to, which is a different
         // thing from a destination that could not be validated — so it is reported here, with
         // its own sentence, before the destinations are resolved against the services that own
-        // them.
+        // them. A FIFO TOPIC never gets this far: its name fails the pattern its own member
+        // publishes, which the step above refuses it for.
         if names_a_fifo_resource(&target.arn) {
             if let Some(member) = fifo_capable_member(destination) {
                 return Err(NotificationConfigurationRejection::FifoDestination {
@@ -4538,10 +4587,28 @@ pub mod metadata_table_provisioning;
 mod notification_document;
 // One stored object version.
 mod object;
+// Which resources the actions a bucket-policy statement names can be performed on at all.
+mod policy_action_scope;
+// Whether the resources a bucket-policy statement targets are resources this service names
+// at all.
+mod policy_resource_target;
+// The schema a Block Public Access configuration document has to validate against before any
+// of it is read.
+mod public_access_block_document;
+// How a refusal of a policy document says which part of that document it is about.
+mod policy_document_detail;
+// The rendering a bucket policy is stored and reported in: S3 holds the POLICY a submitted
+// document expresses rather than the caller's bytes.
+mod policy_document;
+// Whether the values a bucket-policy statement's `Principal` element names are of a form
+// that names a principal at all.
+mod policy_principal_form;
 // The server-side encryption headers a READ of an object may not carry.
 mod read_encryption_headers;
 // The wire codes, statuses and sentences a refusal of this service carries.
 mod refusals;
+// What a submitted replication configuration has to say before S3 records it.
+mod replication_configuration;
 // The renames this store has performed, remembered by the client token that asked for them.
 mod renames;
 // One session `CreateSession` vended, and what it is scoped to.
@@ -4554,6 +4621,9 @@ mod store;
 // The customer-provided key an SSE-C write supplies, and what a read of such an object must
 // present.
 pub mod sse_customer;
+// The `Referer` the request being served states, which is the one fact about a REQUEST that
+// the decision a bucket policy is taken by may be written over.
+pub mod stated_referer;
 // Who named the tag keys one request carries, which is what decides whether a key in the
 // namespace AWS keeps for its own tags may be stored.
 mod tag_key_origin;
@@ -4575,8 +4645,15 @@ pub use metadata_table_provisioning::{
 };
 pub use notification_document::*;
 pub use object::*;
+pub use policy_action_scope::*;
+pub use policy_document::*;
+pub use policy_document_detail::*;
+pub use policy_principal_form::*;
+pub use policy_resource_target::*;
+pub use public_access_block_document::*;
 pub use read_encryption_headers::*;
 pub use refusals::*;
+pub use replication_configuration::*;
 pub use renames::*;
 pub use sessions::*;
 pub use sse_customer::{

@@ -54,14 +54,60 @@
 //! These modules add no host surface of their own: they reach the object store through the
 //! same SDK seam any guest call uses, and nothing else.
 
+mod catalog;
 mod column;
 mod context;
 mod dataset;
+mod expression;
 mod filesystem;
 mod functions;
 mod parquet;
 mod sql;
+mod statements;
 mod types;
+
+/// The module the INTERPRETER registers a Spark session's engine on, under which a program's
+/// statements are planned and run ([`SessionSql`]).
+///
+/// Named here, beside the runtime source that imports it ([`statements`]), because it is this
+/// runtime's seam rather than any one interpreter's: the embedded interpreter registers the
+/// module under this name for a run whose caller supplied an engine, exactly as it registers
+/// the rest of a guest's host surface.
+pub const HOST_MODULE: &str = "_spark_host";
+
+/// The one function on that module: the submitted statement in, what the engine answered out.
+pub const HOST_QUERY_FUNCTION: &str = "query";
+
+/// The class a statement's ANALYSIS failure is raised as — a name the catalog holds nothing
+/// under, say — which is the class Spark's own driver raises such a failure as.
+pub const ANALYSIS_FAILURE_CLASS: &str = "AnalysisException";
+
+/// The class every OTHER failure of the engine is raised as, carrying the engine's own
+/// message: the failure class a Spark driver reports a failure of the engine itself as.
+pub const ENGINE_FAILURE_CLASS: &str = "SparkException";
+
+/// Where the SQL a Spark session is asked to run is really PLANNED AND RUN: the engine the
+/// calling service holds, over its own catalog and the data behind it.
+///
+/// A Spark driver resolves the names a statement carries in the session's catalog, reads the
+/// data those tables point at and runs the statement over it — none of which the Python client
+/// does. So the service whose data plane submits the program supplies that engine, and this is
+/// the seam it is reached through: one submitted statement in, what the engine answered out,
+/// both as JSON documents, for the reason every other guest-to-host seam of this workspace
+/// carries documents rather than objects.
+///
+/// What arrives: `{"query": "<the statement>", "database": "<the session's current
+/// database>"}`.
+///
+/// What goes back, either the answer
+/// `{"columns": [{"name": "<name>", "type": "<the Spark type it holds, where the engine states
+/// one>"}], "rows": [[<value>, …]]}` — a statement that CHANGED the catalog rather than reading
+/// answers no columns and no rows — or the refusal `{"error": {"class": "<the class the driver
+/// raises it as>", "message": "<the engine's own message>"}}`.
+pub trait SessionSql: ::std::fmt::Debug + Send + Sync {
+    /// What the engine answered for the statement `document` carries.
+    fn answered(&self, document: &str) -> String;
+}
 
 /// What the environment one Spark program runs IN states about itself — the two things that
 /// are not the same for every caller of this runtime.
@@ -78,16 +124,21 @@ pub struct SparkEnvironment<'a> {
     /// Whether a write leaves the `_SUCCESS` marker object beside its part files, which is
     /// the environment's `mapreduce.fileoutputcommitter.marksuccessfuljobs` setting.
     pub marks_successful_jobs: bool,
+    /// The Spark properties the environment's own configuration SETS, which a submitted
+    /// program's configuration starts with — the `spark-defaults` of the environment, as
+    /// `spark-submit` loads them for the program it submits.
+    pub settings: &'a [(String, String)],
 }
 
 impl<'a> SparkEnvironment<'a> {
     /// An environment shipping `spark_version` whose committer leaves the success marker,
-    /// which is the Hadoop default.
+    /// which is the Hadoop default, and whose own configuration sets nothing.
     #[must_use]
     pub fn shipping(spark_version: Option<&'a str>) -> Self {
         Self {
             spark_version,
             marks_successful_jobs: true,
+            settings: &[],
         }
     }
 
@@ -99,6 +150,12 @@ impl<'a> SparkEnvironment<'a> {
             marks_successful_jobs: false,
             ..self
         }
+    }
+
+    /// The same environment, whose own configuration sets these Spark properties.
+    #[must_use]
+    pub fn setting(self, settings: &'a [(String, String)]) -> Self {
+        Self { settings, ..self }
     }
 }
 
@@ -122,7 +179,15 @@ pub fn pyspark_modules_of(environment: SparkEnvironment<'_>) -> Vec<(String, Str
     vec![
         ("pyspark/__init__.py".to_string(), PYSPARK_SOURCE.to_string()),
         ("pyspark/release.py".to_string(), release_source(environment)),
+        (
+            "pyspark/defaults.py".to_string(),
+            defaults_source(environment.settings),
+        ),
         ("pyspark/conf.py".to_string(), CONF_SOURCE.to_string()),
+        (
+            "pyspark/catalog.py".to_string(),
+            catalog::CATALOG_SOURCE.to_string(),
+        ),
         (
             "pyspark/filesystem.py".to_string(),
             filesystem::FILESYSTEM_SOURCE.to_string(),
@@ -150,7 +215,26 @@ pub fn pyspark_modules_of(environment: SparkEnvironment<'_>) -> Vec<(String, Str
             "pyspark/sql/functions.py".to_string(),
             functions::FUNCTIONS_SOURCE.to_string(),
         ),
+        (
+            "pyspark/sql/expression.py".to_string(),
+            expression::EXPRESSION_SOURCE.to_string(),
+        ),
+        (
+            "pyspark/sql/statements.py".to_string(),
+            statements_source(),
+        ),
     ]
+}
+
+/// `pyspark.sql.statements`: the client half of a session's statements, with the seam it
+/// reaches the engine through written into it — so the module imports the module the
+/// interpreter really registers ([`HOST_MODULE`]) rather than a name spelled twice.
+fn statements_source() -> String {
+    statements::STATEMENTS_SOURCE
+        .replace("@@HOST_MODULE@@", HOST_MODULE)
+        .replace("@@HOST_FUNCTION@@", HOST_QUERY_FUNCTION)
+        .replace("@@ANALYSIS_CLASS@@", ANALYSIS_FAILURE_CLASS)
+        .replace("@@ENGINE_CLASS@@", ENGINE_FAILURE_CLASS)
 }
 
 /// `pyspark.release`: what this ENVIRONMENT states about itself — the version of Spark it
@@ -215,6 +299,35 @@ fn parquet_writer(spark_version: Option<&str>) -> Option<String> {
 const RELEASE_SOURCE: &str = r#""""The Spark this environment's release ships, as its program is told it."""
 "#;
 
+/// `pyspark.defaults`: the Spark properties the ENVIRONMENT's own configuration sets, which
+/// are the defaults a submitted program's configuration starts with.
+///
+/// `spark-submit` loads the environment's `spark-defaults` and hands them to the application
+/// it submits, so a property the environment sets is one the program reads back off its own
+/// configuration — and one every part of this runtime that is governed by a property reads
+/// ([`sql`]). Rendered through the JSON encoder, so a name or a value reaches the module as
+/// the literal it is whatever it holds.
+fn defaults_source(settings: &[(String, String)]) -> String {
+    let mut rendered = String::from(DEFAULTS_SOURCE);
+    rendered.push_str("SETTINGS = {\n");
+    for (name, value) in settings {
+        rendered.push_str(&format!(
+            "    {}: {},\n",
+            ::serde_json::Value::String(name.clone()),
+            ::serde_json::Value::String(value.clone())
+        ));
+    }
+    rendered.push_str("}\n");
+    rendered
+}
+
+/// The doc comment [`defaults_source`] builds `pyspark/defaults.py` from.
+const DEFAULTS_SOURCE: &str = r#""""The Spark properties this environment's own configuration sets."""
+
+# The properties `spark-submit` loaded out of the environment's own configuration, which are
+# the defaults a submitted program's `SparkConf` starts with.
+"#;
+
 /// `pyspark`: the names a program imports from the package itself.
 const PYSPARK_SOURCE: &str = r#"
 """The `pyspark` package, as this emulator supplies it to a submitted program."""
@@ -231,12 +344,19 @@ __all__ = ["SparkConf", "SparkContext", "RDD"]
 const CONF_SOURCE: &str = r#"
 """The configuration of one Spark application."""
 
+# The properties the ENVIRONMENT the program runs in sets, which a configuration that loads
+# the defaults starts with ([`pyspark.defaults`]).
+from pyspark.defaults import SETTINGS as _ENVIRONMENT_SETTINGS
+
 
 class SparkConf(object):
     """The key/value configuration `SparkConf` holds, as set and read back."""
 
     def __init__(self, loadDefaults=True, _jvm=None, _jconf=None):
-        self._settings = {}
+        # "if loadDefaults is true, also load values from the environment": the properties
+        # the environment's own configuration sets are what the program then reads back,
+        # and a setting of its own takes precedence over them.
+        self._settings = dict(_ENVIRONMENT_SETTINGS) if loadDefaults else {}
 
     def set(self, key, value):
         self._settings[str(key)] = str(value)
@@ -272,6 +392,26 @@ class SparkConf(object):
 
     def toDebugString(self):
         return "\n".join("%s=%s" % (key, value) for key, value in self.getAll())
+
+
+def active_setting(key, defaultValue=None):
+    """What the configuration of the application that is RUNNING holds for `key`.
+
+    A Spark property governs the engine wherever the engine reads it, and what it holds for
+    one run is the configuration the application's context was started with plus whatever the
+    program has set on it since. An application that has started no context is configured by
+    the environment alone, which is what a program reads before it starts one.
+
+    The context is imported HERE and not at module scope, the way every other seam of this
+    runtime is reached: the context is built ON this configuration, so the module it lives in
+    imports this one.
+    """
+    from pyspark.context import SparkContext
+
+    held = SparkContext._active
+    if held is None or held._stopped:
+        return _ENVIRONMENT_SETTINGS.get(str(key), defaultValue)
+    return held.getConf().get(key, defaultValue)
 "#;
 
 /// The module every service of this workspace RUNS a submitted Spark program FROM, and the
@@ -285,6 +425,15 @@ pub const SUBMITTED_PROGRAM_MODULE: &str = "__spark_submit_program";
 
 /// See [`SUBMITTED_PROGRAM_MODULE`].
 pub const SUBMITTED_PROGRAM_FUNCTION: &str = "run";
+
+/// The member a run's event carries to say the program is a CELL of a live session rather
+/// than a standalone submit: the engine of such a session is already started, so the session
+/// is bound for the program as `spark` and its context as `sc` before the first line runs.
+///
+/// Named here because the entry module below reads it: a caller that runs a program inside a
+/// session it already started sets it, and a caller that submits a standalone program leaves
+/// it out — such a program starts its own session, which is what `getOrCreate` is for.
+pub const SESSION_BOUND_EVENT_MEMBER: &str = "sessionBound";
 
 /// The handler the interpreter resolves for it: `<module>.<function>`.
 #[must_use]
@@ -300,11 +449,18 @@ pub fn submitted_program_handler() -> String {
 /// Spark the environment the program runs in ships, as [`pyspark_modules`] states it.
 #[must_use]
 pub fn submitted_program_modules(spark_version: Option<&str>) -> Vec<(String, String)> {
+    submitted_program_modules_of(SparkEnvironment::shipping(spark_version))
+}
+
+/// The same modules, for an environment that states what [`SparkEnvironment`] carries — the
+/// Spark release it ships and the properties its own configuration sets.
+#[must_use]
+pub fn submitted_program_modules_of(environment: SparkEnvironment<'_>) -> Vec<(String, String)> {
     ::std::iter::once((
         format!("{SUBMITTED_PROGRAM_MODULE}.py"),
         SUBMITTED_PROGRAM_SOURCE.to_string(),
     ))
-    .chain(pyspark_modules(spark_version))
+    .chain(pyspark_modules_of(environment))
     .collect()
 }
 
@@ -324,6 +480,11 @@ pub fn submitted_program_source() -> &'static str {
 /// traceback on standard error. What each keeps is bounded by the `streamCharacters` the
 /// calling service passes in the run's event, so a chatty program cannot grow the answer
 /// without limit.
+///
+/// A run whose event says it is a CELL of a live session ([`SESSION_BOUND_EVENT_MEMBER`])
+/// finds that session already bound, as an interactive engine leaves it: `spark` for the
+/// session and `sc` for its context. A standalone submit binds neither, because its program
+/// starts its own.
 ///
 /// Reporting rather than raising is how the run's outcome reaches the calling service: the
 /// engine's own bounds are unaffected, because a run whose budget was spent is reported as
@@ -381,6 +542,17 @@ def run(event, context):
         # by the arguments the submit passed it, which is what spark-submit hands it.
         sys.argv = [event["path"]] + list(event["arguments"])
         globals_of_main = {"__name__": "__main__", "__file__": event["path"]}
+        # A cell of a LIVE session finds the session's engine already started: an interactive
+        # runtime starts the session before it takes the first submission and leaves it bound
+        # as `spark`, with its context as `sc`. A standalone submit binds neither — its
+        # program starts its own session — so the two are bound only for a run that says it
+        # is a session's.
+        if event.get("sessionBound"):
+            from pyspark.sql import SparkSession
+
+            bound = SparkSession.builder.getOrCreate()
+            globals_of_main["spark"] = bound
+            globals_of_main["sc"] = bound.sparkContext
         exec(compile(event["source"], event["path"], "exec"), globals_of_main)
     except SystemExit as ended:
         # sys.exit() is how a program names the status it exits with: no argument and None are
@@ -495,6 +667,23 @@ mod tests {
                      {release:?}"
                 );
             }
+        }
+    }
+
+    /// The entry module reads the SAME event member the caller sets to say its program is a
+    /// cell of a live session, and binds both names such a cell finds bound.
+    #[test]
+    fn the_entry_module_binds_the_session_the_event_member_names() {
+        for held in [
+            format!("event.get(\"{SESSION_BOUND_EVENT_MEMBER}\")"),
+            "globals_of_main[\"spark\"]".to_string(),
+            "globals_of_main[\"sc\"]".to_string(),
+        ] {
+            assert!(
+                submitted_program_source().contains(&held),
+                "case {held:?}: the entry module must carry it, got {:?}",
+                submitted_program_source()
+            );
         }
     }
 }

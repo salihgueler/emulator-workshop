@@ -10,12 +10,21 @@
 //! action the call performs and the resource it acts on, so a refusal of one reads exactly
 //! like a refusal of the other.
 //!
-//! A call AppSync SIGNS and sends to an AWS API instead ([`super::http_endpoint`]) asks that
-//! question of nobody here: it is made AS a session of the role ([`super::role_session`]) and
-//! the service it reaches decides it, so what this module contributes there is the SESSION
-//! these two readings name ([`assumed_role_principal`], [`ROLE_SESSION_NAME`]).
+//! A call AppSync SIGNS and sends to an AWS API instead ([`super::http_endpoint`]) asks the
+//! PERMISSIONS question of nobody here: it is made AS a session of the role
+//! ([`super::role_session`]) and the service it reaches decides it, so what this module
+//! contributes there is the ASSUME ([`unassumable`]) and the SESSION these readings name
+//! ([`assumed_role_principal`], [`ROLE_SESSION_NAME`]).
 //!
 //! Nothing here writes: it asks IAM what it holds about the role and states a sentence.
+//!
+//! TWO readings of one IAM decision live here, in the order a real call takes them: whether
+//! AppSync may TAKE THE ROLE ON at all ([`unassumable`], the role's own trust policy), and what
+//! the permissions in force on it then allow ([`withheld`]). A call the first of them withholds
+//! is never made, so the second is never reached — there is no session to weigh it on. The
+//! assume is the one reading EVERY data-source type AppSync reaches by taking the role on shares,
+//! the SIGNED call ([`super::http_endpoint`]) and the Lambda invocation among them, since a role
+//! that cannot be taken on vends no session to make any of those calls with.
 
 use super::PlaneContext;
 
@@ -23,57 +32,121 @@ use super::PlaneContext;
 /// source's role do not allow `action` on `resource`, or `None` when nothing is known against
 /// it.
 ///
-/// Which answer counts is `::service_common::iam_role`'s own rule: a role that STATES
-/// identity-based policies is the authority on what it may do, so it has to be ALLOWED the
-/// call; a role IAM holds no policy for says nothing about the action — a data source's
-/// service role is routinely provisioned out of band — so only a statement that DENIES it
-/// holds the call back. Everything that is not an answer (no IAM to ask, a value naming no
-/// role of this account, a failed hop) withholds nothing.
+/// Which answer counts is WHETHER IAM HOLDS THE ROLE: a role this account's IAM holds is the
+/// authority on what may be done under it, so the call has to be ALLOWED by its policies and
+/// an implicit deny — a policy set that allows the action nowhere, an empty set included —
+/// refuses it; a role IAM holds nothing under says nothing about the action, since a data
+/// source's service role is routinely provisioned out of band, so only a statement that
+/// DENIES it holds the call back. That is the same reading the invocation of an `AWS_LAMBDA`
+/// data source's function takes of its own service role ([`super::lambda::role_refusal`]),
+/// which reads those documents out of the store instead of asking for them, so one role is
+/// judged alike whichever data source names it.
+///
+/// Everything that is not an answer (no IAM to ask, a value naming no role of this account, a
+/// failed hop) withholds nothing.
 pub async fn withheld(
     context: &PlaneContext,
     role_arn: &str,
     action: &str,
     resource: &str,
 ) -> Option<String> {
-    let states_permissions = ::service_common::iam_role::role_states_permissions_through(
+    let decision = ::service_common::iam_role::role_action_decision_through(
         &context.callback,
         &context.region,
         role_arn,
+        action,
+        resource,
+        &[],
     )
-    .await;
-    let withheld = if states_permissions {
-        ::service_common::iam_role::role_withholds_action_through(
-            &context.callback,
-            &context.region,
-            role_arn,
-            action,
-            resource,
-        )
-        .await
-    } else {
-        ::service_common::iam_role::role_denies_action_through(
-            &context.callback,
-            &context.region,
-            role_arn,
-            action,
-            resource,
-        )
-        .await
-    };
-    withheld.then(|| {
-        let reason = if states_permissions {
-            ::service_common::iam_authorization::no_identity_policy_allows(action)
-        } else {
+    .await?;
+    let reason = match decision {
+        ::service_common::iam_authorization::Decision::Allowed => return None,
+        ::service_common::iam_authorization::Decision::Denied => {
             ::service_common::iam_authorization::IDENTITY_POLICY_EXPLICIT_DENY.to_string()
-        };
+        }
+        // Nothing in force states this call, which is an answer about the role only where IAM
+        // holds the role whose policies were weighed.
+        ::service_common::iam_authorization::Decision::NotStated => {
+            if !::service_common::iam_role::role_is_held_through(
+                &context.callback,
+                &context.region,
+                role_arn,
+            )
+            .await
+            {
+                return None;
+            }
+            ::service_common::iam_authorization::no_identity_policy_allows(action)
+        }
+    };
+    Some(
         ::service_common::iam_authorization::not_authorized_by_identity_policy(
             &assumed_role_principal(role_arn),
             action,
             resource,
             &reason,
-        )
-    })
+        ),
+    )
 }
+
+/// The service principal AppSync takes a data source's service role ON as: "the system assumes
+/// this role when accessing the data source" (`DataSource$serviceRoleArn`), and the system that
+/// assumes it is this service, which IAM names by its own principal. A trust policy names this
+/// value to let AppSync act under the role.
+pub const SERVICE_PRINCIPAL: &str = "appsync.amazonaws.com";
+
+/// The sentence AWS refuses a data-source call with when the role the data source names cannot
+/// be TAKEN ON by AppSync at all, or `None` when nothing is known against the assume.
+///
+/// A role is reached through an assume: AppSync acts under a data source's service role only
+/// where that role's own trust policy grants [`SERVICE_PRINCIPAL`] the assume
+/// ([`::service_common::iam_trust_policy::ASSUME_ROLE_ACTION`]), so an assume the trust policy
+/// withholds is a call that is never made — before anything the role's own permissions say
+/// about it, since there is no session to weigh them on. That is the resource-based half of one
+/// IAM decision, read through the tree's one reading of a stored trust document
+/// ([`::service_common::iam_role::held_role_is_unassumable_by_every_through`]), so a trust
+/// policy written here is read exactly as every other service reads one.
+///
+/// Which answer counts is the same one [`withheld`] takes of the permissions: a role this
+/// account's IAM HOLDS is the authority on who may take it on, so its stored document decides;
+/// everything that is not such an answer withholds nothing (no IAM to ask, a value naming no
+/// role of this account, a role IAM holds nothing under — a service role is routinely
+/// provisioned out of band — or a failed hop).
+pub async fn unassumable(context: &PlaneContext, role_arn: &str) -> Option<String> {
+    let role_arn = role_arn.trim();
+    if role_arn.is_empty() {
+        return None;
+    }
+    ::service_common::iam_role::held_role_is_unassumable_by_every_through(
+        &context.callback,
+        &context.region,
+        role_arn,
+        &[SERVICE_PRINCIPAL],
+    )
+    .await
+    .then(|| assume_refusal(role_arn))
+}
+
+/// The `errorType` a step reports for a call AppSync could not TAKE THE ROLE ON for: the
+/// refusal is AppSync's OWN — no call was made, so no called service classified it — and
+/// `Unauthorized` is the class AppSync words a request it is not authorized to make with.
+/// Stated here, beside the rule every calling data source shares, so two of them cannot report
+/// one refusal differently.
+pub const UNAUTHORIZED_ERROR_TYPE: &str = "Unauthorized";
+
+/// The sentence a step whose data source's role AppSync could not take on is refused with.
+///
+/// AppSync words this failure as ITS OWN rather than as the token service's authorization
+/// sentence: the client made no `sts:AssumeRole` call, AppSync did, so what the field is told is
+/// that the role could not be assumed. The one variable part is the role, named exactly as the
+/// data source's own record configured it.
+fn assume_refusal(role_arn: &str) -> String {
+    format!("{UNABLE_TO_ASSUME_ROLE} {role_arn}")
+}
+
+/// The fixed text of that sentence, stated once so every data-source type words the refusal
+/// alike.
+const UNABLE_TO_ASSUME_ROLE: &str = "Unable to assume role";
 
 /// The principal AppSync makes such a call as: a SESSION of the role the data source names
 /// (`arn:<partition>:sts::<account>:assumed-role/<role name>/<session name>`), which is the

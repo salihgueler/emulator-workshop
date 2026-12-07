@@ -64,12 +64,17 @@ fn ran(source: &str, event: &str) -> Finished {
                 invoked_function_arn: "arn:aws:lambda:us-west-2:000000000000:function:probe",
                 client_context: None,
                 tenant_id: None,
+                // These runs report on the host surface, so they are the runs of no caller's
+                // credential and carry no Cognito identity.
+                cognito_identity: None,
                 budget: budget(),
                 // These runs are the interpreter's own surface: no emulator stands behind
                 // them, so there is no SDK seam either.
                 aws: None,
                 // Nor a durable execution: nothing here is the run of one.
                 durable: None,
+                // Nor a mounted file system: what these runs read is the environment's own.
+                file_systems: &[],
             })
         })
         .expect("a run thread")
@@ -317,6 +322,7 @@ const OFFERED_MODULES: &[&str] = &[
     "base64",
     "binascii",
     "bisect",
+    "bz2",
     "calendar",
     "cmath",
     "codecs",
@@ -358,6 +364,7 @@ const OFFERED_MODULES: &[&str] = &[
     "keyword",
     "linecache",
     "logging",
+    "lzma",
     "math",
     "mimetypes",
     "netrc",

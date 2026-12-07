@@ -13,12 +13,14 @@
 //! ([`super::bootstrap`]), so a file is reachable through an import and through a filesystem
 //! call because it is ONE held entry either way.
 //!
-//! It is not a host seam and holds no host call:
+//! It is not a host seam for the FILESYSTEM of the host: nothing here opens a host path.
 //!
 //! * the entries are the ones the HOST already read out of the archives this emulator holds
-//!   ([`super::package`]) and handed to the run, so a file this answers for is one the
-//!   function's own package or one of its layers really carries, and one it does not carry
-//!   reads as absent (`ENOENT`);
+//!   ([`super::package`]), so a file this answers for is one the function's own package or one
+//!   of its layers really carries, and one it does not carry reads as absent (`ENOENT`). The
+//!   files of the function's own mounts are HELD by the host and read one at a time
+//!   ([`super::python::MountedFiles`]), which is what makes a mount behave like one: a `stat`
+//!   is the file's size, and only a read of a file is memory the run holds;
 //! * the calls go on `os`, which is the module a handler reads its filesystem through. The
 //!   `posix` module `os` is built on is left exactly as the host narrowed it
 //!   ([`super::host_posix`], `super::python`'s `narrow_posix`): every call on it still refuses,
@@ -35,10 +37,19 @@
 //!   no host path is opened for a read either, because a file's bytes are the text the archive
 //!   carried.
 //!
-//! The readings a file reports are the mount's own: a read-only mode, the ids a function's
-//! files are owned by and the instant the mounts became visible, which is the same reading the
-//! node runtime of this crate reports for its own read-only mounts
-//! (`super::node::core_modules`'s `fs`).
+//! The readings a file reports are the mount's own: the permissions the service materialised
+//! the content with (`_MOUNT_FILE_MODE` below), the ids a function's files are owned by and the
+//! instant the mounts became visible, which is the same reading the node runtime of this crate
+//! reports for its own read-only mounts (`super::node::core_modules`'s `fs`).
+//!
+//! The permissions are the SERVICE's and not the archive's: the content an archive is unpacked
+//! into the environment from is materialised with permissions the runtime sets — every regular
+//! file and every directory of it readable and executable by the user a function runs as, and
+//! writable by that user — whatever mode the archive's own entry recorded for it. That is what
+//! makes a file shipped with restrictive bits (a script a build wrote under a tight mask, a
+//! bundled tool) readable and directly executable inside the environment. The mount being
+//! read-only is a different thing from the mode: a write under one answers `EROFS` rather than
+//! a permission refusal, exactly as it does on a managed runtime.
 
 /// The Python source of the filesystem, which is the FIRST section of the runtime source: it
 /// is evaluated in the runtime's own scope, before the part of that source which installs the
@@ -62,7 +73,9 @@ import errno
 import io
 import os
 
-# Every FILE the mounts hold: its absolute path, to the text the archive carried.
+# Every FILE the mounts hold: its absolute path, to what the mount itself holds for it — the
+# text or the bytes the archive carried, or `None` for an entry the HOST holds and answers on
+# demand ([_mount_held]).
 _MOUNT_FILES = {}
 # Every DIRECTORY they hold: the directories of those files, the roots the mounts are at and
 # the directories those roots are under.
@@ -84,13 +97,22 @@ _MOUNT_DESCRIPTORS = {}
 # The next descriptor number handed out, above the three a process starts with.
 _MOUNT_NEXT_DESCRIPTOR = [3]
 
-# The mode a file and a directory of a read-only mount report: the file type, then read and
-# execute for everyone and write for nobody, because nothing under these roots can be written.
-_MOUNT_FILE_MODE = 0o100555
-_MOUNT_DIRECTORY_MODE = 0o040555
-# The type bits of a mode, and the type a directory is.
+# The permissions the content extracted into this environment was MATERIALISED with: read,
+# write and execute for the user a function runs as, read and execute for everyone else. They
+# are the runtime's and not the archive's — an entry stored executable for everyone, one stored
+# with the mode a build leaves under the usual mask, one stored readable only by its owner and
+# one stored with no permission bit at all are materialised alike — which is what makes a file
+# a package ships under a restrictive mask readable and runnable here. A write is refused all
+# the same, by the mount being read-only and not by these bits.
+_MOUNT_MATERIALISED_PERMISSIONS = 0o755
+# The type bits of a mode, and the type a directory and a regular file are.
 _MOUNT_TYPE_MASK = 0o170000
 _MOUNT_DIRECTORY_TYPE = 0o040000
+_MOUNT_REGULAR_TYPE = 0o100000
+# What a file and a directory of a mount therefore report: what the entry IS, and the
+# permissions above.
+_MOUNT_FILE_MODE = _MOUNT_REGULAR_TYPE | _MOUNT_MATERIALISED_PERMISSIONS
+_MOUNT_DIRECTORY_MODE = _MOUNT_DIRECTORY_TYPE | _MOUNT_MATERIALISED_PERMISSIONS
 # Who a function's own files belong to, and the block size a filesystem reports.
 _MOUNT_UID = 993
 _MOUNT_GID = 990
@@ -185,22 +207,48 @@ def _mount_governs(resolved):
     return False
 
 
+def _mount_held(resolved):
+    """What the file at `resolved` holds: the text or the bytes the archive carried, and `None`
+    when the mounts hold no such file.
+
+    An entry of the function's OWN mounts — its deployment package, its layers — is held by the
+    HOST rather than copied into this environment (`_lambda_host.mount`): the mount holds its
+    path and the content is answered when something really reads it, so extracting a mount
+    costs this run nothing and only a READ of a file is memory the function holds. The
+    runtime's own modules are text of this environment and are held here.
+    """
+    held = _MOUNT_FILES.get(resolved)
+    if held is None:
+        return _host.mount(resolved)
+    return held
+
+
 def _mount_bytes(resolved):
     """The bytes the file at `resolved` holds.
 
     An entry the archive carried as TEXT is those characters encoded; one it carried as bytes
     that are no text at all is held as the bytes themselves, which are the file.
     """
-    held = _MOUNT_FILES[resolved]
+    held = _mount_held(resolved)
+    if held is None:
+        raise _mount_absent(resolved)
     if isinstance(held, bytes):
         return held
     return held.encode("utf-8")
 
 
 def _mount_size(resolved):
-    """How many bytes the file at `resolved` is, kept once it has been asked for."""
+    """How many bytes the file at `resolved` is, kept once it has been asked for.
+
+    A file the HOST holds is asked for its SIZE and not for its content: how large a file of a
+    mount is, is known from the mount, so a `stat` of a large file a layer ships reports the
+    size that layer really carries without the run holding any of it.
+    """
     if resolved not in _MOUNT_SIZES:
-        _MOUNT_SIZES[resolved] = len(_mount_bytes(resolved))
+        if _MOUNT_FILES.get(resolved) is None:
+            _MOUNT_SIZES[resolved] = _host.mount_size(resolved)
+        else:
+            _MOUNT_SIZES[resolved] = len(_mount_bytes(resolved))
     return _MOUNT_SIZES[resolved]
 
 
@@ -211,7 +259,7 @@ def _mount_text(resolved):
     How the runtime's own path processing reads a file of a mount (a path-configuration file
     of a layer's site directory), rather than going through the calls below.
     """
-    held = _MOUNT_FILES.get(resolved)
+    held = _mount_held(resolved)
     if isinstance(held, bytes):
         return None
     return held

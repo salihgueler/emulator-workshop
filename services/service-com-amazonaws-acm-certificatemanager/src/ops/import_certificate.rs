@@ -460,6 +460,10 @@ struct ImportedCertificate {
     /// issued and signed the certificate" (`CertificateDetail$Issuer` doc), as
     /// [`issuer_common_name`] reads it out of the certificate's issuer field.
     issuer: String,
+    /// The issuing authority's WHOLE distinguished name, as [`distinguished_name`] writes
+    /// the certificate's issuer field — the name the subject's own is compared with to say
+    /// whether an authority other than the subject itself issued this certificate.
+    issuer_distinguished_name: String,
     /// The X.509 serial number, rendered as ACM reports a serial
     /// (`crate::state::serial_number`).
     serial: String,
@@ -512,6 +516,7 @@ impl ImportedCertificate {
             key_algorithm: self.key_algorithm,
             subject: Some(self.subject),
             issuer: Some(self.issuer),
+            issuer_distinguished_name: Some(self.issuer_distinguished_name),
             signature_algorithm: self.signature_algorithm,
             // The client generated this key pair and sent the private key with the
             // certificate.
@@ -548,7 +553,16 @@ impl ImportedCertificate {
             // into the store.
             certificate_body: Some(self.body),
             certificate_chain: self.chain,
+            // ACM minted no key pair for an imported certificate: the key is the client's
+            // own, held for the service that PRESENTS the certificate in the shared
+            // material directory rather than on this record.
+            private_key: None,
             tags,
+            // An imported certificate is not one ACM issued from an Amazon N2 root
+            // hierarchy, so neither member that "exists only for Amazon N2
+            // certificates" applies to it.
+            root_hierarchy_type: None,
+            certificate_usage: None,
         }
     }
 }
@@ -568,16 +582,14 @@ impl ImportedCertificate {
 /// its own encoding ([`certificate_chain`]) and nothing else. Nothing here verifies a
 /// signature: no key of the issuing authority is reachable from this service.
 ///
-/// The validity WINDOW is one of those guidelines — "the current time must be between
-/// the Not Before and Not After certificate fields" — so a certificate whose window is
-/// not open at the instant the call is served is refused under the sentence naming which
-/// side of it the material fell on ([`certificate_expired`],
-/// [`certificate_not_yet_valid`]). The comparison is against the instant this request is
-/// answered at because that is what the guideline is about: an import is admissible
-/// while the certificate it carries is usable and no longer once it is not, exactly as a
-/// certificate's own expiry moves a stored record out of `ISSUED`. The bounds are also
-/// read out of the certificate and REPORTED on the record (`NotBefore`, `NotAfter`),
-/// which is where a client reads the window of an admitted certificate.
+/// The validity WINDOW is the one admissibility rule read against the CLOCK: "the current
+/// time must be between the Not Before and Not After certificate fields"
+/// (`ImportCertificate`'s own guidelines), so material whose window has not opened
+/// ([`certificate_not_yet_valid`]) and material whose window has closed
+/// ([`certificate_expired`]) are both refused, each in the service's own words for that
+/// side of the bound. An admitted certificate's bounds are also read out of its DER and
+/// REPORTED on the record (`NotBefore`, `NotAfter`), which is where a client reads the
+/// window of a certificate it imported and judges how much of it is left.
 ///
 /// Every refusal here is a defect of the MATERIAL the request carries rather than of a
 /// parameter naming what to operate on, so each is the modelled constraint failure for
@@ -646,6 +658,7 @@ fn imported_certificate(
         subject_alternative_names: names,
         subject: distinguished_name(&tbs.subject),
         issuer: issuer_common_name(&tbs.issuer),
+        issuer_distinguished_name: distinguished_name(&tbs.issuer),
         serial: crate::state::serial_number(tbs.serial_number.as_bytes()),
         key_algorithm: public_key.key_algorithm,
         signature_algorithm: signature_algorithm(&certificate.signature_algorithm.oid),
@@ -676,11 +689,11 @@ const PEM_BEGIN: &str = "-----BEGIN ";
 ///   private key, and certificate chain must be PEM-encoded") of certificates, a
 ///   well-formed PEM of any other type being a different object rather than a damaged
 ///   chain;
-/// * every certificate it carries has to be inside its own validity window at the
-///   instant the call is served, which is the same guideline the imported certificate is
-///   held to ("the current time must be between the Not Before and Not After certificate
-///   fields") — a chain of trust whose authority is no longer usable is one no client
-///   could verify the leaf against.
+/// * no certificate it carries may be outside its validity window at the instant of the
+///   call, the one window reading the imported certificate itself is held to
+///   ([`imported_certificate`]): an authority that is not usable then is one no client
+///   could verify the leaf against. Which SIDE of the window the member fell on is what
+///   the sentence names, as it is for the certificate being imported.
 ///
 /// The refusal is the modelled constraint failure for supplied input, under the sentence
 /// that names what the body is not.
@@ -723,7 +736,7 @@ fn certificate_chain(
 enum Validity {
     /// Before `Not Before`: the window has not opened yet.
     NotYetOpen,
-    /// Inside the window, which is the one state an import is admitted in.
+    /// Inside the window: the one state an import is admitted in.
     Open,
     /// After `Not After`: the window has closed.
     Closed,
@@ -746,18 +759,10 @@ fn validity_at(
     }
 }
 
-/// The refusal for a `Certificate` whose own validity window has CLOSED. Fixed text, as
-/// recorded against the service: nothing of the request is interpolated, and the sentence
-/// alone is what tells this defect of the material apart from the others.
-fn certificate_expired() -> ImportCertificateError {
-    validation_exception(
-        "The certificate is expired. You can Import a certificate only during its \
-         validity period.",
-    )
-}
-
-/// The refusal for a `Certificate` whose own validity window has NOT OPENED yet — the
-/// other side of the same guideline, under its own sentence.
+/// The refusal for a `Certificate` whose own validity window has NOT OPENED yet: one of
+/// the two sides of the window an import is refused on. Fixed text, as recorded against
+/// the service: nothing of the request is interpolated, and the sentence alone is what
+/// tells this defect of the material apart from the others.
 fn certificate_not_yet_valid() -> ImportCertificateError {
     validation_exception(
         "The certificate is not valid yet. You can Import a certificate only during its \
@@ -765,22 +770,31 @@ fn certificate_not_yet_valid() -> ImportCertificateError {
     )
 }
 
-/// The refusal for a `CertificateChain` carrying a certificate whose validity window has
-/// CLOSED. Fixed text, as recorded against the service: the sentence names the chain
-/// rather than the certificate being imported, and no member of it is identified.
-fn chain_certificate_expired() -> ImportCertificateError {
+/// The refusal for a `Certificate` whose own validity window has CLOSED: the other side
+/// of the same bound, in the service's own words for it. Fixed text for the same reason.
+fn certificate_expired() -> ImportCertificateError {
     validation_exception(
-        "A certificate in the chain is expired. You can Import a certificate only during \
-         its validity period.",
+        "The certificate is expired. You can Import a certificate only during its validity \
+         period.",
     )
 }
 
 /// The refusal for a `CertificateChain` carrying a certificate whose validity window has
-/// NOT OPENED yet — the other side of the same guideline, under its own sentence.
+/// NOT OPENED yet. Fixed text, as recorded against the service: the sentence names the
+/// chain rather than the certificate being imported, and no member of it is identified.
 fn chain_certificate_not_yet_valid() -> ImportCertificateError {
     validation_exception(
         "A certificate in the chain is not valid yet. You can Import a certificate only \
          during its validity period.",
+    )
+}
+
+/// The refusal for a `CertificateChain` carrying a certificate whose validity window has
+/// CLOSED, which names the chain the same way.
+fn chain_certificate_expired() -> ImportCertificateError {
+    validation_exception(
+        "A certificate in the chain is expired. You can Import a certificate only during \
+         its validity period.",
     )
 }
 

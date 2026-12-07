@@ -49,6 +49,18 @@ pub const ASSOCIATION_STATUS_ASSOCIATING: &str = "associating";
 /// [`ComAmazonawsEc2Amazonec2State::materialize_due_transitions`]).
 pub const ASSOCIATION_STATUS_ASSOCIATED: &str = "associated";
 
+/// "disassociating" — the state a target network association moves to when it is
+/// disassociated (`AssociationStatusCode`), which `DisassociateClientVpnTargetNetwork`
+/// answers with.
+pub const ASSOCIATION_STATUS_DISASSOCIATING: &str = "disassociating";
+
+/// "disassociated" — the terminal state the clock owes a `disassociating` target network
+/// association ([`TRANSITION_DELAY`] later, through
+/// [`ComAmazonawsEc2Amazonec2State::materialize_due_transitions`]). Reaching it is what takes
+/// the association out of the store: the network is no longer a target network of the
+/// endpoint, so nothing is left for a later describe to report.
+pub const ASSOCIATION_STATUS_DISASSOCIATED: &str = "disassociated";
+
 /// "pending-associate" — "The Client VPN endpoint has been created but no target networks
 /// have been associated" (`ClientVpnEndpointStatusCode`), where an endpoint sits until one
 /// is.
@@ -70,6 +82,15 @@ pub const CLIENT_VPN_ENDPOINT_STATUS_DELETING: &str = "deleting";
 /// declares it, so an endpoint that has been taken down is still REPORTED in it rather than
 /// disappearing from the store.
 pub const CLIENT_VPN_ENDPOINT_STATUS_DELETED: &str = "deleted";
+
+/// `InvalidClientVpnAssociationIdNotFound` (HTTP 400): the request named a target network
+/// association id the Client VPN endpoint holds no association for, which is the code AWS's
+/// EC2 error catalogue documents for a Client VPN association id it cannot resolve — spelled
+/// without a dotted suffix, as [`INVALID_CLIENT_VPN_ENDPOINT_AUTHORIZATION_RULE_NOT_FOUND`]
+/// and [`INVALID_CLIENT_VPN_ROUTE_NOT_FOUND`] are for the other things that hang off an
+/// endpoint.
+pub const INVALID_CLIENT_VPN_ASSOCIATION_ID_NOT_FOUND: &str =
+    "InvalidClientVpnAssociationIdNotFound";
 
 /// `InvalidClientVpnDuplicateAssociation` (HTTP 400): the target network the request names is
 /// already associated with that Client VPN endpoint, so associating it would make a second
@@ -143,6 +164,30 @@ pub fn invalid_client_vpn_endpoint_id_not_found<E>(id: &str) -> Scaffolded<E> {
     )
 }
 
+/// The sentence EC2 answers [`INVALID_CLIENT_VPN_ASSOCIATION_ID_NOT_FOUND`] with: a bare
+/// statement that the association was not found, carrying no part of the request.
+///
+/// Unlike the endpoint's own refusal ([`invalid_client_vpn_endpoint_id_not_found`], which
+/// names the id it could not resolve), this one names nothing: what was wrong with the value
+/// is that the endpoint has no such target network association, whatever the value says.
+pub const CLIENT_VPN_ASSOCIATION_NOT_FOUND_MESSAGE: &str = "Association is not found";
+
+/// Refuse a request that named a target network association the endpoint does not have: HTTP
+/// 400 [`INVALID_CLIENT_VPN_ASSOCIATION_ID_NOT_FOUND`] with
+/// [`CLIENT_VPN_ASSOCIATION_NOT_FOUND_MESSAGE`].
+///
+/// One refusal for every value the endpoint holds no live association for — an id of another
+/// endpoint's association, an id of no association at all, and an association already on its
+/// way out — so no arm tells those apart, exactly as [`require_client_vpn_endpoint`] answers
+/// one refusal for every value it holds no endpoint for.
+pub fn client_vpn_association_not_found<E>() -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_CLIENT_VPN_ASSOCIATION_ID_NOT_FOUND,
+        400,
+        CLIENT_VPN_ASSOCIATION_NOT_FOUND_MESSAGE,
+    )
+}
+
 /// The Client VPN endpoint `id` names, or the one refusal this surface answers for a value it
 /// holds no endpoint for: HTTP 400 [`INVALID_CLIENT_VPN_ENDPOINT_ID_NOT_FOUND`].
 ///
@@ -180,6 +225,41 @@ pub fn require_known_client_vpn_endpoint<E>(
     id: &str,
 ) -> Result<(), Scaffolded<E>> {
     require_client_vpn_endpoint::<E>(store, id).map(|_| ())
+}
+
+/// The LIVE target network association `association_id` names ON `endpoint_id`, or the one
+/// refusal this surface answers for a value that endpoint holds no such association for: HTTP
+/// 400 [`INVALID_CLIENT_VPN_ASSOCIATION_ID_NOT_FOUND`].
+///
+/// Scoped to the endpoint the request named, exactly as
+/// [`ComAmazonawsEc2Amazonec2State::client_vpn_connection`] scopes a connection to its
+/// endpoint: an association belongs to ONE endpoint ("The ID of
+/// the Client VPN endpoint with which the target network is associated" —
+/// `TargetNetwork$ClientVpnEndpointId`), so an id that names an association of another
+/// endpoint is not an association of this one. An association already on its way out
+/// (`disassociating` or `disassociated`) is not one either: the endpoint no longer reaches
+/// that network through it, so it is no longer a target network association a request can act
+/// on, even while a describe still reports it finishing.
+///
+/// Resolution by LOOKUP alone, for the reason [`require_client_vpn_endpoint`] gives: the model
+/// targets a plain `String` for the member, so no id form is a declared constraint of it, and
+/// the catalogue documents one code for an association this surface cannot resolve.
+pub fn require_client_vpn_target_network<'store, E>(
+    store: &'store ComAmazonawsEc2Amazonec2State,
+    endpoint_id: &str,
+    association_id: &str,
+) -> Result<&'store ClientVpnTargetNetworkRecord, Scaffolded<E>> {
+    store
+        .client_vpn_target_networks
+        .get(association_id)
+        .filter(|record| {
+            record.view.client_vpn_endpoint_id.as_deref() == Some(endpoint_id)
+                && !matches!(
+                    client_vpn_target_network_status_code(record),
+                    ASSOCIATION_STATUS_DISASSOCIATING | ASSOCIATION_STATUS_DISASSOCIATED
+                )
+        })
+        .ok_or_else(client_vpn_association_not_found)
 }
 
 // ---------------------------------------------------------------------------
@@ -582,6 +662,139 @@ impl ComAmazonawsEc2Amazonec2State {
         }
     }
 
+    /// Move a Client VPN endpoint that has just lost its last target network back to
+    /// `pending-associate`.
+    ///
+    /// The counterpart of [`Self::mark_client_vpn_endpoint_associated`], on the same sentence
+    /// read the other way round: "`pending-associate`: The Client VPN endpoint has been
+    /// created but no target networks have been associated" and "`available`: The Client VPN
+    /// endpoint has been created and a target network has been associated"
+    /// (`ClientVpnEndpointStatusCode`), so an endpoint that no longer has one is no longer
+    /// `available` — "the Client VPN endpoint's status changes to pending-associate"
+    /// (`DisassociateClientVpnTargetNetwork`). Every other status an endpoint can hold is left
+    /// exactly as it is: only the endpoint that was serving target networks goes back to
+    /// waiting for one, so an endpoint on its way out keeps the state its delete put it in.
+    pub fn mark_client_vpn_endpoint_pending_associate(&mut self, endpoint_id: &str) {
+        let Some(endpoint) = self.client_vpn_endpoints.get_mut(endpoint_id) else {
+            return;
+        };
+        let serving = endpoint
+            .status
+            .as_ref()
+            .and_then(|status| status.code.as_deref())
+            == Some(CLIENT_VPN_ENDPOINT_STATUS_AVAILABLE);
+        if serving {
+            endpoint.status = Some(crate::ops::types::ClientVpnEndpointStatus {
+                code: Some(CLIENT_VPN_ENDPOINT_STATUS_PENDING_ASSOCIATE.to_string()),
+                message: None,
+            });
+        }
+    }
+
+    /// Does `endpoint_id` still have a target network that has not been disassociated?
+    ///
+    /// What "the last target network" (`DisassociateClientVpnTargetNetwork`) means, asked
+    /// AFTER the association being disassociated has been moved to `disassociating`: an
+    /// association on its way out is no longer a target network the endpoint serves through,
+    /// so it does not keep the endpoint `available`.
+    pub fn client_vpn_endpoint_retains_target_network(&self, endpoint_id: &str) -> bool {
+        self.client_vpn_target_networks.values().any(|record| {
+            record.view.client_vpn_endpoint_id.as_deref() == Some(endpoint_id)
+                && !matches!(
+                    client_vpn_target_network_status_code(record),
+                    ASSOCIATION_STATUS_DISASSOCIATING | ASSOCIATION_STATUS_DISASSOCIATED
+                )
+        })
+    }
+
+    /// Disassociate the target network `association_id` names and answer the status that
+    /// association now holds — or `None` when the store holds no association under that id.
+    ///
+    /// The ONE writer of a disassociation, and the seam
+    /// `DisassociateClientVpnTargetNetwork` calls. The association moves to
+    /// `disassociating` and the clock owes it `disassociated` one [`TRANSITION_DELAY`] later
+    /// through [`Self::materialize_due_transitions`], which is what takes it out of the store:
+    /// the span is never zero, so a caller describing the association straight after the call
+    /// that disassociated it still sees `disassociating`. An association already on its way
+    /// out is answered `None` — it is no longer a target network association of the endpoint
+    /// ([`require_client_vpn_target_network`]), so disassociating one twice neither restarts
+    /// the move nor takes the cascade below a second time.
+    ///
+    /// What one disassociation carries with it, "when you disassociate the last target network
+    /// from a Client VPN" (`DisassociateClientVpnTargetNetwork`): "the route that was
+    /// automatically added for the VPC is deleted" — the route this association brought with
+    /// it ([`CLIENT_VPN_ROUTE_ORIGIN_ASSOCIATE`]), which leaves through the network it
+    /// associated, so the last one to go takes the last such route with it — and, once the
+    /// endpoint has no target network left, "all active client connections are terminated" and
+    /// "the Client VPN endpoint's status changes to pending-associate" (there is no path left
+    /// for a client's traffic to take, which is also what disallows new connections).
+    pub fn disassociate_client_vpn_target_network(
+        &mut self,
+        association_id: &str,
+        at: SystemTime,
+    ) -> Option<crate::ops::types::AssociationStatus> {
+        let record = self.client_vpn_target_networks.get_mut(association_id)?;
+        let held = client_vpn_target_network_status_code(record);
+        if held == ASSOCIATION_STATUS_DISASSOCIATING || held == ASSOCIATION_STATUS_DISASSOCIATED {
+            return None;
+        }
+        let status = crate::ops::types::AssociationStatus {
+            code: Some(ASSOCIATION_STATUS_DISASSOCIATING.to_string()),
+            message: None,
+        };
+        record.view.status = Some(status.clone());
+        record.pending = Some(PendingStateMove::starting_now(
+            ASSOCIATION_STATUS_DISASSOCIATED,
+        ));
+        let endpoint_id = record
+            .view
+            .client_vpn_endpoint_id
+            .clone()
+            .unwrap_or_default();
+        let target_network_id = record.view.target_network_id.clone();
+
+        // The route the association added when it was made, and nothing else: a route a caller
+        // added with `CreateClientVpnRoute` carries the other origin
+        // ([`CLIENT_VPN_ROUTE_ORIGIN_ADD_ROUTE`]) and stays in the route table. Its bytes go
+        // back to the budget with it ([`Self::delete_client_vpn_route`]), so associating and
+        // disassociating one network in a loop cannot fill the store up.
+        let added_by_this_association: Vec<ClientVpnRouteKey> = self
+            .client_vpn_routes
+            .iter()
+            .filter(|(key, route)| {
+                key.client_vpn_endpoint_id == endpoint_id
+                    && route.view.origin.as_deref() == Some(CLIENT_VPN_ROUTE_ORIGIN_ASSOCIATE)
+                    && route.view.target_subnet == target_network_id
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in added_by_this_association {
+            let _ = self.delete_client_vpn_route(&key);
+        }
+
+        if !self.client_vpn_endpoint_retains_target_network(&endpoint_id) {
+            self.mark_client_vpn_endpoint_pending_associate(&endpoint_id);
+            // "All active client connections are terminated": each one through the ONE writer
+            // of a termination ([`Self::terminate_client_vpn_connection`]), so a connection
+            // the endpoint dropped reports the same `terminating` -> `terminated` move as one
+            // a caller terminated.
+            let connected: Vec<String> = self
+                .client_vpn_connections
+                .iter()
+                .filter(|(_, connection)| {
+                    connection.view.client_vpn_endpoint_id.as_deref() == Some(&endpoint_id)
+                        && client_vpn_connection_status_code(connection)
+                            == CLIENT_VPN_CONNECTION_STATUS_ACTIVE
+                })
+                .map(|(connection_id, _)| connection_id.clone())
+                .collect();
+            for connection_id in connected {
+                let _ = self.terminate_client_vpn_connection(&connection_id, at);
+            }
+        }
+        Some(status)
+    }
+
     /// Record `vpc_id` as the VPC of a Client VPN endpoint that was created without one.
     ///
     /// "If you specified a VPC when you created the Client VPN endpoint or if you have
@@ -767,8 +980,9 @@ impl ComAmazonawsEc2Amazonec2State {
         });
     }
 
-    /// Apply the `associating` -> `associated` move every target network association that
-    /// has reached its due instant by `now` owes.
+    /// Apply the move every target network association that has reached its due instant by
+    /// `now` owes: `associating` -> `associated`, and `disassociating` -> `disassociated`,
+    /// which takes the association OUT of the store.
     ///
     /// Called by [`Self::materialize_due_transitions`], which is what a reporting operation
     /// calls: the move was owed at its instant whether or not anybody asked, so applying it
@@ -776,22 +990,62 @@ impl ComAmazonawsEc2Amazonec2State {
     /// own `pending-associate` -> `available` move is NOT here: it belongs to the operation
     /// that associates the network, which is what decides an endpoint "has been created and
     /// a target network has been associated" (`ClientVpnEndpointStatusCode`).
+    ///
+    /// A disassociated association is DROPPED rather than reported in its terminal state, the
+    /// way [`Self::delete_client_vpn_route`] drops a deleted route: the network is no longer a
+    /// target network of the endpoint, so it is no longer one of the associations a describe
+    /// of that endpoint reports. Its bytes and its client tokens go back with it, so
+    /// associating and disassociating one network in a loop cannot fill the store up.
     pub(crate) fn materialize_due_client_vpn_target_networks(&mut self, now: Instant) {
-        for record in self.client_vpn_target_networks.values_mut() {
-            let due = record
-                .pending
-                .as_ref()
-                .and_then(|pending| pending.due_by(now))
-                .map(str::to_string);
-            if let Some(code) = due {
+        let mut released = 0usize;
+        let mut dropped: Vec<String> = Vec::new();
+        self.client_vpn_target_networks
+            .retain(|association_id, record| {
+                let Some(code) = record
+                    .pending
+                    .as_ref()
+                    .and_then(|pending| pending.due_by(now))
+                    .map(str::to_string)
+                else {
+                    return true;
+                };
+                if code == ASSOCIATION_STATUS_DISASSOCIATED {
+                    released = released.saturating_add(client_vpn_target_network_payload_bytes(
+                        &record.view,
+                    ));
+                    dropped.push(association_id.clone());
+                    return false;
+                }
                 record.view.status = Some(crate::ops::types::AssociationStatus {
                     code: Some(code),
                     message: None,
                 });
                 record.pending = None;
-            }
+                true
+            });
+        if released > 0 {
+            self.release_stored_bytes(released);
+        }
+        if !dropped.is_empty() {
+            self.client_vpn_target_network_client_tokens
+                .retain(|_, named| !dropped.contains(named));
         }
     }
+}
+
+/// The `AssociationStatusCode` a stored target network association is in.
+///
+/// An association is stored `associating` by the one writer that stores one
+/// ([`ComAmazonawsEc2Amazonec2State::insert_client_vpn_target_network`]), so a record whose
+/// status member carries no code is read as the state it was made in rather than as no state
+/// at all — the reading [`client_vpn_connection_status_code`] gives a connection's.
+pub fn client_vpn_target_network_status_code(record: &ClientVpnTargetNetworkRecord) -> &str {
+    record
+        .view
+        .status
+        .as_ref()
+        .and_then(|status| status.code.as_deref())
+        .unwrap_or(ASSOCIATION_STATUS_ASSOCIATING)
 }
 
 // ---------------------------------------------------------------------------
@@ -805,6 +1059,11 @@ pub const CLIENT_VPN_ROUTE_STATUS_CREATING: &str = "creating";
 /// "active" — the state the clock owes a `creating` route ([`TRANSITION_DELAY`] later,
 /// through [`ComAmazonawsEc2Amazonec2State::materialize_due_transitions`]).
 pub const CLIENT_VPN_ROUTE_STATUS_ACTIVE: &str = "active";
+
+/// "deleting" — the state `DeleteClientVpnRoute` answers for a route it has taken out of its
+/// endpoint's route table (`ClientVpnRouteStatusCode`, which declares `creating | active |
+/// failed | deleting`).
+pub const CLIENT_VPN_ROUTE_STATUS_DELETING: &str = "deleting";
 
 /// "add-route" — the `Origin` of a route a caller added: "`add-route` indicates that the
 /// route was manually added using the CreateClientVpnRoute action"
@@ -854,6 +1113,43 @@ pub fn client_vpn_duplicate_route<E>(destination_cidr: &str, endpoint_id: &str) 
         400,
         format!("Route {destination_cidr} already exists in Client VPN endpoint {endpoint_id}"),
     )
+}
+
+/// `InvalidClientVpnRouteNotFound` (HTTP 400): the endpoint's route table holds no route for
+/// the destination and the target the request named, the catalogue's counterpart code to
+/// [`INVALID_CLIENT_VPN_DUPLICATE_ROUTE`] for a route that cannot be resolved — read the same
+/// way [`INVALID_CLIENT_VPN_ENDPOINT_AUTHORIZATION_RULE_NOT_FOUND`] is for a rule.
+pub const INVALID_CLIENT_VPN_ROUTE_NOT_FOUND: &str = "InvalidClientVpnRouteNotFound";
+
+/// Refuse a request naming a route an endpoint's route table does not hold: HTTP 400
+/// [`INVALID_CLIENT_VPN_ROUTE_NOT_FOUND`], naming the destination and the endpoint in the
+/// sentence shape this surface words a route with — [`client_vpn_duplicate_route`] is that
+/// same sentence for the opposite cause.
+pub fn client_vpn_route_not_found<E>(destination_cidr: &str, endpoint_id: &str) -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_CLIENT_VPN_ROUTE_NOT_FOUND,
+        400,
+        format!("Route {destination_cidr} does not exist in Client VPN endpoint {endpoint_id}"),
+    )
+}
+
+/// Refuse the deletion of a route that a target network association added rather than a
+/// caller: HTTP 400 `UnsupportedOperation` ([`unsupported_operation`], this crate's one
+/// wording for a request the service does not support for the resource it named).
+///
+/// "You can only delete routes that you manually added using the CreateClientVpnRoute action.
+/// You cannot delete routes that were automatically added when associating a subnet. To
+/// remove routes that have been automatically added, disassociate the target subnet from the
+/// Client VPN endpoint" (`DeleteClientVpnRoute`): the route exists, and the delete is what is
+/// not supported for it.
+pub fn client_vpn_route_not_manually_added<E>(
+    destination_cidr: &str,
+    endpoint_id: &str,
+) -> Scaffolded<E> {
+    unsupported_operation(format!(
+        "Route {destination_cidr} in Client VPN endpoint {endpoint_id} was automatically added \
+         when associating a subnet and cannot be deleted"
+    ))
 }
 
 /// The id prefix EC2 mints a subnet with — `subnet-`, the prefix
@@ -1142,6 +1438,39 @@ impl ComAmazonawsEc2Amazonec2State {
                 )),
             },
         );
+    }
+
+    /// Take the route `key` names out of its endpoint's route table and answer it in the
+    /// `deleting` state the delete left it in — or `None` when that table holds no route
+    /// under that key.
+    ///
+    /// The seam `DeleteClientVpnRoute` calls. The record is DROPPED rather than moved to a
+    /// terminal state, exactly as [`Self::revoke_client_vpn_authorization_rule`] drops a
+    /// revoked rule and for the same reason: `ClientVpnRouteStatusCode` declares no state a
+    /// deleted route could be reported in, so a route that is gone leaves the route table
+    /// rather than sitting in it. Its bytes go back to the budget, so one endpoint's route
+    /// table can be added to and deleted from without the store filling up.
+    ///
+    /// Every `ClientToken` that names the route is dropped with it, the way the removal of
+    /// any other record of this crate forgets its tokens
+    /// ([`Self::revoke_client_vpn_authorization_rule`] again): a token that outlived the route
+    /// it names would both grow the index without bound across an add-and-delete loop and
+    /// replay into a route the store no longer holds.
+    pub fn delete_client_vpn_route(
+        &mut self,
+        key: &ClientVpnRouteKey,
+    ) -> Option<crate::ops::types::ClientVpnRoute> {
+        let record = self.client_vpn_routes.remove(key)?;
+        self.client_vpn_route_client_tokens
+            .retain(|_, named| named != key);
+        self.release_stored_bytes(client_vpn_route_payload_bytes(&record.view));
+        Some(crate::ops::types::ClientVpnRoute {
+            status: Some(crate::ops::types::ClientVpnRouteStatus {
+                code: Some(CLIENT_VPN_ROUTE_STATUS_DELETING.to_string()),
+                message: None,
+            }),
+            ..record.view
+        })
     }
 
     /// Apply the `creating` -> `active` move every route that has reached its due instant by

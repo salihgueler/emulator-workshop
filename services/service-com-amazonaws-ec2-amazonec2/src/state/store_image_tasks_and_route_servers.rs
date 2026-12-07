@@ -690,6 +690,26 @@ impl CapacityManagerSettings {
 }
 
 impl ComAmazonawsEc2Amazonec2State {
+    /// The window Capacity Manager holds ingested datapoints for — the `(earliest, latest)`
+    /// pair `GetCapacityManagerAttributes` bounds its data with — or `None` when the account
+    /// holds no datapoint at all.
+    ///
+    /// NOTHING in this emulator ingests a Capacity Manager datapoint: no operation writes one
+    /// and no clock-owed move produces one, so the account holds none however long Capacity
+    /// Manager has been enabled, and this answers `None`. That is the ONE place the fact
+    /// lives: the report that bounds the data ([`crate::ops::get_capacity_manager_attributes`])
+    /// and the read that answers FROM the data
+    /// ([`crate::ops::get_capacity_manager_metric_data`], which refuses a window it holds no
+    /// datapoint in) both read it here, so they cannot disagree about whether the account has
+    /// data — and a component that later ingests one has a single place to report it from.
+    ///
+    /// A READ: it derives from what the store holds and writes nothing.
+    pub fn capacity_manager_datapoint_window(
+        &self,
+    ) -> Option<(::aws_smithy_types::DateTime, ::aws_smithy_types::DateTime)> {
+        None
+    }
+
     /// The account's Capacity Manager settings as of `now`.
     ///
     /// Reporting only: the one read every operation that answers these settings goes
@@ -789,6 +809,32 @@ pub fn capacity_manager_disabled<E>() -> Scaffolded<E> {
         CAPACITY_MANAGER_DISABLED_ERROR,
         400,
         "Capacity Manager isn't enabled for this account.",
+    )
+}
+
+/// `CapacityManager.DataNotAvailable` (HTTP 400): Capacity Manager is on for the account, but
+/// it holds no ingested datapoint for what the request asked about, so there is no metric data
+/// to answer from.
+///
+/// EC2's own code for that condition, in the same `<Feature>.<Condition>` form as
+/// [`CAPACITY_MANAGER_DISABLED_ERROR`]: the recorded contract for
+/// `GetCapacityManagerMetricData` answers it for an enabled account whose Capacity Manager has
+/// not ingested data for the requested window
+/// ([`ComAmazonawsEc2Amazonec2State::capacity_manager_datapoint_window`] is where this crate
+/// reads that from).
+pub const CAPACITY_MANAGER_DATA_NOT_AVAILABLE_ERROR: &str = "CapacityManager.DataNotAvailable";
+
+/// Refuse a read of Capacity Manager metric data the account holds no datapoint for: HTTP 400
+/// [`CAPACITY_MANAGER_DATA_NOT_AVAILABLE_ERROR`], in the wording its recorded refusal carries.
+///
+/// The sentence interpolates NOTHING — neither the window, nor the metrics, nor the account —
+/// so the text is the same for every request refused this way, and it says what a caller can
+/// do about it: the data is not there YET.
+pub fn capacity_manager_data_not_available<E>() -> Scaffolded<E> {
+    Scaffolded::service_error(
+        CAPACITY_MANAGER_DATA_NOT_AVAILABLE_ERROR,
+        400,
+        "Capacity Manager data isn't available yet. Try again later.",
     )
 }
 
@@ -1110,15 +1156,10 @@ pub fn route_server_peer_liveness<E>(
 /// the session ([`AMAZON_SIDE_ASN_RANGE`], `CreateRouteServerRequest$AmazonSideAsn`) and for
 /// the appliance's side (`RouteServerBgpOptionsRequest$PeerAsn`), so the peer's side is held
 /// to that same one pair of published bounds and `member` only names which one the message
-/// is about.
+/// is about. The bounds are checked and the refusal worded by the crate's one reading of a
+/// hand-enforced published range ([`require_within_published_range`]).
 pub fn require_route_server_asn<E>(asn: i64, member: &str) -> Result<i64, Scaffolded<E>> {
-    let (min, max) = AMAZON_SIDE_ASN_RANGE;
-    if (min..=max).contains(&asn) {
-        return Ok(asn);
-    }
-    Err(invalid_parameter_value(format!(
-        "Value ({asn}) for parameter {member} is invalid. Valid values are from {min} to {max}."
-    )))
+    require_within_published_range(asn, AMAZON_SIDE_ASN_RANGE, member)
 }
 
 impl ComAmazonawsEc2Amazonec2State {
@@ -1650,6 +1691,29 @@ impl ComAmazonawsEc2Amazonec2State {
                 associated_server == route_server_id && record.joins_its_pair()
             })
             .map(|((_, vpc_id), _)| vpc_id.as_str())
+    }
+
+    /// The association of the route server `route_server_id` with the VPC `vpc_id` this store
+    /// already holds, as of `now` — `None` when no association of that PAIR still joins it.
+    ///
+    /// What an associate of a pair the store already holds answers with: associating the same
+    /// route server with the same VPC again asks for the association that already exists, so
+    /// the call reports that record rather than writing a second one or refusing. Read through
+    /// the same [`RouteServerAssociationRecord::joins_its_pair`] clause
+    /// [`Self::vpc_route_server_is_associated_with`] reads, so the question "is this pair
+    /// associated" has one answer and the view it reports is the one
+    /// `GetRouteServerAssociations` reports for it.
+    pub fn route_server_association_of_pair_at(
+        &self,
+        route_server_id: &str,
+        vpc_id: &str,
+        now: Instant,
+    ) -> Option<RouteServerAssociation> {
+        let record = self
+            .route_server_associations
+            .get(&(route_server_id.to_string(), vpc_id.to_string()))
+            .filter(|record| record.joins_its_pair())?;
+        Some(record.view_at(route_server_id, vpc_id, now))
     }
 
     /// Associate `route_server_id` with `vpc_id` from `now`, and answer the association as

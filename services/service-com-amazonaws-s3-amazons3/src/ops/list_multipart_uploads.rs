@@ -290,11 +290,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // (`ListMultipartUploadsRequest$ExpectedBucketOwner`), judged the way every other
         // bucket-scoped operation here judges it: this emulator serves one account, so that
         // account owns every bucket it holds.
-        if input
-            .expected_bucket_owner
-            .as_deref()
-            .is_some_and(|expected| expected != ::engine::emulator_account_id())
-        {
+        if crate::service::authorization::names_another_bucket_owner(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
+            input.expected_bucket_owner.as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 "AccessDenied",
                 403,
@@ -540,6 +539,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         id: Some(upload.initiator.id.clone()),
                         display_name: upload.initiator.display_name.clone(),
                     }),
+                    // "Returns the Version ID of the object for the multipart upload, if
+                    // bucket versioning is enabled" (`MultipartUpload$VersionId`) — the id
+                    // the initiation reserved for the object this upload completes into, and
+                    // nothing when the bucket is not versioning-enabled.
+                    version_id: upload.version_id.clone(),
                 });
             }
         }

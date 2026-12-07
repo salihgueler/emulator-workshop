@@ -329,21 +329,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // "If the account ID that you provide does not match the actual owner of the
         // destination bucket, the request fails with the HTTP status code 403 Forbidden"
-        // (`UploadPartCopyRequest$ExpectedBucketOwner`, and the same sentence for the source
-        // bucket on `ExpectedSourceBucketOwner`), judged the way every other operation here
-        // judges it: this emulator serves one account, so that account owns every bucket it
-        // holds.
-        for expected in [
+        // (`UploadPartCopyRequest$ExpectedBucketOwner`), judged the way every other operation
+        // here judges it: this emulator serves one account, so that account owns every bucket
+        // it holds — and the guard is taken against that bucket's existence, because a bucket
+        // has an owner once it exists. The SOURCE carries the same guard on
+        // `ExpectedSourceBucketOwner`, taken where that bucket is resolved below.
+        if let Some(refusal) = crate::service::authorization::expected_bucket_owner_refusal(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
             input.expected_bucket_owner.as_deref(),
-            input.expected_source_bucket_owner.as_deref(),
-        ] {
-            if expected.is_some_and(|account| account != ::engine::emulator_account_id()) {
-                return Err(crate::scaffolded::Scaffolded::unmodeled(
-                    crate::state::ACCESS_DENIED_CODE,
-                    crate::state::ACCESS_DENIED_STATUS,
-                    crate::state::ACCESS_DENIED_MESSAGE,
-                ));
-            }
+        ) {
+            return Err(refusal);
         }
 
         // "Part number of part being copied. This is a positive integer between 1 and
@@ -422,6 +417,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // that names one.
         let encryption = upload.encryption.clone();
         let initiated_algorithm = upload.checksum_algorithm.clone();
+        // And the version id the INITIATION reserved for the object this upload completes
+        // into, which is what this answer reports for the same reason: the part is stored
+        // into that upload ([`crate::state::MultipartUpload::version_id`]).
+        let reserved_version = upload.version_id.clone();
+        // WHAT KIND of bucket this copy writes into, read while that bucket is resolved: an S3
+        // Bucket Key does not serve a copy with a directory bucket on either side, whatever the
+        // upload was initiated with, and the source half is read the same way below.
+        let into_a_directory_bucket = destination.is_directory();
         // A part of an upload initiated under a customer-provided key must present that key,
         // and a part of an upload initiated without one must present none — judged through the
         // one rule every part write of this service is judged by
@@ -449,6 +452,31 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
             .naming_bucket(&source.bucket));
         };
+
+        // The confused-deputy guard for the SOURCE bucket — "if the account ID that you
+        // provide does not match the actual owner of the source bucket, the request fails with
+        // the HTTP status code 403 Forbidden"
+        // (`UploadPartCopyRequest$ExpectedSourceBucketOwner`) — taken HERE rather than beside
+        // the destination's, the same way `CopyObject` takes its own: a bucket has an owner
+        // once it exists, so that bucket's existence is settled by the refusal just above and
+        // the account the request expected to own it is compared after it.
+        if crate::service::authorization::names_another_owner_of_a_resolved_bucket(
+            input.expected_source_bucket_owner.as_deref(),
+        ) {
+            return Err(crate::scaffolded::Scaffolded::unmodeled(
+                crate::state::ACCESS_DENIED_CODE,
+                crate::state::ACCESS_DENIED_STATUS,
+                crate::state::ACCESS_DENIED_MESSAGE,
+            ));
+        }
+
+        // Whether this copy has a DIRECTORY bucket on EITHER side, which is what decides
+        // whether an S3 Bucket Key serves it at all — the same reading `CopyObject` takes of
+        // the two halves of its own copy
+        // ([`crate::state::ObjectEncryption::reported_copy_bucket_key_enabled`] holds the rule
+        // for every copy of this service).
+        let across_a_directory_bucket = into_a_directory_bucket || source_bucket.is_directory();
+
         // WHO is asking, for the READ this part copy makes of its source. "You must have READ
         // access to the source object" (`UploadPartCopy`'s own documentation of the
         // permissions it needs), which is `s3:GetObject` on the object `x-amz-copy-source`
@@ -633,21 +661,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let body = match input.copy_source_range.as_deref() {
             None => source_object.body.clone(),
             Some(range) => {
-                // "You can copy a range only if the source object is greater than 5 MB"
-                // (same member) — the published 5 MiB a part of a multipart upload has to
-                // carry ([`crate::state::MIN_MULTIPART_PART_BYTES`]), so a source that
-                // cannot supply one whole part is the source this operation's own special
-                // errors publish `InvalidRequest` for: "the specified copy source is not
-                // supported as a byte-range copy source" (HTTP 400). A source holding
-                // exactly that many bytes CAN supply one, so it is a byte-range copy source
-                // like any larger one, and only a SMALLER source is refused.
-                if source_object.body.len() < crate::state::MIN_MULTIPART_PART_BYTES {
-                    return Err(crate::scaffolded::Scaffolded::unmodeled(
-                        crate::state::INVALID_REQUEST_CODE,
-                        crate::state::INVALID_REQUEST_STATUS,
-                        UNSUPPORTED_BYTE_RANGE_SOURCE_MESSAGE,
-                    ));
-                }
+                // The offsets are INTO the source object, and what bounds them is the SOURCE
+                // itself: "the range of bytes to copy from the source object … the zero-based
+                // byte offsets to copy" (`UploadPartCopyRequest$CopySourceRange`). The 5 MiB
+                // minimum a part carries ([`crate::state::MIN_MULTIPART_PART_BYTES`]) is a
+                // bound on the COMPLETION of the upload — every part but the last has to carry
+                // one — and not on what a ranged copy may read, which is why a source of any
+                // size is a byte-range copy source here: recorded behaviour is that a copy of
+                // a range of a small object is served.
                 let Some((first, last)) = parse_copy_source_range(range) else {
                     return Err(crate::scaffolded::Scaffolded::unmodeled(
                         crate::state::INVALID_ARGUMENT_CODE,
@@ -659,9 +680,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         ),
                     ));
                 };
-                // The offsets are INTO the source object, and the range is inclusive of both,
-                // so a last offset the source does not have — and a first past the last —
-                // names bytes the source does not hold.
+                // A last offset the source does not have — and a first past the last — names
+                // bytes the source does not hold, the range being inclusive of both.
                 if first > last || last >= source_object.body.len() {
                     return Err(crate::scaffolded::Scaffolded::unmodeled(
                         crate::state::INVALID_ARGUMENT_CODE,
@@ -714,26 +734,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             crate::state::PartUpload::NoSuchUpload => {
                 return Err(UploadPartCopyErrorModeled::NoSuchUpload(NoSuchUpload {}).into());
             }
-            // The emulator's own ceilings, not AWS quotas (S3 bounds neither the number of
-            // objects nor their total size), so no AWS error code describes them: they go out
-            // through the framework's 400 `ValidationException` channel, the same channel
-            // `UploadPart` answers its own byte budgets through.
-            crate::state::PartUpload::ByteBudgetReached { would_hold } => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "copying part {} would leave the bucket {:?} holding {would_hold} bytes, \
-                     past the {} bytes this emulator keeps per bucket",
-                    input.part_number,
-                    input.bucket,
-                    crate::state::MAX_OBJECT_BYTES_PER_BUCKET
-                )));
-            }
-            crate::state::PartUpload::TotalByteBudgetReached { would_hold } => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "copying part {} would leave this emulator holding {would_hold} bytes \
-                     across every bucket, past the {} bytes it keeps in total",
-                    input.part_number,
-                    crate::state::MAX_OBJECT_BYTES_TOTAL
-                )));
+            // The store's own memory guard, which is no quota of the API: S3 bounds what a
+            // bucket holds not at all, so the answer is the code it publishes for a request
+            // it cannot handle, worded where every write of this service words it
+            // ([`crate::service::object_write::store_full`]).
+            crate::state::PartUpload::TotalByteBudgetReached { .. } => {
+                return Err(crate::service::object_write::store_full());
             }
         }
 
@@ -773,7 +779,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // `UploadPart` reports it for a part of the same upload.
             server_side_encryption: encryption.sse_algorithm.clone(),
             ssekms_key_id: encryption.kms_key_id.clone(),
-            bucket_key_enabled: encryption.reported_bucket_key_enabled(),
+            // Whether an S3 Bucket Key served THIS COPY: a copy with a directory bucket on
+            // either side makes a per-object KMS call instead of using one, whatever the
+            // upload's own initiation settled
+            // ([`crate::state::ObjectEncryption::reported_copy_bucket_key_enabled`] carries the
+            // rule and its published sentence).
+            bucket_key_enabled: encryption
+                .reported_copy_bucket_key_enabled(across_a_directory_bucket),
             // "If server-side encryption with a customer-provided encryption key was
             // requested, the response will include this header"
             // (`UploadPartCopyOutput$SSECustomerAlgorithm` and `$SSECustomerKeyMD5`) — the
@@ -781,19 +793,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // what `UploadPart` reports for a part of the same upload.
             sse_customer_algorithm: encryption.sse_customer_algorithm.clone(),
             sse_customer_key_md5: encryption.sse_customer_key_md5.clone(),
+            // "Version ID of the object. Returns the version ID of the object for the
+            // multipart upload, if bucket versioning is enabled"
+            // (`UploadPartCopyOutput$VersionId`) — the DESTINATION upload's own reserved id,
+            // beside the SOURCE version's id above: the two name different objects.
+            version_id: reserved_version,
             // Everything else this output can carry describes something no recorded part
             // has: `RequestCharged` reports a Requester Pays charge nothing here makes.
             ..UploadPartCopyOutput::default()
         })
     }
 }
-
-/// The `<Message>` this operation's own special errors publish beside
-/// [`crate::state::INVALID_REQUEST_CODE`] for a ranged copy whose source holds fewer bytes
-/// than one whole part: "the specified copy source is not supported as a byte-range copy
-/// source", HTTP 400.
-const UNSUPPORTED_BYTE_RANGE_SOURCE_MESSAGE: &str =
-    "The specified copy source is not supported as a byte-range copy source.";
 
 /// The four copy-source conditional members this request carried, for the one rule every
 /// copy in this service judges them by

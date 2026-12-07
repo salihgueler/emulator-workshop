@@ -60,6 +60,26 @@
 //! the programs that ask about it (a guest's `findmnt`, its `stat -f`) answer out of the one
 //! mount table rather than out of a second notion of what is mounted where.
 //!
+//! # What the guest SENDS rather than stores
+//!
+//! One family of paths a program writes is not storage at all: a shell opens a socket for a
+//! redirection to `/dev/udp/<host>/<port>` ([`DATAGRAM_PATH_PREFIX`]), which is how a program
+//! inside a machine hands a datagram to something listening in it without a transfer program.
+//! A tree given a SINK for those addresses ([`ShellVolume::with_datagram_sink`]) hands such a
+//! write to it — the machine's own network stack, held by whoever owns the machine — instead of
+//! keeping a file at that path, and the sink decides what, if anything, receives it. A tree
+//! given none keeps the write as what it is to this tree: a path like any other.
+//!
+//! # What a write to the tree is REPORTED to
+//!
+//! A filesystem whose whole premise is that a file written into it becomes something else —
+//! an object of a bucket behind it — has to learn about the write as it happens. A tree given
+//! a sink for its writes ([`ShellVolume::with_file_write_sink`]) reports every write and every
+//! removal of one of its OWN files to it ([`FileWrites`]), after the tree has taken it, so the
+//! component that holds the filesystem records what the program wrote without a second notion
+//! of what the tree holds. A tree given none reports nothing, which is every tree that is only
+//! storage.
+//!
 //! # Bounds
 //!
 //! Every write is bounded by [`VolumeLimits`], held here rather than in the program's
@@ -107,6 +127,107 @@ impl Default for VolumeLimits {
     }
 }
 
+/// The prefix of the paths a shell opens a UDP socket for rather than a file: a redirection to
+/// `/dev/udp/<host>/<port>` sends what it writes to that address, which is how a program in a
+/// machine hands a datagram to something listening in it with no transfer program at all.
+pub const DATAGRAM_PATH_PREFIX: &str = "/dev/udp/";
+
+/// The address the resolved `path` names, for a path under [`DATAGRAM_PATH_PREFIX`] that names
+/// a host and a port — and `None` for every other path, including one under that prefix whose
+/// last segment is no port number at all.
+#[must_use]
+pub fn datagram_address(path: &str) -> Option<(String, u16)> {
+    let (host, port) = path.strip_prefix(DATAGRAM_PATH_PREFIX)?.split_once('/')?;
+    if host.is_empty() || port.contains('/') {
+        return None;
+    }
+    Some((host.to_string(), port.parse().ok()?))
+}
+
+/// Where a datagram a program of this machine SENDS goes: the machine's own network stack,
+/// held by whoever owns the machine.
+///
+/// A tree is given one so that a write to `/dev/udp/<host>/<port>` is a send rather than a file
+/// ([`DATAGRAM_PATH_PREFIX`]). The implementation answers out of state its own holder keeps —
+/// which of the machine's own programs is listening on that port — and nothing here opens a
+/// socket, resolves a name or reaches the host: a datagram this process delivers travels inside
+/// it, and one nothing is listening for is dropped, which is what a datagram sent to a port
+/// nothing listens on does.
+pub trait DatagramSink: ::std::fmt::Debug + Send + Sync {
+    /// Take the datagram `payload` addressed to `port` at `host`, answering whether the SEND
+    /// happened — `false` being what the command performing it reports as its own failure.
+    ///
+    /// A send to a port nothing listens on still happened: the datagram was handed to the
+    /// stack, which is why delivery is not what this answers.
+    fn send(&self, host: &str, port: u16, payload: &str) -> bool;
+}
+
+/// ONE write a program made to a tree, as the component that HOLDS that tree is told about
+/// it ([`FileWrites`]).
+///
+/// Everything a filesystem records about a file it just took: the path inside itself, the
+/// bytes that path holds NOW (an append reports the whole file, not the part appended), who
+/// the entry belongs to and the permissions it carries for an entry a caller stated them for
+/// ([`ShellVolume::set_owner`], [`ShellVolume::set_mode`]), and the instant the write
+/// happened — which is the instant the tree recorded for the entry, not one computed
+/// afterwards.
+#[derive(Debug, Clone, Copy)]
+pub struct FileWritten<'a> {
+    /// The path inside the tree that was written, resolved.
+    pub path: &'a str,
+    /// What that path holds now.
+    pub contents: &'a [u8],
+    /// Who the entry belongs to, as `(uid, gid)`, for an entry a caller stated an owner for.
+    pub owner: Option<(i64, i64)>,
+    /// The permission bits the entry carries, for an entry a caller stated them for.
+    pub mode: Option<u32>,
+    /// When the write happened.
+    pub written_at: SystemTime,
+}
+
+/// Where a write that lands in a tree is REPORTED: the component that holds the filesystem,
+/// for a filesystem whose premise is that a write into it is also something else.
+///
+/// A tree is given one ([`ShellVolume::with_file_write_sink`]) so that the component holding
+/// it learns of a write as the program makes it, rather than by re-reading the tree later and
+/// guessing what changed. The implementation records the write wherever that component's own
+/// state belongs; nothing here opens a socket, starts a process or reaches a host path, and
+/// what it answers is nothing at all — the tree has already taken the write, and a sink that
+/// could refuse one would make the file's contents and what was recorded for it disagree.
+///
+/// It is told about the WRITES and REMOVALS of the tree's OWN files, and about nothing else: a
+/// path that lies in a filesystem MOUNTED into this tree is that filesystem's, and is reported
+/// to ITS sink; a later change of an entry's owner or permissions alone
+/// ([`ShellVolume::set_owner`], [`ShellVolume::set_mode`]) is not a write of the file and is
+/// not reported.
+pub trait FileWrites: ::std::fmt::Debug + Send + Sync {
+    /// Take the write `written`, which the tree has already made.
+    fn wrote(&self, written: &FileWritten<'_>);
+
+    /// Take the removal of the file at `path`, which the tree has already made.
+    fn removed(&self, path: &str);
+}
+
+/// Where the BYTES one of the machine's BLOCK DEVICES come from: the component that holds the
+/// storage behind that device.
+///
+/// A tree is given one ([`ShellVolume::with_block_device_bytes`]) because a block device of a
+/// machine is not a file of its filesystem: what it holds lives wherever the component owning the
+/// storage keeps it — an attached volume's own bytes — and a program of the guest reads the device
+/// with whatever utility it likes (`cat`, `head`, a digest, a copy), not only with the one that
+/// knows about that component. Without this, every utility but that one reads such a device as an
+/// empty file, which is a device presenting none of the bytes something just wrote to it.
+///
+/// What the implementation answers is read out of its own state and bounded by it — a device can
+/// be far larger than anything this process would materialise — and nothing here opens a device,
+/// starts a process or reaches a host path.
+pub trait BlockDeviceBytes: ::std::fmt::Debug + Send + Sync {
+    /// The bytes the block device at the resolved `path` holds, as a read of the device from its
+    /// start answers them — `None` for a path that is no block device of this machine, which is
+    /// then whatever else the tree holds there.
+    fn device_bytes(&self, path: &str) -> Option<Vec<u8>>;
+}
+
 /// What one DEVICE of the tree does with the lines written to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Device {
@@ -140,7 +261,6 @@ pub struct EntryFacts {
     /// the creation or removal of something under it, which is what changes a directory.
     pub modified: SystemTime,
 }
-
 /// What a MOUNTED filesystem reports about itself, as the programs that ask about the mounts
 /// of a machine report it.
 ///
@@ -280,8 +400,21 @@ impl Mount {
 /// The tree one session's commands read and write. See the module docs.
 #[derive(Debug, Clone)]
 pub struct ShellVolume {
-    /// The files a program may read and write, by absolute path.
-    files: BTreeMap<String, String>,
+    /// The files a program may read and write, by absolute path. A file is BYTES: a program
+    /// writing text writes its encoding, and one writing bytes that are no text at all writes
+    /// exactly those ([`ShellVolume::write_bytes`]).
+    files: BTreeMap<String, Vec<u8>>,
+    /// Who each entry of [`Self::files`] and [`Self::directories`] BELONGS TO, as
+    /// `(uid, gid)`, for the entries a caller stated an owner for
+    /// ([`ShellVolume::set_owner`]) — the identity that created it, which is what a listing
+    /// of it reports. An entry nobody stated an owner for belongs to whoever the caller
+    /// reporting it says its entries belong to.
+    owners: BTreeMap<String, (i64, i64)>,
+    /// The PERMISSIONS each entry carries, for the entries a caller stated them for
+    /// ([`ShellVolume::set_mode`]) — the mode it was created with or last changed to. An
+    /// entry nobody stated a mode for carries whatever the caller reporting it says its
+    /// entries carry.
+    modes: BTreeMap<String, u32>,
     /// The paths of [`Self::files`] entries a program may only READ.
     sealed: BTreeSet<String>,
     /// The roots of the subtrees a program may only READ ([`Self::seal_directory`]): every
@@ -302,6 +435,15 @@ pub struct ShellVolume {
     /// first, so a path lands in the deepest mount that holds it — which is how a mount
     /// inside another mount's directory shadows it.
     mounts: Vec<Mount>,
+    /// Where a write to one of the machine's datagram addresses goes, for a tree whose owner
+    /// gave it one ([`ShellVolume::with_datagram_sink`]).
+    datagrams: Option<Arc<dyn DatagramSink>>,
+    /// Where a write to one of this tree's OWN files is reported, for a tree whose owner gave
+    /// it one ([`ShellVolume::with_file_write_sink`]).
+    writes: Option<Arc<dyn FileWrites>>,
+    /// Where the bytes of the machine's BLOCK DEVICES come from, for a tree whose owner gave it
+    /// one ([`ShellVolume::with_block_device_bytes`]).
+    block_devices: Option<Arc<dyn BlockDeviceBytes>>,
     limits: VolumeLimits,
 }
 
@@ -362,6 +504,8 @@ impl ShellVolume {
     pub fn new(limits: VolumeLimits) -> Self {
         Self {
             files: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            modes: BTreeMap::new(),
             sealed: BTreeSet::new(),
             sealed_roots: BTreeSet::new(),
             directories: BTreeSet::from([ROOT.to_string()]),
@@ -369,8 +513,37 @@ impl ShellVolume {
             modified: BTreeMap::from([(ROOT.to_string(), SystemTime::now())]),
             held_bytes: 0,
             mounts: Vec::new(),
+            datagrams: None,
+            writes: None,
+            block_devices: None,
             limits,
         }
+    }
+
+    /// The same tree, with `sink` as where a write to one of its own files is reported
+    /// ([`FileWrites`]) — so the component holding the filesystem records what a program
+    /// wrote as it writes it.
+    #[must_use]
+    pub fn with_file_write_sink(mut self, sink: Arc<dyn FileWrites>) -> Self {
+        self.writes = Some(sink);
+        self
+    }
+
+    /// The same tree, with `sink` as where a write to one of the machine's datagram addresses
+    /// goes ([`DatagramSink`]) — so such a write is a SEND rather than a file of this tree.
+    #[must_use]
+    pub fn with_datagram_sink(mut self, sink: Arc<dyn DatagramSink>) -> Self {
+        self.datagrams = Some(sink);
+        self
+    }
+
+    /// The same tree, with `bytes` as where the bytes of the machine's BLOCK DEVICES come from
+    /// ([`BlockDeviceBytes`]) — so a READ of one answers what the storage behind it holds, with
+    /// whatever utility the program reads it.
+    #[must_use]
+    pub fn with_block_device_bytes(mut self, bytes: Arc<dyn BlockDeviceBytes>) -> Self {
+        self.block_devices = Some(bytes);
+        self
     }
 
     /// Mount `tree` at `path`, so every path under it is a path of that filesystem from now
@@ -506,7 +679,7 @@ impl ShellVolume {
             return false;
         };
         self.make_directories_of(&resolved);
-        self.write_resolved(&resolved, contents, false)
+        self.write_resolved(&resolved, contents.as_bytes(), false)
     }
 
     /// Seed a file a program may only READ: a value the machine publishes to its guest
@@ -520,7 +693,7 @@ impl ShellVolume {
             return false;
         };
         self.make_directories_of(&resolved);
-        if !self.write_resolved(&resolved, contents, false) {
+        if !self.write_resolved(&resolved, contents.as_bytes(), false) {
             return false;
         }
         self.sealed.insert(resolved);
@@ -651,22 +824,108 @@ impl ShellVolume {
         }
     }
 
-    /// What reading `path` answers: a file's contents, a sealed file's contents, or the
-    /// empty text a discarding device answers — and `None` for a path the tree does not
+    /// What reading `path` answers: a file's contents as TEXT, a sealed file's contents, or
+    /// the empty text a discarding device answers — and `None` for a path the tree does not
     /// hold, a directory, or a device whose lines are kept (a console is written, not read).
+    ///
+    /// A file holds BYTES, so a file whose bytes are no text at all reads as the text they
+    /// decode to with the replacement character where they do not: a caller that means to read
+    /// the file ITSELF reads [`Self::read_bytes`].
     ///
     /// A path inside a MOUNTED filesystem is read out of that filesystem, which is where its
     /// files are.
     #[must_use]
     pub fn read(&self, path: &str) -> Option<String> {
+        self.read_bytes(path)
+            .map(|contents| String::from_utf8_lossy(&contents).into_owned())
+    }
+
+    /// The BYTES the file at `path` holds, which is the file itself — `None` for the paths
+    /// [`Self::read`] answers `None` for.
+    #[must_use]
+    pub fn read_bytes(&self, path: &str) -> Option<Vec<u8>> {
         let resolved = self.resolve(path)?;
-        if let Some(read) = self.in_mount(&resolved, |files, inside| files.read(inside)) {
+        if let Some(read) = self.in_mount(&resolved, |files, inside| files.read_bytes(inside)) {
             return read;
         }
         if let Some(Device::Discard) = self.devices.get(&resolved) {
-            return Some(String::new());
+            return Some(Vec::new());
+        }
+        // A BLOCK DEVICE of the machine holds what the component owning its storage holds, and
+        // not what this tree keeps at the path the device is published at: asked before the
+        // tree's own files, so every utility that reads a path reads the device's own bytes.
+        if let Some(bytes) = self
+            .block_devices
+            .as_ref()
+            .and_then(|devices| devices.device_bytes(&resolved))
+        {
+            return Some(bytes);
         }
         self.files.get(&resolved).cloned()
+    }
+
+    /// Who the entry at `path` BELONGS TO, as `(uid, gid)`, for an entry a caller stated an
+    /// owner for ([`Self::set_owner`]) — and `None` for one nobody did, whose owner is
+    /// whatever the caller reporting it says its entries belong to.
+    #[must_use]
+    pub fn owner_of(&self, path: &str) -> Option<(i64, i64)> {
+        let resolved = self.resolve(path)?;
+        if let Some(owner) = self.in_mount(&resolved, |files, inside| files.owner_of(inside)) {
+            return owner;
+        }
+        self.owners.get(&resolved).copied()
+    }
+
+    /// Record that the entry at `path` belongs to `uid` and `gid`, as the identity that
+    /// CREATED it does on a filesystem: the owner travels with the entry, so every client that
+    /// reads it afterwards reports the same one.
+    ///
+    /// `false` for a path this tree holds no entry at. An entry that goes takes its owner with
+    /// it.
+    pub fn set_owner(&mut self, path: &str, uid: i64, gid: i64) -> bool {
+        let Some(resolved) = self.resolve(path) else {
+            return false;
+        };
+        if let Some(set) = self.in_mount_mut(&resolved, |files, inside| {
+            files.set_owner(inside, uid, gid)
+        }) {
+            return set;
+        }
+        if !self.files.contains_key(&resolved) && !self.directories.contains(&resolved) {
+            return false;
+        }
+        self.owners.insert(resolved, (uid, gid));
+        true
+    }
+
+    /// The PERMISSIONS the entry at `path` carries, for an entry a caller stated them for
+    /// ([`Self::set_mode`]) — and `None` for one nobody did.
+    #[must_use]
+    pub fn mode_of(&self, path: &str) -> Option<u32> {
+        let resolved = self.resolve(path)?;
+        if let Some(mode) = self.in_mount(&resolved, |files, inside| files.mode_of(inside)) {
+            return mode;
+        }
+        self.modes.get(&resolved).copied()
+    }
+
+    /// Record the permissions the entry at `path` carries — the mode it was created with, or
+    /// the one a later change set. Like the owner, the mode travels with the entry.
+    ///
+    /// `false` for a path this tree holds no entry at.
+    pub fn set_mode(&mut self, path: &str, mode: u32) -> bool {
+        let Some(resolved) = self.resolve(path) else {
+            return false;
+        };
+        if let Some(set) = self.in_mount_mut(&resolved, |files, inside| files.set_mode(inside, mode))
+        {
+            return set;
+        }
+        if !self.files.contains_key(&resolved) && !self.directories.contains(&resolved) {
+            return false;
+        }
+        self.modes.insert(resolved, mode);
+        true
     }
 
     /// Whether the tree holds anything at `path` at all — a file, a directory or a device.
@@ -715,6 +974,13 @@ impl ShellVolume {
     /// [`VolumeLimits::files`] or [`VolumeLimits::bytes`]. A device takes the write as the
     /// lines it was given, up to [`VolumeLimits::device_lines`].
     pub fn write(&mut self, path: &str, contents: &str, append: bool) -> bool {
+        self.write_bytes(path, contents.as_bytes(), append)
+    }
+
+    /// [`Self::write`] of BYTES, which is what a file holds: a program writing bytes that are
+    /// no text at all writes exactly those, and a later read of the file answers them
+    /// ([`Self::read_bytes`]).
+    pub fn write_bytes(&mut self, path: &str, contents: &[u8], append: bool) -> bool {
         let Some(resolved) = self.resolve(path) else {
             return false;
         };
@@ -723,31 +989,76 @@ impl ShellVolume {
         }
         // A path inside a MOUNTED filesystem is written to that filesystem, under its own
         // bounds, which is what makes the write one another client of it reads.
-        if let Some(wrote) =
-            self.in_mount_mut(&resolved, |files, inside| files.write(inside, contents, append))
-        {
+        if let Some(wrote) = self.in_mount_mut(&resolved, |files, inside| {
+            files.write_bytes(inside, contents, append)
+        }) {
             return wrote;
+        }
+        // A write to one of the machine's DATAGRAM addresses is a send rather than storage
+        // ([`DATAGRAM_PATH_PREFIX`]): it is handed to the machine's own network stack, and this
+        // tree keeps no file at that path. A tree whose owner gave it no stack keeps the write
+        // as the file it is here.
+        if let Some(sink) = self.datagrams.clone() {
+            if let Some((host, port)) = datagram_address(&resolved) {
+                // A datagram carries the TEXT of those bytes, which is what the stack this
+                // tree was given takes.
+                return sink.send(&host, port, &String::from_utf8_lossy(contents));
+            }
         }
         if self.sealed.contains(&resolved) || self.directories.contains(&resolved) {
             return false;
         }
         if self.devices.contains_key(&resolved) {
-            return self.write_device(&resolved, contents);
+            // A device takes LINES, so what is written to one is the text of those bytes.
+            let written = String::from_utf8_lossy(contents).into_owned();
+            return self.write_device(&resolved, &written);
         }
         // A machine will not create a file in a directory it does not have.
         if Self::parent_of(&resolved).is_some_and(|parent| !self.directories.contains(&parent)) {
             return false;
         }
-        self.write_resolved(&resolved, contents, append)
+        if !self.write_resolved(&resolved, contents, append) {
+            return false;
+        }
+        // The write the tree has just taken, reported to whoever holds this filesystem — a
+        // PROGRAM's write, which is what such a component learns about: the files the service
+        // itself seeds into the tree ([`Self::put_file`], [`Self::seal_file`]) are its own
+        // already.
+        self.report_written(&resolved);
+        true
+    }
+
+    /// Report the write of `resolved` to the tree's sink, for a tree whose owner gave it one.
+    ///
+    /// The bytes reported are the ones the path holds NOW, so an append reports the whole
+    /// file; the owner, the mode and the instant are the ones the tree recorded for the entry.
+    fn report_written(&self, resolved: &str) {
+        let Some(sink) = self.writes.as_ref() else {
+            return;
+        };
+        let Some(contents) = self.files.get(resolved) else {
+            return;
+        };
+        sink.wrote(&FileWritten {
+            path: resolved,
+            contents,
+            owner: self.owners.get(resolved).copied(),
+            mode: self.modes.get(resolved).copied(),
+            written_at: self
+                .modified
+                .get(resolved)
+                .copied()
+                .unwrap_or(SystemTime::UNIX_EPOCH),
+        });
     }
 
     /// [`Self::write`] once the path is resolved and known to name a file.
-    fn write_resolved(&mut self, resolved: &str, contents: &str, append: bool) -> bool {
+    fn write_resolved(&mut self, resolved: &str, contents: &[u8], append: bool) -> bool {
         let held = self.files.get(resolved);
         if held.is_none() && self.files.len() >= self.limits.files {
             return false;
         }
-        let kept = held.map_or(0, String::len);
+        let kept = held.map_or(0, Vec::len);
         let addition = if append {
             contents.len()
         } else {
@@ -768,10 +1079,10 @@ impl ShellVolume {
         self.held_bytes = would_hold;
         let created = held.is_none();
         match self.files.get_mut(resolved) {
-            Some(file) if append => file.push_str(contents),
-            Some(file) => *file = contents.to_string(),
+            Some(file) if append => file.extend_from_slice(contents),
+            Some(file) => *file = contents.to_vec(),
             None => {
-                self.files.insert(resolved.to_string(), contents.to_string());
+                self.files.insert(resolved.to_string(), contents.to_vec());
             }
         }
         self.record_written(resolved);
@@ -837,7 +1148,14 @@ impl ShellVolume {
                     .held_bytes
                     .saturating_sub(contents.len().saturating_add(resolved.len()));
                 self.modified.remove(&resolved);
+                self.owners.remove(&resolved);
+                self.modes.remove(&resolved);
                 self.record_parent_written(&resolved);
+                // The removal the tree has just made, reported to whoever holds this
+                // filesystem, exactly as a write is ([`Self::report_written`]).
+                if let Some(sink) = self.writes.as_ref() {
+                    sink.removed(&resolved);
+                }
                 true
             }
             None => false,
@@ -895,6 +1213,8 @@ impl ShellVolume {
             }
             self.directories.remove(&directory);
             self.modified.remove(&directory);
+            self.owners.remove(&directory);
+            self.modes.remove(&directory);
             removed = true;
         }
         self.record_parent_written(&resolved);
@@ -1008,11 +1328,24 @@ impl ShellVolume {
     /// The files a program may write, as `(path, contents)` — what the caller keeps beside
     /// the machine so the next run of a program on it reads what this one wrote. The sealed
     /// files are left out: they are the service's own seed, not the machine's storage.
+    ///
+    /// A file holds BYTES, and these are the ones that are TEXT: a file whose bytes are no
+    /// text at all is not among them, because what the callers of this keep beside a machine
+    /// is the text its programs wrote. A caller that means EVERY file the tree holds reads
+    /// [`Self::stored_bytes`].
     pub fn stored_files(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.stored_bytes()
+            .filter_map(|(path, contents)| Some((path, ::std::str::from_utf8(contents).ok()?)))
+    }
+
+    /// Every file a program may write, as `(path, bytes)` — [`Self::stored_files`] without the
+    /// reading that they are text, for a caller that means the files themselves (how many
+    /// bytes a filesystem holds, whatever is in them).
+    pub fn stored_bytes(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.files
             .iter()
             .filter(|(path, _)| !self.sealed.contains(*path))
-            .map(|(path, contents)| (path.as_str(), contents.as_str()))
+            .map(|(path, contents)| (path.as_str(), contents.as_slice()))
     }
 }
 

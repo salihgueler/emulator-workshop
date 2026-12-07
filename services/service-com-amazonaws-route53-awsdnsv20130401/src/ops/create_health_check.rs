@@ -102,9 +102,10 @@
 use super::types::*;
 
 use crate::state::{
-    health_check_config_problem, health_check_config_with_defaults, health_check_status,
-    monitored_alarm, now_millis, resource_location, StoredHealthCheck, FIRST_HEALTH_CHECK_VERSION,
-    MAX_HEALTH_CHECKS,
+    health_check_config_eq, health_check_config_problem, health_check_config_with_defaults,
+    health_check_source, health_check_status, monitored_alarm, now_millis,
+    repeats_a_child_health_check, resource_location, StoredHealthCheck,
+    DUPLICATE_CHILD_HEALTH_CHECKS_MESSAGE, FIRST_HEALTH_CHECK_VERSION, MAX_HEALTH_CHECKS,
 };
 use std::collections::BTreeMap;
 
@@ -207,6 +208,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         }
 
+        // The children a CALCULATED check adds up are a SET of health check ids, so a
+        // configuration naming one of them twice is refused rather than stored: a
+        // repeated child would be counted twice against `HealthThreshold`, leaving one
+        // endpoint's health carrying a threshold meant for several. The refusal is worded
+        // by the ONE sentence the service states for it, whichever operation persists the
+        // configuration.
+        if repeats_a_child_health_check(&input.health_check_config) {
+            return Err(CreateHealthCheckErrorModeled::InvalidInput(InvalidInput {
+                message: Some(DUPLICATE_CHILD_HEALTH_CHECKS_MESSAGE.to_string()),
+            })
+            .into());
+        }
+
         // What the service would report for this request: the members it fills
         // in are applied BEFORE the configuration is stored or compared, so the
         // store holds what a read reports and a repeated request is compared
@@ -233,6 +247,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .into());
             }
 
+            // A PRIVATE health check reaches its endpoint from the network interfaces a
+            // health check SOURCE owns, so the `EndpointType`/`HealthCheckSourceId` pair
+            // goes through the ONE gate both the create and the update apply: only a
+            // private check names a source, and a named source has to be one the account
+            // holds and one that is ready to use.
+            if let Some(problem) = health_check_source::endpoint_source_problem(
+                &store,
+                config.endpoint_type.as_deref(),
+                config.health_check_source_id.as_deref(),
+            ) {
+                return Err(CreateHealthCheckErrorModeled::InvalidInput(InvalidInput {
+                    message: Some(format!("Invalid request: {problem}")),
+                })
+                .into());
+            }
+
             // `CallerReference` is the idempotency token. "If you send a
             // CreateHealthCheck request with the same CallerReference and settings
             // as a previous request, and if the health check doesn't exist, Amazon
@@ -252,7 +282,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     // The same request again: the health check it asked for is
                     // already there, so it is reported rather than duplicated —
                     // nothing is created and no version moves.
-                    Some(existing) if existing.config == config => {
+                    Some(existing) if health_check_config_eq(&existing.config, &config) => {
                         let location =
                             resource_location(ctx, &format!("healthcheck/{}", existing.id));
                         // The guard goes before the alarm read: the configuration

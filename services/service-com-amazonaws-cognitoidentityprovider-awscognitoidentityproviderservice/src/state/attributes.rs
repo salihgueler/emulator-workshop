@@ -305,10 +305,14 @@ pub fn plan_attribute_update(
         // it ([`verified_flag`]), so the holder's flag is what the write takes
         // away: the update is accepted and the previous holder's copy is
         // demoted out of verified status. An alias attribute that carries no
-        // such flag cannot be demoted, so there the value stays the holder's
-        // and this update is refused. Only an alias attribute of the pool is
-        // looked up, and each is looked up once, so the pool's users are walked
-        // at most once per alias attribute the pool configures.
+        // such flag cannot be moved that way, so a value the pool ALREADY
+        // RESOLVES to another user of it — that user's username, a sign-in or
+        // alias value it answers to, or its own id
+        // ([`UserPool::names_another_user`]) — stays that user's and this update
+        // is refused: the two would otherwise both answer to the one name. Only
+        // an alias attribute of the pool is looked up, and each is looked up
+        // once, so the pool's users are walked at most once per alias attribute
+        // the pool configures.
         let becomes_active_alias = !deferred
             && verified_flag
                 .is_none_or(|flag| flag_after_update(&submitted, user, flag, &stale_verified_flag));
@@ -319,7 +323,7 @@ pub fn plan_attribute_update(
                         .into_iter()
                         .map(|key| (key, flag)),
                 ),
-                None if pool.alias_taken(&name, &value, &user.username) => {
+                None if pool.names_another_user(&value, &user.username) => {
                     return Err(AttributeUpdateRefusal::AliasTaken(name));
                 }
                 None => {}
@@ -460,6 +464,16 @@ pub const INVALID_PHONE_NUMBER_MESSAGE: &str = "Invalid phone number format.";
 /// value the request submitted — the counterpart of
 /// [`INVALID_PHONE_NUMBER_MESSAGE`] for the other addressing attribute.
 pub const INVALID_EMAIL_MESSAGE: &str = "Invalid email address format.";
+
+/// The message `AliasExistsException` carries for a write refused because the
+/// value it would store already names another account of the pool as that
+/// account's alias ([`AttributeUpdateRefusal::AliasTaken`]).
+///
+/// Amazon Cognito states that an account already answers to the alias, in one
+/// fixed sentence: it names neither the attribute the request submitted, the
+/// value it carried nor the account that holds it, so the refusal discloses
+/// nothing about the pool's other users.
+pub const ALIAS_EXISTS_MESSAGE: &str = "User account already exists for the alias.";
 
 /// The ATTRIBUTE whose value is a phone number, and so has a form of its own to
 /// satisfy ([`attribute_value_defect`]).
@@ -637,11 +651,15 @@ impl SchemaValidationStage {
     /// How this stage states that the value submitted for the attribute `name` is
     /// not of the FORM its data type's values take.
     ///
-    /// The form is a constraint on the value itself rather than a bound the pool's
-    /// operator declared, so both stages report it in the envelope this service
-    /// states a member's pattern constraint in, naming the value's position by the
-    /// attribute's schema path; the registration stage states its own prefix ahead
-    /// of it, as it does for every finding of its schema validation.
+    /// The REGISTRATION stage judges the submitted value against the pool's schema
+    /// before an account exists, and reports a value of no numeric form in the
+    /// envelope this service states a member's pattern constraint in, naming the
+    /// value's position by the attribute's schema path, behind that stage's own
+    /// prefix. The UPDATE stage reads the value as the number the attribute holds,
+    /// so a value it cannot read a number out of is reported as the per-attribute
+    /// finding it is ([`SchemaValidationFinding::UnparseableNumber`]): the attribute
+    /// under the `user.` prefix and that nothing could be parsed, in that stage's
+    /// own report.
     ///
     /// An attribute whose values are POINTS IN TIME is reported in its own
     /// sentence instead ([`timestamp_form_message`]), which both stages state the
@@ -651,14 +669,16 @@ impl SchemaValidationStage {
         if let Some(message) = timestamp_form_message(name) {
             return message;
         }
-        let envelope = format!(
-            "1 validation error detected: Value at '{}' failed to satisfy constraint: Member must \
-             satisfy regular expression pattern: {NUMBER_VALUE_PATTERN}",
-            schema_path(name)
-        );
         match self {
-            Self::Registration => format!("{SCHEMA_VALIDATION_PREFIX}{envelope}"),
-            Self::Update => envelope,
+            Self::Registration => format!(
+                "{SCHEMA_VALIDATION_PREFIX}1 validation error detected: Value at '{}' failed to \
+                 satisfy constraint: Member must satisfy regular expression pattern: \
+                 {NUMBER_VALUE_PATTERN}",
+                schema_path(name)
+            ),
+            Self::Update => {
+                schema_validation_report([(name, SchemaValidationFinding::UnparseableNumber)])
+            }
         }
     }
 
@@ -821,6 +841,30 @@ const BOOLEAN_VALUES: [&str; 2] = [FLAG_CONFIRMED, FLAG_UNCONFIRMED];
 /// The `AttributeDataType` whose values are booleans
 /// ([`crate::ops::types::ATTRIBUTE_DATA_TYPE_VALUES`]).
 const BOOLEAN_ATTRIBUTE_DATA_TYPE: &str = "Boolean";
+
+/// Whether `pool`'s schema declares the attribute `name` as one whose values are
+/// BOOLEANS (`SchemaAttributeType.AttributeDataType` of
+/// [`BOOLEAN_ATTRIBUTE_DATA_TYPE`]), so the only values a user of the pool can
+/// hold for it are the two a boolean has ([`BOOLEAN_VALUES`]).
+///
+/// Asked by a caller that reads a boolean out of text written in some other
+/// spelling than the one this service stores it in, so that it can store the
+/// stored spelling instead of refusing the value. An attribute the schema does
+/// not declare, or declares without a data type, declares no booleans: the type
+/// an entry defaults to is [`DEFAULT_ATTRIBUTE_DATA_TYPE`].
+#[must_use]
+pub fn declares_boolean_attribute(pool: &UserPool, name: &str) -> bool {
+    pool.schema_attribute(name)
+        .and_then(|entry| entry.attribute_data_type.as_deref())
+        .is_some_and(|data_type| data_type == BOOLEAN_ATTRIBUTE_DATA_TYPE)
+}
+
+/// The value this service STORES for the boolean `flag`, as the strings every
+/// attribute value is carried as ([`FLAG_CONFIRMED`], [`FLAG_UNCONFIRMED`]).
+#[must_use]
+pub fn stored_boolean(flag: bool) -> &'static str {
+    if flag { FLAG_CONFIRMED } else { FLAG_UNCONFIRMED }
+}
 
 /// The path `pool`'s schema holds the attribute `name` under: a custom attribute
 /// under [`CUSTOM_SCHEMA_PATH`], carrying the name it was declared with rather
@@ -1143,21 +1187,69 @@ impl MfaSettingRequest<'_> {
     }
 }
 
+/// Which MFA factors the POOL a user belongs to turns on
+/// ([`UserPool::mfa_factors_offered`]), which is what an activation the user
+/// cannot receive is judged against: the pool's own configuration of a factor and
+/// the user's enrolment in it are two different preconditions, and the refusal
+/// reports the one that is missing ([`User::set_mfa_preference`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MfaFactorsOffered {
+    /// Whether the pool turns TOTP MFA on: `SoftwareTokenMfaConfigType.Enabled`
+    /// is "the activation state of TOTP MFA" for a user pool (this service's
+    /// model), so a pool no `SetUserPoolMfaConfig` turned it on for offers the
+    /// factor to nobody.
+    pub software_token: bool,
+}
+
 /// Why a submitted MFA preference is refused ([`User::set_mfa_preference`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MfaPreferenceRejection {
     /// The request marks more than one factor as the user's preferred one, which
     /// is a conflict within the request itself.
     TwoPreferred,
-    /// The `UserMFASettingList` setting the request asks to ACTIVATE while the
-    /// user holds no delivery configuration for it.
+    /// The `UserMFASettingList` setting the request asks to ACTIVATE while no
+    /// delivery configuration the factor would reach the user through is in
+    /// place.
     NoDeliveryConfig(String),
+    /// The request asks to ACTIVATE software token MFA in a pool that DOES turn
+    /// that factor on, for a user that has not verified an authenticator for it:
+    /// the configuration the factor is turned on with is in place and it is the
+    /// user's own enrolment that is missing.
+    SoftwareTokenNotVerified,
     /// The request asks for a factor to be the user's PREFERRED one while not
     /// activating it: a factor that is off is not one a user prefers.
     PreferredWhileDisabled,
 }
 
 impl MfaPreferenceRejection {
+    /// Which precondition of ACTIVATING the `UserMFASettingList` setting
+    /// `setting` a user that holds no delivery configuration for it is missing,
+    /// given what its pool offers ([`MfaFactorsOffered`]) and whether the user
+    /// has STARTED its own enrolment in the factor.
+    ///
+    /// Activating a factor needs TWO things: the pool's own configuration of that
+    /// factor, which `SetUserPoolMfaConfig` writes, and the user's enrolment in
+    /// it ([`User::holds_mfa_delivery_config`]). The verification sentence
+    /// ([`SOFTWARE_TOKEN_NOT_VERIFIED_MESSAGE`]) is about a verification the user
+    /// has BEGUN and not finished, so it is reported only where every other step
+    /// is already done: the pool turns TOTP MFA on AND the user holds the private
+    /// key an association minted for it ("a unique private key that Amazon
+    /// Cognito generates and returns in the API response",
+    /// `AssociateSoftwareToken` in this service's model) while no verification has
+    /// succeeded. A user that has registered no authenticator at all — whatever
+    /// the pool turns on — is missing the delivery configuration the factor would
+    /// reach it through, which is what the refusal then reports, naming the
+    /// setting the request asked for.
+    ///
+    /// A pure function of its arguments: it decides what the refusal reports and
+    /// reads or writes nothing stored.
+    pub fn for_activation(setting: &str, offered: MfaFactorsOffered, enrolling: bool) -> Self {
+        if setting == SOFTWARE_TOKEN_MFA_SETTING && offered.software_token && enrolling {
+            return Self::SoftwareTokenNotVerified;
+        }
+        Self::NoDeliveryConfig(setting.to_string())
+    }
+
     /// What the refusal reports.
     ///
     /// A request marking two factors preferred reports the conflict and the one
@@ -1165,23 +1257,28 @@ impl MfaPreferenceRejection {
     /// be set as preferred" (`SetUserMFAPreference` in this service's model), so
     /// what is refused is the pair of preferences rather than either factor.
     ///
-    /// An activation the user cannot receive reports the delivery configuration
-    /// the factor would reach the user through, naming the factor the request
-    /// asked for — the same sentence for EVERY factor, the recorded refusal of a
-    /// `SOFTWARE_TOKEN_MFA` activation included: what the user is missing is the
-    /// configuration that factor is turned on with, whether that is a message
-    /// medium or a registered authenticator, and the only part taken from the
-    /// request is the `UserMFASettingList` setting it named. A preference over a
-    /// factor the request leaves off reports that alone and names NO factor, a
-    /// factor that is off not being one a user prefers, so the refusal is about
-    /// the preference rather than about any one factor. Nothing stored is
-    /// disclosed by any of them.
+    /// An activation no delivery configuration is in place for reports that
+    /// configuration, naming the factor the request asked for — the same sentence
+    /// for every factor, whether what is missing is a message medium or the
+    /// pool's activation of TOTP MFA — and the only part taken from the request
+    /// is the `UserMFASettingList` setting it named. Where the pool DOES turn
+    /// software token MFA on and only the user's own authenticator is
+    /// unverified, the refusal reports that step instead
+    /// ([`SOFTWARE_TOKEN_NOT_VERIFIED_MESSAGE`]), so the two preconditions a
+    /// caller has to satisfy are told apart: an administrator's pool
+    /// configuration and the user's own enrolment.
+    ///
+    /// A preference over a factor the request leaves off reports that alone and
+    /// names NO factor, a factor that is off not being one a user prefers, so
+    /// the refusal is about the preference rather than about any one factor.
+    /// Nothing stored is disclosed by any of them.
     pub fn message(&self) -> String {
         match self {
             Self::TwoPreferred => TWO_PREFERRED_MFA_TYPES_MESSAGE.to_string(),
             Self::NoDeliveryConfig(setting) => {
                 format!("User does not have delivery config set to turn on {setting}")
             }
+            Self::SoftwareTokenNotVerified => SOFTWARE_TOKEN_NOT_VERIFIED_MESSAGE.to_string(),
             Self::PreferredWhileDisabled => "Can't mark a disabled mfa as preferred".to_string(),
         }
     }
@@ -1196,6 +1293,24 @@ impl MfaPreferenceRejection {
 /// were marked does not change that only one preference can be held.
 pub const TWO_PREFERRED_MFA_TYPES_MESSAGE: &str =
     "Two MFA types marked as preferred, only one is allowed.";
+
+/// The sentence an activation of software token MFA is refused with when the pool
+/// turns that factor on, the user has STARTED registering an authenticator for it
+/// and no verification of that authenticator has succeeded.
+///
+/// "Users must register a TOTP authenticator before they set this as their
+/// preferred MFA method" (`SetUserMFAPreference.SoftwareTokenMfaSettings` in this
+/// service's model) and a verification "marks the user's software token MFA
+/// status as verified" (`VerifySoftwareToken`), so the step this user still owes
+/// is its own verification rather than anything an administrator configures for
+/// the pool. It is the sentence for a registration already UNDER WAY: a user that
+/// has associated no software token at all is missing the delivery configuration
+/// the factor would reach it through, and is refused for that instead
+/// ([`MfaPreferenceRejection::for_activation`]).
+///
+/// Entirely fixed text, with no part taken from the request or from state:
+/// neither the user, nor the pool, nor the factor's setting name appears in it.
+pub const SOFTWARE_TOKEN_NOT_VERIFIED_MESSAGE: &str = "User has not verified software token mfa";
 
 /// Why a submitted `MFAOptionListType` configures no SMS MFA option
 /// ([`sms_mfa_options`]).

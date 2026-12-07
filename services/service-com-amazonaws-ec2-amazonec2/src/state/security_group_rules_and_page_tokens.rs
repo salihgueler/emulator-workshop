@@ -1419,7 +1419,8 @@ impl ComAmazonawsEc2Amazonec2State {
     ///
     /// Everything the service itself owns is derived here rather than taken from the
     /// caller — the id, the MAC address built from it, the owning account, the private DNS
-    /// name of its primary address and the `available` status of an unattached interface — so
+    /// name of its primary address and the status it starts in (`in-use` for an interface
+    /// something already holds, the `pending` a create answers for one nothing does) — so
     /// two writers cannot report the same interface differently.
     ///
     /// The addresses the interface takes leave the subnet: "`AvailableIpAddressCount` - The
@@ -1475,14 +1476,22 @@ impl ComAmazonawsEc2Amazonec2State {
         let retained_bytes =
             network_interface_spec_bytes(&spec).saturating_add(STORED_RECORD_OVERHEAD_BYTES);
         // "The status of the network interface" (`NetworkInterface$Status`): an interface
-        // something holds is `in-use` and one nothing holds is `available`. Derived here
-        // rather than taken from the writer, so a stored interface cannot claim to be
-        // `available` while something holds it — and derived on the same terms a later read
-        // asks ([`ComAmazonawsEc2Amazonec2State::network_interface_is_held`]): an attachment
-        // that has not been taken away holds it, and so does the SERVICE that created it to
-        // serve a resource of the account, for as long as that resource exists. A create the
-        // CALLER made for itself attaches nothing and names no such service, so it always
-        // gets `available`.
+        // something holds is `in-use`. Derived here rather than taken from the writer, so a
+        // stored interface cannot claim to be free while something holds it — and derived on
+        // the same terms a later read asks
+        // ([`ComAmazonawsEc2Amazonec2State::network_interface_is_held`]): an attachment that
+        // has not been taken away holds it, and so does the SERVICE that created it to serve
+        // a resource of the account, for as long as that resource exists.
+        //
+        // An interface nothing holds is one a caller created for itself, and it comes to rest
+        // in [`NETWORK_INTERFACE_STATUS_AVAILABLE`] the instant it exists: every READ of a
+        // freshly created interface — by id and through a filter, however long after the create
+        // — reports it `available`, so there is no status a read could report before that one.
+        // Only an attachment moves it off that resting status afterwards
+        // ([`ATTACHMENT_STATUS_ATTACHING`] and the rest of the attachment lifecycle). The
+        // [`NETWORK_INTERFACE_STATUS_PENDING`] the create's OWN answer carries is the status at
+        // the instant of minting and belongs to that answer alone
+        // ([`crate::ops::create_network_interface`]).
         let held = spec
             .attachment
             .as_ref()
@@ -1781,6 +1790,33 @@ pub const SECURITY_GROUP_VPC_ASSOCIATION_STATE_DISASSOCIATING: &str = "disassoci
 /// pair holds the group in no VPC and may be associated again.
 pub const SECURITY_GROUP_VPC_ASSOCIATION_STATE_DISASSOCIATED: &str = "disassociated";
 
+/// The code EC2 answers a disassociate that a network interface still depends on:
+/// `SecurityGroupVpcAssociationInUse`, the association's own in-use code rather than the
+/// generic `DependencyViolation`.
+pub const SECURITY_GROUP_VPC_ASSOCIATION_IN_USE: &str = "SecurityGroupVpcAssociationInUse";
+
+/// The sentence EC2 answers beside [`SECURITY_GROUP_VPC_ASSOCIATION_IN_USE`]: the condition
+/// the operation's own documentation states — "you cannot disassociate the security group if
+/// any Elastic network interfaces in the associated VPC are still associated with the security
+/// group" (`DisassociateSecurityGroupVpc`).
+///
+/// FIXED text: it names neither the group nor the VPC, so nothing of the request is
+/// interpolated into it.
+pub const SECURITY_GROUP_VPC_ASSOCIATION_IN_USE_MESSAGE: &str =
+    "You cannot disassociate the security group if any Elastic network interfaces in the \
+     associated VPC are still associated with the security group";
+
+/// Refuse a disassociate while an interface in that VPC is still using the group: HTTP 400
+/// [`SECURITY_GROUP_VPC_ASSOCIATION_IN_USE`] with
+/// [`SECURITY_GROUP_VPC_ASSOCIATION_IN_USE_MESSAGE`].
+pub fn security_group_vpc_association_in_use<E>() -> Scaffolded<E> {
+    Scaffolded::service_error(
+        SECURITY_GROUP_VPC_ASSOCIATION_IN_USE,
+        400,
+        SECURITY_GROUP_VPC_ASSOCIATION_IN_USE_MESSAGE,
+    )
+}
+
 /// The largest number of security group VPC associations this in-memory store holds.
 ///
 /// A capacity bound in the same style as [`MAX_SECURITY_GROUPS`], not an AWS quota: each
@@ -1964,6 +2000,41 @@ impl ComAmazonawsEc2Amazonec2State {
             })
             .collect()
     }
+
+    /// Whether the account's security group `group_id` may be applied to a network interface
+    /// in the VPC `vpc_id` at `now`.
+    ///
+    /// "Gets security groups that can be associated by the Amazon Web Services account
+    /// making the request with network interfaces in the specified VPC"
+    /// (`GetSecurityGroupsForVpc`): a group can be used by an interface in a VPC when it was
+    /// CREATED in that VPC, or when `AssociateSecurityGroupVpc` has associated it with that
+    /// VPC and the association has reached
+    /// [`SECURITY_GROUP_VPC_ASSOCIATION_STATE_ASSOCIATED`] — an association the clock has not
+    /// established yet carries nothing, so the group it names is not usable in the VPC yet
+    /// either.
+    ///
+    /// The ONE definition of that rule, so every operation that applies a group to an
+    /// interface scopes the same set of groups, and a group a caller associated with a
+    /// second VPC is usable there as soon as `DescribeSecurityGroupVpcAssociations` reports
+    /// the association established.
+    pub fn security_group_usable_in_vpc(
+        &self,
+        group_id: &str,
+        vpc_id: &str,
+        now: Instant,
+    ) -> bool {
+        let Some(group) = self.security_groups.get(group_id) else {
+            return false;
+        };
+        if group.vpc_id.as_deref() == Some(vpc_id) {
+            return true;
+        }
+        self.security_group_vpc_associations
+            .get(&(group_id.to_string(), vpc_id.to_string()))
+            .is_some_and(|record| {
+                record.state_at(now) == SECURITY_GROUP_VPC_ASSOCIATION_STATE_ASSOCIATED
+            })
+    }
 }
 
 /// The id of the security group a request names, whether it named it by `GroupId` or by
@@ -2051,6 +2122,58 @@ pub fn invalid_permission_not_found<E>() -> Scaffolded<E> {
 /// codes, "InvalidSecurityGroupRuleId.Malformed").
 pub const INVALID_SECURITY_GROUP_RULE_ID_MALFORMED: &str = "InvalidSecurityGroupRuleId.Malformed";
 
+/// The word EC2 names one SIDE of a security group's rules with: "indicates whether the
+/// security group rule is an outbound rule" (`SecurityGroupRule$IsEgress`) — outbound rules
+/// are the egress side and inbound rules the ingress side, which is also how the operations
+/// that work on one side are named.
+pub fn security_group_rule_direction(is_egress: bool) -> &'static str {
+    if is_egress { "egress" } else { "ingress" }
+}
+
+/// The API name of `revoke-security-group-ingress`/`-egress`, which the refusals below name
+/// as the request a rule id arrived in.
+pub const REVOKE_SECURITY_GROUP_RULE_API: &str = "revoke-security-group";
+
+/// Hold a DIRECTION-SCOPED operation of `group_id` to a rule id that names a rule it may
+/// work on, resolved across BOTH sides of that group's rules.
+///
+/// A security group rule id names ONE rule of the group that holds it, whichever side that
+/// rule is on, so a request of the group's OTHER side named a real rule and asked the wrong
+/// operation about it: a bad parameter value, which EC2 answers by naming the rule, the side
+/// it is really on and the request it arrived in — not a rule that does not exist. An id the
+/// group holds no rule under on either side is the one thing the not-found class says.
+///
+/// `api` is the operation's own name without its direction
+/// ([`REVOKE_SECURITY_GROUP_RULE_API`]); the request is named with the direction the caller's
+/// operation works in, the rule with the side it is really on.
+pub fn require_security_group_rule_in_group<E>(
+    store: &ComAmazonawsEc2Amazonec2State,
+    group_id: &str,
+    is_egress: bool,
+    rule_id: &str,
+    api: &str,
+) -> Result<(), Scaffolded<E>> {
+    let Some(record) = store
+        .security_group_rules
+        .get(rule_id)
+        .filter(|record| record.rule.group_id.as_deref() == Some(group_id))
+    else {
+        // This group holds no rule under that id, on either side.
+        return Err(invalid_security_group_rule_id_not_found(rule_id));
+    };
+    let held_is_egress = record.rule.is_egress.unwrap_or(false);
+    if held_is_egress != is_egress {
+        return Err(invalid_parameter_value(format!(
+            "The security group rule ID '{echoed}' is an {held} rule and may not be \
+             specified in a {api}-{asked} request.",
+            echoed = echoed_resource_id(rule_id),
+            held = security_group_rule_direction(held_is_egress),
+            asked = security_group_rule_direction(is_egress),
+        )));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Security group rules
 // ---------------------------------------------------------------------------
@@ -2111,7 +2234,59 @@ pub fn protocol_requires_port_range(protocol: &str) -> bool {
 /// Whether `protocol` names ICMP or ICMPv6, whose `FromPort`/`ToPort` are an ICMP type and
 /// code rather than ports (`IpPermission$FromPort`).
 pub fn protocol_is_icmp(protocol: &str) -> bool {
-    protocol.eq_ignore_ascii_case(IP_PROTOCOL_ICMP) || protocol.eq_ignore_ascii_case(IP_PROTOCOL_ICMPV6)
+    protocol.eq_ignore_ascii_case(IP_PROTOCOL_ICMP)
+        || protocol.eq_ignore_ascii_case(IP_PROTOCOL_ICMPV6)
+}
+
+/// The IANA protocol number of ICMPv6 — the same number a network ACL entry names the
+/// protocol by ([`NETWORK_ACL_PROTOCOL_ICMPV6`], "if you specify protocol 58 (ICMPv6)"), and
+/// the form EC2 names it in the refusal [`validate_icmpv6_ip_range_port_range`] builds.
+pub const IP_PROTOCOL_NUMBER_ICMPV6: i32 = NETWORK_ACL_PROTOCOL_ICMPV6;
+
+/// Whether `protocol` names ICMPv6, in either of the two spellings
+/// `IpPermission$IpProtocol` admits: "the IP protocol name (`tcp`, `udp`, `icmp`, `icmpv6`)
+/// or number (see Protocol Numbers)" — the word, or the protocol's own number.
+pub fn protocol_is_icmpv6(protocol: &str) -> bool {
+    protocol.eq_ignore_ascii_case(IP_PROTOCOL_ICMPV6)
+        || protocol.trim().parse::<i32>() == Ok(IP_PROTOCOL_NUMBER_ICMPV6)
+}
+
+/// Hold an ICMPv6 rule whose peer is an IP address range to the port range such a rule may
+/// carry: no type and code at all, or the pair that stands for every type and code.
+///
+/// "For `icmpv6`, the port range is optional; if you omit the port range, traffic for all
+/// types and codes is allowed" (`IpPermission$IpProtocol`) — and where the rule's peer is an
+/// address range rather than a prefix list or another security group, those are the only two
+/// forms the range may take: EC2 refuses any other type/code pair instead of storing a rule
+/// that would never match. The refusal names the protocol by its own number, the way EC2
+/// words it.
+pub fn validate_icmpv6_ip_range_port_range<E>(
+    protocol: &str,
+    permission: &IpPermission,
+) -> Result<(), Scaffolded<E>> {
+    if !protocol_is_icmpv6(protocol) {
+        return Ok(());
+    }
+    // The peer forms that ARE an address range: an `IpRange$CidrIp` and an
+    // `Ipv6Range$CidrIpv6` are the two address families of one peer, while a prefix list and
+    // a referenced security group are peers of other kinds.
+    let names_ip_range = permission.ip_ranges.iter().flatten().count()
+        + permission.ipv6_ranges.iter().flatten().count()
+        > 0;
+    if !names_ip_range {
+        return Ok(());
+    }
+    if matches!(
+        (permission.from_port, permission.to_port),
+        (None, None) | (Some(ALL_PORTS), Some(ALL_PORTS))
+    ) {
+        return Ok(());
+    }
+    Err(invalid_parameter_value(format!(
+        "When protocol is {IP_PROTOCOL_NUMBER_ICMPV6} and remote-ip-range is specified, port \
+         range must either not be specified or must be specified as from={ALL_PORTS} and \
+         to={ALL_PORTS}."
+    )))
 }
 
 /// Whether `protocol` is one whose rules HAVE a port range: the four protocols the model
@@ -2169,14 +2344,28 @@ pub fn permission_port_range(
     (None, None)
 }
 
+/// The word a security group rule names every protocol with, beside the number `-1`.
+///
+/// "Use `-1` to specify all protocols" (`IpPermission$IpProtocol`) is the value the member
+/// carries, and EC2 reads this word as that same value — it is what the console and the CLI
+/// show an all-protocols rule as, and what `DescribeSecurityGroups` reports as `-1`. So it is
+/// an ALIAS folded onto [`ALL_IP_PROTOCOLS`] rather than a protocol of its own: a rule
+/// authorized under either spelling is one rule, stored and reported as `-1`.
+pub const ANY_IP_PROTOCOL_KEYWORD: &str = "all";
+
 /// `protocol` in the one form a stored rule carries it in.
 ///
 /// The model spells every protocol name in lower case (`tcp`, `udp`, `icmp`, `icmpv6` —
 /// `IpPermission$IpProtocol`), so a name is stored folded to it the way a CIDR is stored
 /// canonicalised: one rule then has one stored form however the request spelled it, and a
-/// duplicate is recognised as one. A protocol NUMBER has only one spelling and is kept as
-/// it was written.
+/// duplicate is recognised as one. The word for every protocol ([`ANY_IP_PROTOCOL_KEYWORD`])
+/// is folded onto the number the model gives for it. A protocol NUMBER has only one spelling
+/// and is kept as it was written.
 pub fn canonical_ip_protocol(protocol: &str) -> String {
+    let protocol = protocol.trim();
+    if protocol.eq_ignore_ascii_case(ANY_IP_PROTOCOL_KEYWORD) {
+        return ALL_IP_PROTOCOLS.to_string();
+    }
     for named in [
         IP_PROTOCOL_TCP,
         IP_PROTOCOL_UDP,
@@ -2273,41 +2462,59 @@ pub const MAX_PROTOCOL_NUMBER: i32 = 255;
 pub const PEERING_STATUSES: &[&str] =
     crate::ops::types::VPC_PEERING_CONNECTION_STATE_REASON_CODE_VALUES;
 
-/// The protocol `permission` names, refused when it names none or names one no rule may
-/// carry. `member` is the REQUEST PATH the permission arrived on — `ipPermissions.<n>` for an
-/// authorize, `securityGroupRules.<n>.securityGroupRule` for a modify — so a refusal names
-/// the member of the caller's own request it has to fix rather than a member of another
+/// The protocol `permission` names, in the one form it is stored in
+/// ([`canonical_ip_protocol`]) — refused when it names none or names one no rule may carry.
+/// `member` is the REQUEST PATH the permission arrived on — `ipPermissions.<n>` for an
+/// authorize, `securityGroupRules.<n>.securityGroupRule` for a modify — so a MISSING protocol
+/// names the member of the caller's own request it has to fix rather than a member of another
 /// operation's.
 ///
 /// "The IP protocol name (`tcp`, `udp`, `icmp`, `icmpv6`) or number (see Protocol Numbers).
 /// Use `-1` to specify all protocols" (`IpPermission$IpProtocol`) — so a protocol is one of
-/// those four names, a number a single byte holds, or `-1`.
-pub fn validated_ip_protocol<'a, E>(
-    permission: &'a IpPermission,
+/// those four names, a number a single byte holds, `-1`, or the word for the same thing
+/// ([`ANY_IP_PROTOCOL_KEYWORD`]). Every token is read case-insensitively and answered in its
+/// canonical form, so what the rest of the handler sees never depends on how the request
+/// spelled it.
+pub fn validated_ip_protocol<E>(
+    permission: &IpPermission,
     member: &str,
-) -> Result<&'a str, Scaffolded<E>> {
+) -> Result<String, Scaffolded<E>> {
     let protocol = permission
         .ip_protocol
         .as_deref()
-        .filter(|protocol| !protocol.is_empty())
+        .filter(|protocol| !protocol.trim().is_empty())
         .ok_or_else(|| {
             missing_parameter(format!(
                 "The request must contain the parameter {member}.ipProtocol"
             ))
         })?;
-    if !ip_protocol_is_known(protocol) {
-        return Err(invalid_parameter_value(format!(
-            "Invalid IP protocol '{protocol}' for {member}: use a protocol \
-             name ({IP_PROTOCOL_TCP}, {IP_PROTOCOL_UDP}, {IP_PROTOCOL_ICMP}, \
-             {IP_PROTOCOL_ICMPV6}), a protocol number between 0 and {MAX_PROTOCOL_NUMBER}, \
-             or {ALL_IP_PROTOCOLS} for all protocols"
-        )));
+    let canonical = canonical_ip_protocol(protocol);
+    if !ip_protocol_is_known(&canonical) {
+        return Err(unknown_ip_protocol(protocol));
     }
-    Ok(protocol)
+    Ok(canonical)
+}
+
+/// Refuse a token that names no IP protocol: HTTP 400 [`INVALID_PARAMETER_VALUE`].
+///
+/// The sentence is the one EC2 answers an unreadable protocol with, fixed text around the
+/// value the REQUEST sent — the thing the caller has to fix — and it names no member and no
+/// entry number of ours: the value alone is what is wrong with the request. The echo is held
+/// to [`MAX_ECHOED_RESOURCE_ID_CHARS`], the ceiling this crate repeats every caller-chosen
+/// value back under, because `IpPermission$IpProtocol` is a bare string the model bounds
+/// nowhere.
+pub fn unknown_ip_protocol<E>(protocol: &str) -> Scaffolded<E> {
+    invalid_parameter_value(format!(
+        "Invalid value '{echoed}' for IP protocol. Unknown protocol.",
+        echoed = echoed_resource_id(protocol),
+    ))
 }
 
 /// Whether `protocol` is a protocol a rule may name: one of the four names the model
-/// lists, a protocol number, or `-1` for every protocol (`IpPermission$IpProtocol`).
+/// lists, a protocol number, or `-1` for every protocol (`IpPermission$IpProtocol`). A
+/// security group rule's protocol is asked this of in its canonical form
+/// ([`canonical_ip_protocol`]), which is where the word for every protocol is folded onto
+/// `-1`.
 pub fn ip_protocol_is_known(protocol: &str) -> bool {
     if protocol == ALL_IP_PROTOCOLS {
         return true;
@@ -2368,9 +2575,18 @@ pub fn validate_ip_permission_port_range<E>(
     };
     for (port_member, value) in [("fromPort", from_port), ("toPort", to_port)] {
         if value != ALL_PORTS && !(0..=highest).contains(&value) {
+            // The member a value outside what it admits is reported as is the WIRE member it
+            // arrived in — `fromPort` or `toPort` — and not an entry number of ours: EC2's
+            // refusals about a rule's ports name neither `ipPermissions` nor its position,
+            // which is what the recorded refusal of an out-of-order range shows
+            // ([`invalid_tcp_udp_port_range`]). The sentence states the range that member
+            // admits: the value that stands for all of them, and every number up to the
+            // highest this protocol has — ports for TCP and UDP, an ICMP type and code for
+            // ICMP ("this is the ICMP type", "this is the ICMP code" —
+            // `IpPermission$FromPort` and `$ToPort`).
             return Err(invalid_parameter_value(format!(
-                "Invalid value '{value}' for {member}.{port_member}: it must be \
-                 between 0 and {highest}, or {ALL_PORTS} for all values"
+                "Invalid value '{value}' for {port_member}. Value must be between \
+                 {ALL_PORTS} and {highest}."
             )));
         }
     }
@@ -2388,14 +2604,20 @@ pub fn validate_ip_permission_port_range<E>(
         // `$ToPort`), so there is no order between them to hold.
         && !protocol_is_icmp(protocol)
     {
-        // The range is the member EC2 reports as the bad VALUE, and the sentence it words
-        // that with is fixed text around the two ends as the request sent them, with no
-        // member name and no entry number of ours in it.
-        return Err(invalid_parameter_value(format!(
-            "Invalid TCP/UDP port range({from_port}:{to_port})"
-        )));
+        return Err(invalid_tcp_udp_port_range(from_port, to_port));
     }
     Ok(())
+}
+
+/// Refuse a TCP or UDP rule whose two port members are not a port range: HTTP 400
+/// [`INVALID_PARAMETER_VALUE`], `Invalid TCP/UDP port range(<fromPort>:<toPort>)`.
+///
+/// The RANGE is what EC2 reports as the bad value, and the sentence it words that with is
+/// fixed text around the two ends as the REQUEST sent them, with no member name and no entry
+/// number of ours in it — the sentence the wire corpus records for a range that ends before it
+/// starts. The ONE place it lives, so no handler words it a second way.
+fn invalid_tcp_udp_port_range<E>(from_port: i32, to_port: i32) -> Scaffolded<E> {
+    invalid_parameter_value(format!("Invalid TCP/UDP port range({from_port}:{to_port})"))
 }
 
 /// Hold a rule's description to the bounds the model publishes for one.
@@ -2552,6 +2774,33 @@ pub fn prepared_ip_permission<E>(
 pub const RESOURCES_IN_DIFFERENT_NETWORKS: &str =
     "You have specified two resources that belong to different networks.";
 
+/// How EC2 states a launch it will not carry out because a security group it names cannot be
+/// applied to an interface in the network the instance is placed in: "Security group `<group>`
+/// and subnet `<subnet>` belong to different networks." The ids of the pair it would not
+/// launch are the only variable parts; the rest is fixed text.
+///
+/// THE ONE wording of that refusal: the launch EC2 itself refuses states it
+/// (`crate::ops::run_instances`), and so does the reason a CONSUMER of a launch records when it
+/// asks whether EC2 would carry one out — the capacity change of an Auto Scaling group
+/// (`service-com-amazonaws-autoscaling-autoscaling-2011-01-01`'s `state::ec2_instances`) — so
+/// the two cannot drift.
+pub fn launch_security_group_vpc_mismatch_message(group_id: &str, subnet_id: &str) -> String {
+    format!("Security group {group_id} and subnet {subnet_id} belong to different networks.")
+}
+
+/// Refuse a rule whose referenced security group is in a network of its own: HTTP 400
+/// [`crate::state::INVALID_GROUP_NOT_FOUND`] with [`RESOURCES_IN_DIFFERENT_NETWORKS`].
+///
+/// The ONE place that refusal is built, so a reference the request spelled as an ID and one it
+/// spelled as a NAME cannot word the same cross-network reference two ways.
+pub fn resources_in_different_networks<E>() -> Scaffolded<E> {
+    Scaffolded::service_error(
+        INVALID_GROUP_NOT_FOUND,
+        400,
+        RESOURCES_IN_DIFFERENT_NETWORKS.to_string(),
+    )
+}
+
 /// One referenced-group grant in the form the rule that names it is stored in: the group by
 /// the ID a rule references it by, and the account that owns it.
 ///
@@ -2661,18 +2910,24 @@ pub fn prepared_user_id_group_pair<E>(
                     // this class, the generic sentence it answers whenever two resources a
                     // request names sit in different networks, which names neither the group
                     // nor either network.
-                    return Err(Scaffolded::service_error(
-                        INVALID_GROUP_NOT_FOUND,
-                        400,
-                        RESOURCES_IN_DIFFERENT_NETWORKS.to_string(),
-                    ));
+                    return Err(resources_in_different_networks());
                 }
             }
             group_id.to_string()
         }
-        (None, Some(group_name)) => store
-            .security_group_id_for_name(vpc_id, group_name)
-            .ok_or_else(|| invalid_group_not_found(group_name))?,
+        // A NAME names at most one group per VPC ("names are case-insensitive and must be
+        // unique within the VPC"), so it is resolved inside the rule's own VPC — and a name
+        // the account holds a group under in ANOTHER VPC is the same cross-network reference
+        // the id arm above refuses, worded the same way: which network the referenced group is
+        // in is a fact of that group, not of how the request spelled the reference. Only a
+        // name no group of the account answers to is a group that is not there.
+        (None, Some(group_name)) => match store.security_group_id_for_name(vpc_id, group_name) {
+            Some(group_id) => group_id,
+            None if store.security_group_named_in_another_vpc(vpc_id, group_name) => {
+                return Err(resources_in_different_networks())
+            }
+            None => return Err(invalid_group_not_found(group_name)),
+        },
         (None, None) => {
             return Err(invalid_permission_malformed(format!(
                 "{member} names a security group with neither a groupId nor \
@@ -2881,19 +3136,6 @@ pub fn carrier_gateway_limit_exceeded<E>(message: impl Into<String>) -> Scaffold
     Scaffolded::service_error(CARRIER_GATEWAY_LIMIT_EXCEEDED, 400, message)
 }
 
-/// `InvalidVpcId.Malformed` (HTTP 400): the ONE code the surfaces that answer a single
-/// refusal for every `VpcId` they cannot resolve carry, whatever the value's shape.
-///
-/// The code is spelled `Id` rather than `ID` and says `Malformed` rather than `NotFound`,
-/// which is a DIVERGENCE from [`INVALID_VPC_ID_NOT_FOUND`], the code the rest of this
-/// crate answers for a VPC id the account holds no VPC for. It is what the recorded
-/// `GetSecurityGroupsForVpc` refusal carries for a WELL-FORMED VPC id the account holds no
-/// VPC for: that surface asks one question of the member — does it name a VPC this account
-/// has — and answers the one code whatever the value's shape. A surface recorded DRAWING
-/// the malformed/not-found distinction answers [`INVALID_VPC_ID_MALFORMED`] and
-/// [`INVALID_VPC_ID_NOT_FOUND`] instead ([`vpc_id_is_malformed`]).
-pub const INVALID_VPC_ID_MALFORMED_ONE_CODE: &str = "InvalidVpcId.Malformed";
-
 /// The id prefix a VPC is minted with, as every reading of a VPC id here spells it and as
 /// the model's own id pattern reads (`^vpc-([0-9a-f]{8}|[0-9a-f]{17})$`).
 pub const VPC_ID_PREFIX: &str = "vpc";
@@ -2907,40 +3149,22 @@ pub const VPC_ID_PREFIX: &str = "vpc";
 /// always named in full.
 pub const MAX_ECHOED_VPC_ID_CHARS: usize = 128;
 
-/// Refuse a `VpcId` the surfaces recorded answering this refusal cannot resolve: HTTP 400
-/// [`INVALID_VPC_ID_MALFORMED_ONE_CODE`] (`InvalidVpcId.Malformed`), with the sentence
-/// those recordings carry — `The vpc ID '<value>' is malformed`, built from the value the
-/// request sent and bounded by [`MAX_ECHOED_VPC_ID_CHARS`].
-///
-/// Answered whatever the value's SHAPE: a well-formed id with no VPC behind it gets it as
-/// well as a value that is no VPC id at all, which is what those recordings show — the
-/// surface asks ONE question of the member (does it name a VPC this account holds) and
-/// answers one code. It is NOT the code for every unresolvable `VpcId` of this service:
-/// WHICH refusal an operation answers is a fact of the operation, and the ones recorded
-/// drawing the distinction keep [`vpc_id_is_malformed`] and [`invalid_vpc_id_not_found`].
-pub fn invalid_vpc_id_malformed<E>(vpc_id: &str) -> Scaffolded<E> {
-    let echoed: String = vpc_id.chars().take(MAX_ECHOED_VPC_ID_CHARS).collect();
-    Scaffolded::service_error(
-        INVALID_VPC_ID_MALFORMED_ONE_CODE,
-        400,
-        format!("The vpc ID '{echoed}' is malformed"),
-    )
-}
-
-/// Refuse a value a surface that DRAWS the malformed/not-found distinction cannot read as a
-/// VPC id at all: HTTP 400 [`INVALID_VPC_ID_MALFORMED`] — `InvalidVpcID.Malformed`, spelt
-/// `ID` the way its not-found half [`INVALID_VPC_ID_NOT_FOUND`] is — with the sentence EC2
-/// words a malformed VPC id with, `The vpc ID '<value>' is malformed`, built from the value
-/// the request sent and bounded by [`MAX_ECHOED_VPC_ID_CHARS`].
+/// Refuse a value a surface cannot read as a VPC id, and one a surface that asks a single
+/// question of the member cannot resolve at all: HTTP 400 [`INVALID_VPC_ID_MALFORMED`]
+/// (`InvalidVpcId.Malformed`), with the sentence EC2 words a malformed VPC id with —
+/// `The vpc ID '<value>' is malformed`, built from the value the request sent and bounded by
+/// [`MAX_ECHOED_VPC_ID_CHARS`].
 ///
 /// The FORM half of the pair [`invalid_vpc_id_not_found`] is the existence half of, for a
-/// surface that asks the two questions in EC2's order — `CreateCarrierGateway` is recorded
-/// answering that not-found half for a well-formed VPC id the account holds no VPC for, so
-/// its refusal of a value that is no VPC id at all is this one. The surfaces recorded
-/// answering ONE code whatever the value's shape keep
-/// [`invalid_vpc_id_malformed`]'s `InvalidVpcId.Malformed` instead; the two sentences are
-/// identical, only the code's spelling differs, which is what those recordings carry.
-pub fn vpc_id_is_malformed<E>(vpc_id: &str) -> Scaffolded<E> {
+/// surface that asks the two questions in EC2's order: `CreateCarrierGateway` is recorded
+/// answering that not-found half for a readable VPC id the account holds no VPC for, and this
+/// one for a value it cannot read as a VPC id at all. A surface that asks ONE question of the
+/// member instead — does it name a VPC this account holds — answers this same code whatever
+/// the value's shape, which is what the recorded `GetSecurityGroupsForVpc` refusal of a
+/// well-formed id carries. Either way the code is the one spelling EC2 words a malformed VPC
+/// id with; only [`vpc_id_is_not_valid`]'s sentence differs, and that is a fact of the
+/// operation recorded answering it.
+pub fn invalid_vpc_id_malformed<E>(vpc_id: &str) -> Scaffolded<E> {
     let echoed: String = vpc_id.chars().take(MAX_ECHOED_VPC_ID_CHARS).collect();
     Scaffolded::service_error(
         INVALID_VPC_ID_MALFORMED,
@@ -2986,8 +3210,8 @@ impl ComAmazonawsEc2Amazonec2State {
 }
 
 /// Refuse a `VpcId` a surface that draws the malformed/not-found distinction holds no VPC
-/// for: a value it cannot READ as a VPC id is [`vpc_id_is_malformed`], and a readable one is
-/// [`invalid_vpc_id_not_found`].
+/// for: a value it cannot READ as a VPC id is [`invalid_vpc_id_malformed`], and a readable one
+/// is [`invalid_vpc_id_not_found`].
 ///
 /// The ONE place that choice is made for a `VpcId`, so every surface that draws the
 /// distinction asks the two questions in the same order and words each half once.
@@ -2998,7 +3222,7 @@ pub fn unresolvable_vpc_id<E>(
     if store.vpc_id_is_readable(vpc_id) {
         invalid_vpc_id_not_found(vpc_id)
     } else {
-        vpc_id_is_malformed(vpc_id)
+        invalid_vpc_id_malformed(vpc_id)
     }
 }
 

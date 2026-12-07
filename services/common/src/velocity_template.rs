@@ -15,11 +15,15 @@
 //! So this module holds the language and nothing of either service: the SYNTAX ([`parse`],
 //! [`Parse`]) — text, references, the `#set` assignment, the `#if` / `#elseif` / `#else` /
 //! `#end` conditional, the `#foreach` loop, `#break`, `#stop`, the `##` and `#* … *#`
-//! comments, the `#[[ … ]]#` block that is written out unparsed, the expression grammar and
+//! comments, the `#[[ … ]]#` block that is written out unparsed, the `#return` a service may
+//! publish for ending an evaluation early, the expression grammar — whose logical and
+//! relational operators carry both of their spellings, the symbols and the words (`and`, `or`,
+//! `not`, `eq`, `ne`, `lt`, `le`, `gt`, `ge`), and whose list literal spells a RANGE
+//! (`[from..to]`) beside a list of elements — and
 //! the line break a directive's own line ends with — and the VALUE model its operators and
 //! METHODS are defined over ([`truthy`], [`equal`], [`ordering`], [`arithmetic`], [`rendered`],
-//! [`number`], [`method`]), which is JSON because a template's values are the ones its call
-//! carries.
+//! [`number`], [`range_elements`], [`method`]), which is JSON because a template's values are
+//! the ones its call carries.
 //!
 //! Each service drives it from its own renderer: it walks the [`Node`]s this produces,
 //! resolves a [`Reference`] against its own surface, decides WHICH of the value methods it
@@ -44,6 +48,10 @@ pub const MAX_NESTING: usize = 64;
 /// How far one reference may walk: how many members, indexes and calls it may chain. The
 /// same guard, for the recursion a walk into a value takes.
 pub const MAX_ACCESSES: usize = 64;
+
+/// The word spelling of the prefix `!` ([`Parse::unary`]), beside the word spellings of the
+/// binary operators ([`Parse::word_operator`]).
+const WORDED_NOT: [char; 3] = ['n', 'o', 't'];
 
 /// One piece of a parsed template.
 #[derive(Debug, Clone)]
@@ -74,6 +82,13 @@ pub enum Node {
     Break,
     /// `#stop`, which ends the whole evaluation.
     Stop,
+    /// `#return` / `#return(value)`, which ends the whole evaluation and, where it names one,
+    /// makes that value the template's own result.
+    ///
+    /// Not one of Velocity's own directives: AppSync publishes it for a mapping template
+    /// ("return early" from a request or response template), so a renderer whose service does
+    /// not publish it answers it the way it answers any construct it does not perform.
+    Return(Option<Expr>),
 }
 
 /// A reference: the variable it starts at, and how it walks into the value.
@@ -102,6 +117,11 @@ pub enum Expr {
     Interpolated(Vec<Node>),
     Reference(Reference),
     List(Vec<Expr>),
+    /// `[from..to]`: the RANGE, which is the list of every whole number from one end to the
+    /// other, both of them included, and which is what a `#foreach` over a literal range
+    /// iterates. The endpoints are expressions, so either end may be computed
+    /// ([`range_endpoints`] decides what the two of them come to).
+    Range(Box<Expr>, Box<Expr>),
     Map(Vec<(Expr, Expr)>),
     Not(Box<Expr>),
     Negate(Box<Expr>),
@@ -135,18 +155,149 @@ pub enum Terminator {
     ElseIf(Expr),
 }
 
+/// What the grammar would have ACCEPTED where a parse stopped.
+///
+/// A parser states a failure by naming the token it stopped at and the tokens it could have
+/// gone on with, so a caller that words a parse failure the way the language's own parser
+/// words one — one line per accepted token — needs the accepted set beside the position.
+/// Each variant is one POSITION OF THE GRAMMAR rather than one construct: what may follow a
+/// complete operand is the same set wherever that operand sits, bar the token the construct
+/// around it closes with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Expected {
+    /// Nothing the grammar states: the parse stopped against one of this reader's own BOUNDS
+    /// (how deeply a template may nest) or against text the language's own lexer, not its
+    /// parser, refuses — neither of which has an accepted-token set.
+    #[default]
+    Unstated,
+    /// Where an operand must BEGIN: a `#set` value, a condition, an argument, an element.
+    Operand,
+    /// Just past a complete operand, inside a construct that closes with `)`.
+    OperandDoneCloseParen,
+    /// Just past a complete argument of a call: another one follows a comma.
+    OperandDoneArgument,
+    /// Just past a complete element of a `[ … ]` list, or of an index.
+    OperandDoneCloseBracket,
+    /// Just past the FIRST element of a `[ … ]`, which a `..` may still make a RANGE of: the
+    /// only position of the grammar where the range separator is accepted.
+    OperandDoneRange,
+    /// Just past a complete value of a `{ … }` map.
+    OperandDoneCloseCurly,
+    /// Just past a map's key, which its value follows a colon.
+    MapSeparator,
+    /// The `(` a directive's arguments open with.
+    DirectiveArguments,
+    /// The variable a `#set` assigns to or a `#foreach` names.
+    Variable,
+    /// The `=` of a `#set`.
+    Assignment,
+    /// The `in` of a `#foreach`.
+    LoopIn,
+    /// The `#end` an open block is closed by.
+    BlockEnd,
+    /// The `#end`, `#else` or `#elseif` an open conditional is continued or closed by.
+    ConditionalEnd,
+    /// The end of the template: nothing may follow.
+    EndOfTemplate,
+}
+
+impl Expected {
+    /// The accepted tokens, each as the TOKEN IMAGE the language's parser prints for it — a
+    /// named token as `<NAME>`, a token the grammar spells inline as that text in quotes.
+    ///
+    /// The images and the names are the Apache Velocity parser grammar's own
+    /// (`org.apache.velocity.runtime.parser.ParserConstants`: `RPAREN`, `LPAREN`,
+    /// `WHITESPACE`, `IDENTIFIER`, `STRING_LITERAL`, `INTEGER_LITERAL`,
+    /// `FLOATING_POINT_LITERAL`, `TRUE`, `FALSE`, `LOGICAL_NOT`, `LOGICAL_AND`, `LOGICAL_OR`,
+    /// `LOGICAL_LT`, `LOGICAL_LE`, `LOGICAL_GT`, `LOGICAL_GE`, `LOGICAL_EQUALS`,
+    /// `LOGICAL_NOT_EQUALS`, `IN`, `END`, `ELSE`, `ELSEIF`, `EOF`), which is what a diagnostic
+    /// of that parser lists them under; the arithmetic operators, the index and the grouping
+    /// characters are spelled inline by that grammar and so are listed quoted.
+    #[must_use]
+    pub fn tokens(self) -> Vec<&'static str> {
+        // What may follow a COMPLETE operand: the expression may be indexed, the construct
+        // around it may close, space may separate it from either, or a binary operator may
+        // carry the expression on.
+        let after_operand = |closers: &[&'static str]| {
+            let mut tokens = vec![INDEX_TOKEN];
+            tokens.extend_from_slice(closers);
+            tokens.push(WHITESPACE_TOKEN);
+            tokens.extend_from_slice(&ARITHMETIC_TOKENS);
+            tokens.extend_from_slice(&LOGICAL_TOKENS);
+            tokens
+        };
+        match self {
+            Self::Unstated => Vec::new(),
+            Self::Operand => OPERAND_TOKENS.to_vec(),
+            Self::OperandDoneCloseParen => after_operand(&[CLOSE_PAREN_TOKEN]),
+            Self::OperandDoneArgument => after_operand(&[CLOSE_PAREN_TOKEN, COMMA_TOKEN]),
+            Self::OperandDoneCloseBracket => after_operand(&[CLOSE_BRACKET_TOKEN, COMMA_TOKEN]),
+            Self::OperandDoneRange => {
+                after_operand(&[CLOSE_BRACKET_TOKEN, COMMA_TOKEN, RANGE_TOKEN])
+            }
+            Self::OperandDoneCloseCurly => after_operand(&[CLOSE_CURLY_TOKEN, COMMA_TOKEN]),
+            Self::MapSeparator => vec![COLON_TOKEN, WHITESPACE_TOKEN],
+            Self::DirectiveArguments => vec![OPEN_PAREN_TOKEN, WHITESPACE_TOKEN],
+            Self::Variable => vec![IDENTIFIER_TOKEN, WHITESPACE_TOKEN],
+            Self::Assignment => vec![ASSIGN_TOKEN, WHITESPACE_TOKEN],
+            Self::LoopIn => vec![IN_TOKEN, WHITESPACE_TOKEN],
+            Self::BlockEnd => vec![END_TOKEN],
+            Self::ConditionalEnd => vec![END_TOKEN, ELSE_TOKEN, ELSEIF_TOKEN],
+            Self::EndOfTemplate => vec![END_OF_INPUT_TOKEN],
+        }
+    }
+}
+
+/// A parse that did not finish: why it stopped, WHERE it stopped — the index, in CHARACTERS,
+/// the cursor had reached — and what the grammar would have accepted there.
+#[derive(Debug, Clone)]
+pub struct ParseFailure {
+    pub why: String,
+    pub at: usize,
+    pub expected: Expected,
+}
+
 /// Parse a whole template.
 pub fn parse(template: &str) -> Result<Vec<Node>, String> {
+    parse_with_position(template).map_err(|(why, _)| why)
+}
+
+/// Parse a whole template, reporting WHERE the parse stopped beside why it did: the index, in
+/// CHARACTERS, the cursor had reached when the text stopped being a template.
+///
+/// A caller that reports a parse failure the way its own API words one — naming the line, the
+/// column and the token the parse stopped at — needs the position as well as the reason, which
+/// is why this is the parse [`parse`] itself is written in terms of.
+pub fn parse_with_position(template: &str) -> Result<Vec<Node>, (String, usize)> {
+    parse_with_diagnosis(template).map_err(|failure| (failure.why, failure.at))
+}
+
+/// Parse a whole template, reporting everything a DIAGNOSTIC of the failure states: why the
+/// parse stopped, where it stopped and what the grammar would have accepted there
+/// ([`ParseFailure`]).
+///
+/// This is the parse the two above are written in terms of, for a caller that words a parse
+/// failure the way the language's own parser words one.
+pub fn parse_with_diagnosis(template: &str) -> Result<Vec<Node>, ParseFailure> {
     let characters: Vec<char> = template.chars().collect();
-    let mut parse = Parse {
-        src: &characters,
-        at: 0,
-        nesting: 0,
-    };
-    let (nodes, terminator) = parse.block()?;
+    let mut parse = Parse::at(&characters, 0);
+    let parsed = parse.block();
+    let at = parse.at.min(characters.len());
+    let (nodes, terminator) = parsed.map_err(|why| ParseFailure {
+        why,
+        at,
+        expected: parse.expected,
+    })?;
     match terminator {
         Terminator::Eof => Ok(nodes),
-        _ => Err(UNEXPECTED_DIRECTIVE.to_string()),
+        // A block-closing directive at the top level closes a block nothing opened, and the
+        // DIRECTIVE is what the parse stopped at, so the failure is stated where that
+        // directive begins rather than wherever reading it left the cursor.
+        _ => Err(ParseFailure {
+            why: UNEXPECTED_DIRECTIVE.to_string(),
+            at: parse.terminator_at.min(characters.len()),
+            expected: Expected::EndOfTemplate,
+        }),
     }
 }
 
@@ -160,6 +311,12 @@ pub struct Parse<'t> {
     pub at: usize,
     /// How deeply the parse is nested, which [`MAX_NESTING`] bounds.
     pub nesting: usize,
+    /// What the grammar would have accepted where this parse last stopped, which the failure
+    /// that stopped it records as it is raised ([`Parse::expecting`]).
+    pub expected: Expected,
+    /// Where the block-closing directive that ended the last block begins, which is where a
+    /// parse stopped when it is one that closed a block nothing had opened.
+    pub terminator_at: usize,
 }
 
 impl<'t> Parse<'t> {
@@ -170,16 +327,26 @@ impl<'t> Parse<'t> {
             src,
             at,
             nesting: 0,
+            expected: Expected::Unstated,
+            terminator_at: at,
         }
     }
 }
 
 impl Parse<'_> {
+    /// State a failure: `why` the parse stopped, recording what the grammar would have
+    /// accepted at the cursor so the diagnostic of it can list those tokens.
+    pub fn expecting(&mut self, expected: Expected, why: &str) -> String {
+        self.expected = expected;
+        why.to_string()
+    }
+
     /// Enter one level of nesting, or refuse a template that nests past the bound.
     pub fn deeper(&mut self) -> Result<(), String> {
         self.nesting = self.nesting.saturating_add(1);
         if self.nesting > MAX_NESTING {
-            return Err(format!("{TOO_DEEP} {MAX_NESTING}."));
+            let why = format!("{TOO_DEEP} {MAX_NESTING}.");
+            return Err(self.expecting(Expected::Unstated, &why));
         }
         Ok(())
     }
@@ -261,6 +428,12 @@ impl Parse<'_> {
                             flush(&mut text, &mut nodes);
                             nodes.push(node);
                         }
+                        "return" => {
+                            let value = self.returned()?;
+                            flush(&mut text, &mut nodes);
+                            nodes.push(Node::Return(value));
+                            self.skip_trailing_newline();
+                        }
                         "break" | "stop" => {
                             flush(&mut text, &mut nodes);
                             nodes.push(if name == "break" {
@@ -271,16 +444,19 @@ impl Parse<'_> {
                             self.skip_trailing_newline();
                         }
                         "end" => {
+                            self.terminator_at = hash;
                             self.skip_trailing_newline();
                             flush(&mut text, &mut nodes);
                             return Ok((nodes, Terminator::End));
                         }
                         "else" => {
+                            self.terminator_at = hash;
                             self.skip_trailing_newline();
                             flush(&mut text, &mut nodes);
                             return Ok((nodes, Terminator::Else));
                         }
                         "elseif" => {
+                            self.terminator_at = hash;
                             let condition = self.parenthesised()?;
                             self.skip_trailing_newline();
                             flush(&mut text, &mut nodes);
@@ -497,7 +673,7 @@ impl Parse<'_> {
     /// The argument list the cursor is on: `(` expressions `)`.
     pub fn arguments(&mut self) -> Result<Vec<Expr>, String> {
         if self.peek(0) != Some('(') {
-            return Err(NOT_AN_ARGUMENT_LIST.to_string());
+            return Err(self.expecting(Expected::DirectiveArguments, NOT_AN_ARGUMENT_LIST));
         }
         self.at += 1;
         let mut args = Vec::new();
@@ -518,22 +694,51 @@ impl Parse<'_> {
                     self.at += 1;
                     return Ok(args);
                 }
-                _ => return Err(NOT_AN_ARGUMENT_LIST.to_string()),
+                _ => {
+                    return Err(self.expecting(Expected::OperandDoneArgument, NOT_AN_ARGUMENT_LIST))
+                }
             }
         }
+    }
+
+    /// The value a `#return` names, which is `None` for one written with no value at all and
+    /// for one written as `#return()`: the directive ends the evaluation either way, and only
+    /// a value it names becomes the result.
+    pub fn returned(&mut self) -> Result<Option<Expr>, String> {
+        let opening = self.at;
+        self.skip_spaces();
+        if self.peek(0) != Some('(') {
+            // The spaces belong to the template's own text where the directive names no value
+            // at all, so the cursor is left where the directive ended.
+            self.at = opening;
+            return Ok(None);
+        }
+        self.at += 1;
+        self.skip_spaces();
+        if self.peek(0) == Some(')') {
+            self.at += 1;
+            return Ok(None);
+        }
+        let value = self.expression()?;
+        self.skip_spaces();
+        if self.peek(0) != Some(')') {
+            return Err(self.expecting(Expected::OperandDoneCloseParen, NOT_A_DIRECTIVE));
+        }
+        self.at += 1;
+        Ok(Some(value))
     }
 
     /// The `( expression )` a directive takes.
     pub fn parenthesised(&mut self) -> Result<Expr, String> {
         self.skip_spaces();
         if self.peek(0) != Some('(') {
-            return Err(NOT_A_DIRECTIVE.to_string());
+            return Err(self.expecting(Expected::DirectiveArguments, NOT_A_DIRECTIVE));
         }
         self.at += 1;
         let expression = self.expression()?;
         self.skip_spaces();
         if self.peek(0) != Some(')') {
-            return Err(NOT_A_DIRECTIVE.to_string());
+            return Err(self.expecting(Expected::OperandDoneCloseParen, NOT_A_DIRECTIVE));
         }
         self.at += 1;
         Ok(expression)
@@ -543,22 +748,22 @@ impl Parse<'_> {
     pub fn assignment(&mut self) -> Result<(Reference, Expr), String> {
         self.skip_spaces();
         if self.peek(0) != Some('(') {
-            return Err(NOT_A_DIRECTIVE.to_string());
+            return Err(self.expecting(Expected::DirectiveArguments, NOT_A_DIRECTIVE));
         }
         self.at += 1;
         self.skip_spaces();
         let Some((target, _, _)) = self.reference() else {
-            return Err(NOT_AN_ASSIGNMENT.to_string());
+            return Err(self.expecting(Expected::Variable, NOT_AN_ASSIGNMENT));
         };
         self.skip_spaces();
         if self.peek(0) != Some('=') {
-            return Err(NOT_AN_ASSIGNMENT.to_string());
+            return Err(self.expecting(Expected::Assignment, NOT_AN_ASSIGNMENT));
         }
         self.at += 1;
         let value = self.expression()?;
         self.skip_spaces();
         if self.peek(0) != Some(')') {
-            return Err(NOT_AN_ASSIGNMENT.to_string());
+            return Err(self.expecting(Expected::OperandDoneCloseParen, NOT_AN_ASSIGNMENT));
         }
         self.at += 1;
         Ok((target, value))
@@ -591,10 +796,10 @@ impl Parse<'_> {
                             branches,
                             otherwise,
                         }),
-                        _ => Err(NO_END.to_string()),
+                        _ => Err(self.expecting(Expected::BlockEnd, NO_END)),
                     };
                 }
-                Terminator::Eof => return Err(NO_END.to_string()),
+                Terminator::Eof => return Err(self.expecting(Expected::ConditionalEnd, NO_END)),
             }
         }
     }
@@ -603,12 +808,12 @@ impl Parse<'_> {
     pub fn loop_over(&mut self) -> Result<Node, String> {
         self.skip_spaces();
         if self.peek(0) != Some('(') {
-            return Err(NOT_A_DIRECTIVE.to_string());
+            return Err(self.expecting(Expected::DirectiveArguments, NOT_A_DIRECTIVE));
         }
         self.at += 1;
         self.skip_spaces();
         if self.peek(0) != Some('$') {
-            return Err(NOT_A_LOOP.to_string());
+            return Err(self.expecting(Expected::Variable, NOT_A_LOOP));
         }
         self.at += 1;
         let braced = self.peek(0) == Some('{');
@@ -616,27 +821,27 @@ impl Parse<'_> {
             self.at += 1;
         }
         let Some(name) = self.identifier() else {
-            return Err(NOT_A_LOOP.to_string());
+            return Err(self.expecting(Expected::Variable, NOT_A_LOOP));
         };
         if braced && self.peek(0) == Some('}') {
             self.at += 1;
         }
         self.skip_spaces();
         if !self.matches(&['i', 'n']) {
-            return Err(NOT_A_LOOP.to_string());
+            return Err(self.expecting(Expected::LoopIn, NOT_A_LOOP));
         }
         self.at += 2;
         let over = self.expression()?;
         self.skip_spaces();
         if self.peek(0) != Some(')') {
-            return Err(NOT_A_LOOP.to_string());
+            return Err(self.expecting(Expected::OperandDoneCloseParen, NOT_A_LOOP));
         }
         self.at += 1;
         self.skip_trailing_newline();
         let (body, terminator) = self.block()?;
         match terminator {
             Terminator::End => Ok(Node::ForEach { name, over, body }),
-            _ => Err(NO_END.to_string()),
+            _ => Err(self.expecting(Expected::BlockEnd, NO_END)),
         }
     }
 
@@ -684,14 +889,24 @@ impl Parse<'_> {
 
     pub fn either(&mut self) -> Result<Expr, String> {
         self.chain(
-            |parse| parse.matches(&['|', '|']).then_some((Operator::Or, 2)),
+            |parse| {
+                parse
+                    .matches(&['|', '|'])
+                    .then_some((Operator::Or, 2))
+                    .or_else(|| parse.word_operator("or", Operator::Or))
+            },
             Self::both,
         )
     }
 
     pub fn both(&mut self) -> Result<Expr, String> {
         self.chain(
-            |parse| parse.matches(&['&', '&']).then_some((Operator::And, 2)),
+            |parse| {
+                parse
+                    .matches(&['&', '&'])
+                    .then_some((Operator::And, 2))
+                    .or_else(|| parse.word_operator("and", Operator::And))
+            },
             Self::equality,
         )
     }
@@ -704,7 +919,9 @@ impl Parse<'_> {
                 } else if parse.matches(&['!', '=']) {
                     Some((Operator::NotEqual, 2))
                 } else {
-                    None
+                    parse
+                        .word_operator("eq", Operator::Equal)
+                        .or_else(|| parse.word_operator("ne", Operator::NotEqual))
                 }
             },
             Self::relational,
@@ -723,11 +940,36 @@ impl Parse<'_> {
                 } else if parse.matches(&['>']) {
                     Some((Operator::Greater, 1))
                 } else {
-                    None
+                    parse
+                        .word_operator("le", Operator::LessOrEqual)
+                        .or_else(|| parse.word_operator("ge", Operator::GreaterOrEqual))
+                        .or_else(|| parse.word_operator("lt", Operator::Less))
+                        .or_else(|| parse.word_operator("gt", Operator::Greater))
                 }
             },
             Self::additive,
         )
+    }
+
+    /// The operator `named` where the cursor is on that WORD spelling of it, and how wide it
+    /// is — `None` where it is not.
+    ///
+    /// The language spells each of its logical and relational operators two ways: `&&` and
+    /// `and`, `||` and `or`, `!` and `not`, `==` and `eq`, `!=` and `ne`, `<` and `lt`, `<=`
+    /// and `le`, `>` and `gt`, `>=` and `ge`. A word is the operator only where it stands on
+    /// its own: one that runs straight into a name (`ltx`) is part of that name, not an
+    /// operator and an operand.
+    #[must_use]
+    pub fn word_operator(&self, named: &str, operator: Operator) -> Option<(Operator, usize)> {
+        let spelling: Vec<char> = named.chars().collect();
+        if !self.matches(&spelling) {
+            return None;
+        }
+        let after = self.peek(spelling.len());
+        let runs_on = after.is_some_and(|character| {
+            character.is_alphanumeric() || character == '_' || character == '-'
+        });
+        (!runs_on).then_some((operator, spelling.len()))
     }
 
     pub fn additive(&mut self) -> Result<Expr, String> {
@@ -757,6 +999,17 @@ impl Parse<'_> {
 
     pub fn unary(&mut self) -> Result<Expr, String> {
         self.skip_spaces();
+        // `not` is the word spelling of `!`: it is the prefix operator where it stands on its
+        // own before an operand, and part of a name where it runs into one.
+        if self.matches(&WORDED_NOT)
+            && matches!(self.peek(WORDED_NOT.len()), Some(' ' | '\t' | '(' | '$' | '!'))
+        {
+            self.at = self.at.saturating_add(WORDED_NOT.len());
+            self.deeper()?;
+            let inner = self.unary();
+            self.shallower();
+            return Ok(Expr::Not(Box::new(inner?)));
+        }
         match self.peek(0) {
             // A prefix operator is one more level of nesting, charged like every other, so a
             // chain of them cannot drive this recursion past the bound.
@@ -786,14 +1039,14 @@ impl Parse<'_> {
                 let inner = self.expression()?;
                 self.skip_spaces();
                 if self.peek(0) != Some(')') {
-                    return Err(NOT_AN_EXPRESSION.to_string());
+                    return Err(self.expecting(Expected::OperandDoneCloseParen, NOT_AN_EXPRESSION));
                 }
                 self.at += 1;
                 Ok(inner)
             }
             Some('$') => match self.reference() {
                 Some((reference, _, _)) => Ok(Expr::Reference(reference)),
-                None => Err(NOT_AN_EXPRESSION.to_string()),
+                None => Err(self.expecting(Expected::Operand, NOT_AN_EXPRESSION)),
             },
             Some('\'') => {
                 let text = self.quoted('\'')?;
@@ -804,38 +1057,62 @@ impl Parse<'_> {
                 // A double-quoted string carries references, so it renders as a template.
                 if text.contains('$') || text.contains('#') {
                     let nested: Vec<char> = text.chars().collect();
-                    let mut parse = Parse {
-                        src: &nested,
-                        at: 0,
-                        nesting: self.nesting,
-                    };
-                    let (nodes, terminator) = parse.block()?;
+                    let mut parse = Parse::at(&nested, 0);
+                    parse.nesting = self.nesting;
+                    let parsed = parse.block();
+                    // The string is a template of its own, parsed by its own cursor, so what
+                    // the grammar accepted where THAT parse stopped is carried back out to be
+                    // stated: only the position stays this one's, because the inner cursor
+                    // counts from the start of the string rather than of the template.
+                    self.expected = parse.expected;
+                    let (nodes, terminator) = parsed?;
                     return match terminator {
                         Terminator::Eof => Ok(Expr::Interpolated(nodes)),
-                        _ => Err(UNEXPECTED_DIRECTIVE.to_string()),
+                        _ => Err(self.expecting(Expected::EndOfTemplate, UNEXPECTED_DIRECTIVE)),
                     };
                 }
                 Ok(Expr::Literal(Json::String(text)))
             }
             Some('[') => {
                 self.at += 1;
-                let mut elements = Vec::new();
                 self.skip_spaces();
                 if self.peek(0) == Some(']') {
                     self.at += 1;
-                    return Ok(Expr::List(elements));
+                    return Ok(Expr::List(Vec::new()));
                 }
-                loop {
-                    elements.push(self.expression()?);
+                let first = self.expression()?;
+                self.skip_spaces();
+                // `[from..to]` is the RANGE of the two ends written around the separator, not
+                // a list of them: the separator is accepted here, just past the first element,
+                // and nowhere else.
+                if self.matches(&['.', '.']) {
+                    self.at += 2;
+                    let last = self.expression()?;
                     self.skip_spaces();
+                    if self.peek(0) != Some(']') {
+                        return Err(
+                            self.expecting(Expected::OperandDoneCloseBracket, NOT_AN_EXPRESSION)
+                        );
+                    }
+                    self.at += 1;
+                    return Ok(Expr::Range(Box::new(first), Box::new(last)));
+                }
+                let mut elements = vec![first];
+                let mut expected = Expected::OperandDoneRange;
+                loop {
                     match self.peek(0) {
                         Some(',') => self.at += 1,
                         Some(']') => {
                             self.at += 1;
                             return Ok(Expr::List(elements));
                         }
-                        _ => return Err(NOT_AN_EXPRESSION.to_string()),
+                        _ => return Err(self.expecting(expected, NOT_AN_EXPRESSION)),
                     }
+                    elements.push(self.expression()?);
+                    self.skip_spaces();
+                    // Past the first element the list is a list: a `..` no longer makes a range
+                    // of what is written around it.
+                    expected = Expected::OperandDoneCloseBracket;
                 }
             }
             Some('{') => {
@@ -850,7 +1127,7 @@ impl Parse<'_> {
                     let key = self.expression()?;
                     self.skip_spaces();
                     if self.peek(0) != Some(':') {
-                        return Err(NOT_AN_EXPRESSION.to_string());
+                        return Err(self.expecting(Expected::MapSeparator, NOT_AN_EXPRESSION));
                     }
                     self.at += 1;
                     let value = self.expression()?;
@@ -862,23 +1139,27 @@ impl Parse<'_> {
                             self.at += 1;
                             return Ok(Expr::Map(entries));
                         }
-                        _ => return Err(NOT_AN_EXPRESSION.to_string()),
+                        _ => {
+                            return Err(
+                                self.expecting(Expected::OperandDoneCloseCurly, NOT_AN_EXPRESSION)
+                            )
+                        }
                     }
                 }
             }
             Some(character) if character.is_ascii_digit() || character == '-' => self.number(),
             Some(character) if character.is_alphabetic() => {
                 let Some(word) = self.identifier() else {
-                    return Err(NOT_AN_EXPRESSION.to_string());
+                    return Err(self.expecting(Expected::Operand, NOT_AN_EXPRESSION));
                 };
                 match word.as_str() {
                     "true" => Ok(Expr::Literal(Json::Bool(true))),
                     "false" => Ok(Expr::Literal(Json::Bool(false))),
                     "null" => Ok(Expr::Literal(Json::Null)),
-                    _ => Err(NOT_AN_EXPRESSION.to_string()),
+                    _ => Err(self.expecting(Expected::Operand, NOT_AN_EXPRESSION)),
                 }
             }
-            _ => Err(NOT_AN_EXPRESSION.to_string()),
+            _ => Err(self.expecting(Expected::Operand, NOT_AN_EXPRESSION)),
         }
     }
 
@@ -903,9 +1184,10 @@ impl Parse<'_> {
             }
         }
         let text: String = self.src[start..self.at].iter().collect();
-        text.parse::<f64>()
-            .map(|parsed| Expr::Literal(number(parsed)))
-            .map_err(|_| NOT_AN_EXPRESSION.to_string())
+        match text.parse::<f64>() {
+            Ok(parsed) => Ok(Expr::Literal(number(parsed))),
+            Err(_) => Err(self.expecting(Expected::Operand, NOT_AN_EXPRESSION)),
+        }
     }
 
     /// The quoted string the cursor is on, with its escapes resolved.
@@ -931,7 +1213,9 @@ impl Parse<'_> {
             }
             text.push(character);
         }
-        Err(NOT_AN_EXPRESSION.to_string())
+        // A string the text never closes is what the LEXER refuses rather than the parser, so
+        // there is no accepted-token set to state for it.
+        Err(self.expecting(Expected::Unstated, NOT_AN_EXPRESSION))
     }
 }
 
@@ -1040,6 +1324,65 @@ pub fn number(produced: f64) -> Json {
         return Json::Number((produced as i64).into());
     }
     ::serde_json::Number::from_f64(produced).map_or(Json::Null, Json::Number)
+}
+
+/// The two ENDS a range expression `[from..to]` is written over, as the language takes them:
+/// whole numbers, which is what a range is a list of.
+///
+/// `None` where either end is not a whole number — a fraction, a string, anything else — which
+/// is a range that names no list at all: Velocity's own range operator answers nothing for
+/// those, so a loop over one iterates nothing.
+///
+/// The ends are answered in the order they were WRITTEN, because a range counts downwards as
+/// readily as upwards ([`range_elements`]).
+#[must_use]
+pub fn range_endpoints(from: &Json, to: &Json) -> Option<(i64, i64)> {
+    let whole = |end: &Json| match end {
+        Json::Number(number) => number.as_i64(),
+        _ => None,
+    };
+    Some((whole(from)?, whole(to)?))
+}
+
+/// How many elements the range between `from` and `to` has: every whole number from one end to
+/// the other, both of them included, so the two ends themselves count.
+///
+/// A caller that must not ALLOCATE a range larger than it may hold asks this first, before
+/// building the elements.
+#[must_use]
+pub fn range_length(from: i64, to: i64) -> usize {
+    usize::try_from(from.abs_diff(to)).unwrap_or(usize::MAX).saturating_add(1)
+}
+
+/// The element at `index` of that range, counting from the end it was WRITTEN from: upwards
+/// where the first end is the lower one, and downwards where it is the higher, as Velocity's
+/// range operator counts one.
+///
+/// `None` past the last element. A caller that COUNTS THROUGH a range rather than holding it —
+/// a loop, which performs its passes one at a time — asks this per pass, so a range longer than
+/// it will ever reach the end of is never built.
+#[must_use]
+pub fn range_element(from: i64, to: i64, index: usize) -> Option<Json> {
+    let step = i64::try_from(index).ok()?;
+    if step >= i64::try_from(range_length(from, to)).unwrap_or(i64::MAX) {
+        return None;
+    }
+    let at = if from <= to {
+        from.saturating_add(step)
+    } else {
+        from.saturating_sub(step)
+    };
+    Some(Json::Number(at.into()))
+}
+
+/// The ELEMENTS of that range, in the order the ends were written: upwards where the first end
+/// is the lower one, and downwards where it is the higher, as Velocity's range operator builds
+/// one.
+#[must_use]
+pub fn range_elements(from: i64, to: i64) -> Vec<Json> {
+    (0..range_length(from, to))
+        .filter_map(|index| range_element(from, to, index))
+        .collect()
 }
 
 /// An empty object, as the value a template that builds one starts from.
@@ -1263,6 +1606,71 @@ fn kind_of(value: &Json) -> &'static str {
     }
 }
 
+// The TOKEN IMAGES an accepted-token set is listed under ([`Expected::tokens`]). A named token
+// of the Apache Velocity parser grammar is written `<NAME>` under that grammar's own name for
+// it; a token that grammar spells inline is written as that text, quoted.
+/// `[`, which indexes the expression to its left.
+const INDEX_TOKEN: &str = "\"[\"";
+/// The `)` and `(` a construct's arguments close and open with.
+const CLOSE_PAREN_TOKEN: &str = "<RPAREN>";
+/// See [`CLOSE_PAREN_TOKEN`].
+const OPEN_PAREN_TOKEN: &str = "<LPAREN>";
+/// The space a construct's parts may be written around.
+const WHITESPACE_TOKEN: &str = "<WHITESPACE>";
+/// The `,` another argument, element or entry follows.
+const COMMA_TOKEN: &str = "\",\"";
+/// The `]` a list or an index closes with.
+const CLOSE_BRACKET_TOKEN: &str = "\"]\"";
+/// The `..` that makes a range of the two ends written around it.
+const RANGE_TOKEN: &str = "<DOUBLEDOT>";
+/// The `}` a map closes with, and the `:` its key is followed by.
+const CLOSE_CURLY_TOKEN: &str = "\"}\"";
+/// See [`CLOSE_CURLY_TOKEN`].
+const COLON_TOKEN: &str = "\":\"";
+/// The `=` a `#set` assigns with.
+const ASSIGN_TOKEN: &str = "\"=\"";
+/// The name a variable is written under.
+const IDENTIFIER_TOKEN: &str = "<IDENTIFIER>";
+/// The `in` of a `#foreach`.
+const IN_TOKEN: &str = "<IN>";
+/// The directives a block is continued or closed by.
+const END_TOKEN: &str = "<END>";
+/// See [`END_TOKEN`].
+const ELSE_TOKEN: &str = "<ELSE>";
+/// See [`END_TOKEN`].
+const ELSEIF_TOKEN: &str = "<ELSEIF>";
+/// The end of the template, which is the token a parse that ran out of text stopped at.
+const END_OF_INPUT_TOKEN: &str = "<EOF>";
+/// The arithmetic operators an expression may carry on with, which the grammar spells inline.
+const ARITHMETIC_TOKENS: [&str; 5] = ["\"-\"", "\"+\"", "\"*\"", "\"/\"", "\"%\""];
+/// The logical and relational operators it may carry on with, each a named token.
+const LOGICAL_TOKENS: [&str; 8] = [
+    "<LOGICAL_AND>",
+    "<LOGICAL_OR>",
+    "<LOGICAL_LT>",
+    "<LOGICAL_LE>",
+    "<LOGICAL_GT>",
+    "<LOGICAL_GE>",
+    "<LOGICAL_EQUALS>",
+    "<LOGICAL_NOT_EQUALS>",
+];
+/// What an OPERAND may begin with: a reference or a word, a literal of each kind the language
+/// has, a prefix operator, a grouped expression, a list or a map.
+const OPERAND_TOKENS: [&str; 12] = [
+    WHITESPACE_TOKEN,
+    OPEN_PAREN_TOKEN,
+    IDENTIFIER_TOKEN,
+    "<STRING_LITERAL>",
+    "<INTEGER_LITERAL>",
+    "<FLOATING_POINT_LITERAL>",
+    "<TRUE>",
+    "<FALSE>",
+    "<LOGICAL_NOT>",
+    "\"-\"",
+    INDEX_TOKEN,
+    "\"{\"",
+];
+
 /// The sentences a template fault states.
 pub const UNEXPECTED_DIRECTIVE: &str =
     "This template closes a block it never opened: #end, #else or #elseif with no #if or \
@@ -1305,6 +1713,8 @@ mod tests {
             ("a conditional", "#if($a)x#end", 1, "If"),
             ("a conditional with branches", "#if($a)x#elseif($b)y#else z#end", 1, "If"),
             ("a loop", "#foreach($x in $a)y#end", 1, "ForEach"),
+            ("an early return", "#return($a)", 1, "Return"),
+            ("an early return naming no value", "#return", 1, "Return"),
             ("a comment, which renders nothing", "## a note", 0, ""),
             ("a block comment", "#* a note *#", 0, ""),
             ("an unparsed block", "#[[ $a #if ]]#", 1, "Text"),
@@ -1329,6 +1739,7 @@ mod tests {
                 Some(Node::ForEach { .. }) => "ForEach",
                 Some(Node::Break) => "Break",
                 Some(Node::Stop) => "Stop",
+                Some(Node::Return(_)) => "Return",
             };
             assert_eq!(
                 shape, *first,
@@ -1472,6 +1883,152 @@ mod tests {
             rendered(&number(3.0)),
             "3",
             "case \"an integral number\": expected 3"
+        );
+    }
+
+    /// RULE: `[from..to]` is read as the RANGE of the two ends written around the separator —
+    /// not as a list of them — and what it comes to is every whole number between those ends,
+    /// both included, in the order they were written; ends that are not whole numbers name no
+    /// list at all.
+    ///
+    /// The rows differ along what the rule generalises over: which direction the range counts,
+    /// how many elements it has, whether its ends are negative, and whether they are whole
+    /// numbers.
+    #[test]
+    fn a_range_expression_is_read_as_the_whole_numbers_between_its_ends() {
+        use ::serde_json::json;
+
+        // What each bracketed expression is READ as: a range, or a list of elements.
+        let shapes: &[(&str, &str, &str)] = &[
+            ("two ends around the separator", "#set($x = [1..3])", "Range"),
+            ("ends written with spaces", "#set($x = [ 1 .. 3 ])", "Range"),
+            ("computed ends", "#set($x = [$a..$a + 2])", "Range"),
+            ("a list of elements", "#set($x = [1, 3])", "List"),
+            ("a list of one element", "#set($x = [1])", "List"),
+            ("an empty list", "#set($x = [])", "List"),
+        ];
+        for (case, template, expected) in shapes {
+            let parsed = parse(template);
+            let nodes = parsed
+                .as_ref()
+                .unwrap_or_else(|why| panic!("case {case:?}: expected a parse, got {why}"));
+            let shape = match nodes.first() {
+                Some(Node::Set {
+                    value: Expr::Range(_, _),
+                    ..
+                }) => "Range",
+                Some(Node::Set {
+                    value: Expr::List(_),
+                    ..
+                }) => "List",
+                other => panic!("case {case:?}: expected a binding of a bracket, got {other:?}"),
+            };
+            assert_eq!(
+                shape, *expected,
+                "case {case:?}: expected a {expected} value, got {shape}"
+            );
+        }
+
+        // (case, the ends as written, the elements the range comes to)
+        let ranges: &[(&str, i64, i64, &[i64])] = &[
+            ("counted upwards", 1, 4, &[1, 2, 3, 4]),
+            ("a single element", 3, 3, &[3]),
+            ("counted downwards", 3, 1, &[3, 2, 1]),
+            ("crossing zero", -2, 1, &[-2, -1, 0, 1]),
+            ("between two negative ends", -1, -3, &[-1, -2, -3]),
+        ];
+        for (case, from, to, expected) in ranges {
+            let elements = range_elements(*from, *to);
+            let numbers: Vec<i64> = elements.iter().filter_map(Json::as_i64).collect();
+            assert_eq!(
+                numbers, *expected,
+                "case {case:?}: expected {expected:?}, got {numbers:?}"
+            );
+            assert_eq!(
+                range_length(*from, *to),
+                expected.len(),
+                "case {case:?}: expected {} element(s), got {}",
+                expected.len(),
+                range_length(*from, *to)
+            );
+        }
+
+        // Ends that are not whole numbers name no range: there is nothing to iterate.
+        let unusable: &[(&str, Json, Json)] = &[
+            ("a fractional end", json!(1), json!(2.5)),
+            ("a string end", json!("a"), json!("c")),
+            ("a boolean end", json!(true), json!(3)),
+            ("an absent end", Json::Null, json!(3)),
+        ];
+        for (case, from, to) in unusable {
+            assert_eq!(
+                range_endpoints(from, to),
+                None,
+                "case {case:?}: expected no range at all, got {:?}",
+                range_endpoints(from, to)
+            );
+        }
+        assert_eq!(
+            range_endpoints(&json!(2), &json!(5)),
+            Some((2, 5)),
+            "case \"two whole ends\": expected the ends as written"
+        );
+    }
+
+    /// RULE: a range is COUNTED THROUGH as readily as it is built — the element at a position of
+    /// one is the number the built list holds there — so a caller performing one pass at a time
+    /// reads the same numbers in the same order without holding the list.
+    ///
+    /// The rows differ along what the rule generalises over: which direction the range counts,
+    /// how many elements it has, whether its ends are negative or cross zero, and how long it is
+    /// — the last row longer than any caller would hold, which is the case the counting exists
+    /// for.
+    #[test]
+    fn a_range_counted_through_one_element_at_a_time_reads_as_the_list_of_it() {
+        // (case, the ends as written)
+        let ranges: &[(&str, i64, i64)] = &[
+            ("counted upwards", 1, 4),
+            ("a single element", 3, 3),
+            ("counted downwards", 3, 1),
+            ("crossing zero", -2, 1),
+            ("between two negative ends", -1, -3),
+            ("longer than a caller would hold", 1, 100_000),
+        ];
+        for (case, from, to) in ranges {
+            let length = range_length(*from, *to);
+            // The first and last elements, and one of each third, rather than the whole list:
+            // the point of counting through a range is that it is never all held at once.
+            let positions = [0, length / 3, (length * 2) / 3, length - 1];
+            for index in positions {
+                let counted = range_element(*from, *to, index).and_then(|element| element.as_i64());
+                let expected = if from <= to {
+                    from.saturating_add(i64::try_from(index).expect("a position of a range"))
+                } else {
+                    from.saturating_sub(i64::try_from(index).expect("a position of a range"))
+                };
+                assert_eq!(
+                    counted,
+                    Some(expected),
+                    "case {case:?}: expected the element at {index} to be {expected}, got \
+                     {counted:?}"
+                );
+            }
+            assert_eq!(
+                range_element(*from, *to, length),
+                None,
+                "case {case:?}: expected nothing past the last of {length} element(s), got {:?}",
+                range_element(*from, *to, length)
+            );
+        }
+
+        // Over a range short enough to hold, the two readings agree element for element.
+        let built: Vec<i64> = range_elements(2, 9).iter().filter_map(Json::as_i64).collect();
+        let counted: Vec<i64> = (0..range_length(2, 9))
+            .filter_map(|index| range_element(2, 9, index).and_then(|element| element.as_i64()))
+            .collect();
+        assert_eq!(
+            counted, built,
+            "case \"a built range beside a counted one\": expected {built:?}, got {counted:?}"
         );
     }
 }

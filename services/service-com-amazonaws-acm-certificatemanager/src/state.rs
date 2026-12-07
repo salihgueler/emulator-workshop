@@ -103,10 +103,16 @@
 //! zone it was published in (`public_delegation`).
 
 pub mod acme_socket;
+mod amazon_n2;
 mod dns_validation;
+mod leaf_key_material;
+mod private_ca;
 mod public_delegation;
 
+pub use amazon_n2::*;
 pub use dns_validation::first_unvalidatable_name_in;
+pub use leaf_key_material::*;
+pub use private_ca::*;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, SystemTime};
@@ -271,6 +277,25 @@ pub const VALIDATION_SETTLE_DELAY: Duration = OWED_TRANSITION_SPAN;
 /// strictly ABOVE [`VALIDATION_SETTLE_DELAY`], so a request that settles without
 /// waiting on proof of domain control is never mailed.
 pub const VALIDATION_EMAIL_DISPATCH_DELAY: Duration = Duration::from_secs(4);
+
+/// How long after the call that starts a domain's validation the challenge ACM publishes
+/// for it LANDS on that domain's validation CONFIGURATION — the span the configuration's
+/// DNS challenge reports no CNAME for.
+///
+/// A CHOSEN span, not a documented one: ACM mints the record when it accepts the request
+/// and publishes it into the per-domain validation configuration itself, a little
+/// afterwards — the recorded configuration of a certificate just requested carries the
+/// DNS challenge with no record inside it, and a client that polls that challenge reads
+/// the record seconds later. It is [`OWED_TRANSITION_SPAN`], for the reason that span
+/// exists: a client that lists the validations straight after requesting the certificate
+/// still observes the challenge before the record landed, so the answer does not depend
+/// on how fast that client calls.
+///
+/// Stored on the record the challenge belongs to
+/// ([`DomainValidationRecord::challenge_published_at`]) and never slept on, exactly as
+/// the other spans the clock owes a request are: the instant is fixed by the call that
+/// minted the challenge, so it lands whether or not anybody calls again.
+pub const VALIDATION_CHALLENGE_PUBLICATION_DELAY: Duration = OWED_TRANSITION_SPAN;
 
 /// How long ACM waits for proof of domain control before the request times out.
 ///
@@ -441,8 +466,20 @@ pub fn no_key_usage() -> Vec<String> {
 /// Stored as the identifiers rather than the names because the identifier is what an
 /// X.509 extension carries; the name each one is reported under comes from
 /// [`EXTENDED_KEY_USAGE_OIDS`].
-pub const ISSUED_EXTENDED_KEY_USAGE_OIDS: &[&str] =
-    &["1.3.6.1.5.5.7.3.1", "1.3.6.1.5.5.7.3.2"];
+pub const ISSUED_EXTENDED_KEY_USAGE_OIDS: &[&str] = &[
+    EXTENDED_KEY_USAGE_OID_SERVER_AUTH,
+    EXTENDED_KEY_USAGE_OID_CLIENT_AUTH,
+];
+
+/// The object identifier of the `serverAuth` key purpose (RFC 5280 section 4.2.1.12),
+/// which [`EXTENDED_KEY_USAGE_OIDS`] pairs with the
+/// `TLS_WEB_SERVER_AUTHENTICATION` name ACM reports it under.
+pub const EXTENDED_KEY_USAGE_OID_SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";
+
+/// The object identifier of the `clientAuth` key purpose (RFC 5280 section 4.2.1.12),
+/// which [`EXTENDED_KEY_USAGE_OIDS`] pairs with the
+/// `TLS_WEB_CLIENT_AUTHENTICATION` name ACM reports it under.
+pub const EXTENDED_KEY_USAGE_OID_CLIENT_AUTH: &str = "1.3.6.1.5.5.7.3.2";
 
 /// One key purpose of a certificate's X.509 Extended Key Usage extension, as ACM
 /// publishes it: the object identifier the extension carries and the
@@ -530,6 +567,16 @@ pub fn extended_key_usage(oid: &str) -> ExtendedKeyUsageRecord {
 /// `CertificateType`: "For certificates provided by ACM, this value is
 /// `AMAZON_ISSUED`" (`CertificateDetail$Type` doc).
 pub const TYPE_AMAZON_ISSUED: &str = "AMAZON_ISSUED";
+
+/// `CertificateType` of a certificate ACM had a PRIVATE certificate authority issue.
+///
+/// `CertificateDetail$CertificateAuthorityArn` is "the Amazon Resource Name (ARN) of the
+/// private certificate authority (CA) that issued the certificate", and the enum declares
+/// this member beside `AMAZON_ISSUED`
+/// (`smithy_query(query="shape", shape="com.amazonaws.acm#CertificateType")`): a
+/// certificate ACM issued through a private CA is this type, while `AMAZON_ISSUED` is a
+/// certificate ACM's own public authority issued.
+pub const TYPE_PRIVATE: &str = "PRIVATE";
 
 /// `CertificateType` of a certificate a client brought into ACM itself:
 /// `ImportCertificate` "imports a certificate into Certificate Manager (ACM)"
@@ -989,8 +1036,31 @@ pub struct DomainValidationRecord {
     pub validation_emails: Vec<String>,
     /// The CNAME to publish, for DNS validation.
     pub resource_record: Option<ResourceRecord>,
+    /// When the challenge this record holds lands on the domain's validation
+    /// CONFIGURATION, which is where this service reports the evidence ACM has published
+    /// for the name ([`VALIDATION_CHALLENGE_PUBLICATION_DELAY`]): the instant fixed by
+    /// the call that minted the record, and never slept on. The certificate's own DETAIL
+    /// reports the minted record from the moment the record exists — `ResourceRecord`
+    /// "is used by the DescribeCertificate action" (`ResourceRecord` doc) — so this
+    /// instant decides what the validation configuration carries, not what the record is.
+    pub challenge_published_at: SystemTime,
     /// The URLs the CA fetches, for HTTP validation.
     pub http_redirect: Option<HttpRedirect>,
+}
+
+impl DomainValidationRecord {
+    /// The challenge record this domain's validation CONFIGURATION carries at `now`: the
+    /// CNAME this record holds once ACM has published it into the configuration, and
+    /// nothing at all before then ([`Self::challenge_published_at`]).
+    ///
+    /// A pure read of the instant the mint stored, so two readers at one instant agree
+    /// and no reporting call is what makes the challenge land.
+    pub fn published_resource_record(&self, now: SystemTime) -> Option<ResourceRecord> {
+        if now < self.challenge_published_at {
+            return None;
+        }
+        self.resource_record.clone()
+    }
 }
 
 /// How the validation of a requested certificate resolves.
@@ -1005,6 +1075,19 @@ pub enum ValidationOutcome {
     /// nothing left to prove and the request completes — and likewise for a public
     /// request whose domains the published DNS has since proven (`dns_validation`).
     Issued,
+    /// The certificate is issued with the material a PRIVATE certificate authority
+    /// already signed for it (`private_ca`): the same completion as [`Self::Issued`],
+    /// carrying the certificate, its chain and the key pair ACM minted for it, which the
+    /// record takes when the issuance falls due.
+    IssuedPrivately(Box<PrivateIssuance>),
+    /// The request is one ACM will not carry out, and fails with the `FailureReason`
+    /// naming why — the answer a private certificate authority gave the issuance ACM asked
+    /// it for (`private_ca`). Nothing about a domain decided it, so no name carries the
+    /// verdict ([`Certificate::reject`]).
+    Rejected {
+        /// A `FailureReason` value.
+        failure_reason: String,
+    },
     /// The request fails with [`FAILURE_REASON_ADDITIONAL_VERIFICATION_REQUIRED`]
     /// before ACM waits on anything: it names a domain no evidence from this account
     /// could ever cover ([`first_unvalidatable_name_in`]), which is one of the reasons a
@@ -1042,7 +1125,10 @@ impl ValidationOutcome {
     /// the documented [`VALIDATION_WINDOW`].
     pub fn settles_in(&self) -> Duration {
         match self {
-            Self::Issued | Self::Failed { .. } => VALIDATION_SETTLE_DELAY,
+            Self::Issued
+            | Self::IssuedPrivately(_)
+            | Self::Rejected { .. }
+            | Self::Failed { .. } => VALIDATION_SETTLE_DELAY,
             Self::TimedOut => VALIDATION_WINDOW,
         }
     }
@@ -1111,6 +1197,15 @@ pub struct Certificate {
     pub subject: Option<String>,
     /// The name of the CA that signs the certificate ([`issuer_name`]).
     pub issuer: Option<String>,
+    /// The issuing authority's WHOLE distinguished name, as the certificate's issuer
+    /// field carries it, beside the common name [`Self::issuer`] reports it under: a name
+    /// the subject field's own ([`Self::subject`]) can be compared with, which is what
+    /// says whether an authority other than the subject itself issued this certificate
+    /// ([`Self::is_self_issued`]).
+    ///
+    /// `None` for a record no certificate body was ever read for — nothing then names the
+    /// issuer beyond the authority ACM reports.
+    pub issuer_distinguished_name: Option<String>,
     /// The algorithm that CA signs with ([`signature_algorithm`]).
     pub signature_algorithm: Option<String>,
     /// A `CertificateKeyPairOrigin` value.
@@ -1205,8 +1300,35 @@ pub struct Certificate {
     /// certificate: the chain of trust `GetCertificate` then reports is the
     /// certificate itself.
     pub certificate_chain: Option<String>,
+    /// The private half of the key pair ACM minted for this certificate, for a
+    /// certificate ACM had a private certificate authority issue (`private_ca`). SECRET:
+    /// it is held for the one operation that hands it out — an export, which encrypts it
+    /// under the caller's own passphrase ([`passphrase_encrypted_pkcs8`]) — and
+    /// [`LeafPrivateKey`] keeps it out of every formatted record.
+    ///
+    /// `None` for every other certificate: ACM's public authority signs no certificate in
+    /// this emulator, and the key of an imported one is the client's own, held in the
+    /// shared material directory the service presenting it reads
+    /// ([`certificate_key_material_directory`]).
+    pub private_key: Option<LeafPrivateKey>,
     /// Tag key -> value, as `ListTagsForCertificate` reports them.
     pub tags: BTreeMap<String, String>,
+    /// The `RootHierarchyType` ACM issued this certificate from — "the root hierarchy
+    /// from which the certificate was issued", which "exists only for Amazon N2
+    /// certificates" (`CertificateDetail$RootHierarchyType` doc).
+    ///
+    /// `None` for every other certificate, since a request naming no root hierarchy
+    /// gets "a standard public certificate"
+    /// (`RequestCertificateRequest$RootHierarchyType` doc) — so this member is what
+    /// says whether a record is an Amazon N2 certificate at all
+    /// ([`Self::is_amazon_n2`]), and with it the validity window its issuance opens.
+    pub root_hierarchy_type: Option<String>,
+    /// The `CertificateUsage` of this certificate: "the Extended Key Usage profile of
+    /// the certificate", which "exists only for Amazon N2 certificates"
+    /// (`CertificateDetail$CertificateUsage` doc) and so is `Some` exactly for a record
+    /// carrying a [`Self::root_hierarchy_type`], defaulted when the request named none
+    /// ([`requested_certificate_usage`]).
+    pub certificate_usage: Option<String>,
 }
 
 impl Certificate {
@@ -1216,6 +1338,27 @@ impl Certificate {
     /// the certificate type is AMAZON_ISSUED" (`CertificateDetail` docs).
     pub fn is_imported(&self) -> bool {
         self.cert_type == TYPE_IMPORTED
+    }
+
+    /// Whether this certificate is SELF-ISSUED: the entity its issuer field names is its
+    /// own subject, so what signed it is its own key and the chain of trust it carries
+    /// ends in itself rather than in a certificate authority.
+    ///
+    /// Decided by comparing the two WHOLE distinguished names this record keeps off the
+    /// certificate's own fields ([`Self::issuer_distinguished_name`] and
+    /// [`Self::subject`]) — so whether an authority issued a certificate is answered from
+    /// the record this service stores rather than re-read from X.509 by whoever asks, the
+    /// way [`Self::covers`] answers which hosts it serves. A record whose issuer field was
+    /// never read is not self-issued: what issued it is ACM's own authority rather than
+    /// the subject.
+    pub fn is_self_issued(&self) -> bool {
+        match (
+            self.issuer_distinguished_name.as_deref(),
+            self.subject.as_deref(),
+        ) {
+            (Some(issuer), Some(subject)) => issuer == subject,
+            _ => false,
+        }
     }
 
     /// Whether this certificate covers the host `server_name`.
@@ -1281,6 +1424,10 @@ impl Certificate {
         self.pending_validation_email = None;
         match pending.outcome {
             ValidationOutcome::Issued => self.issue(pending.due_at),
+            ValidationOutcome::IssuedPrivately(issuance) => {
+                self.issue_privately(pending.due_at, *issuance);
+            }
+            ValidationOutcome::Rejected { failure_reason } => self.reject(&failure_reason),
             ValidationOutcome::Failed { unvalidatable_name } => {
                 self.fail(
                     FAILURE_REASON_ADDITIONAL_VERIFICATION_REQUIRED,
@@ -1330,7 +1477,7 @@ impl Certificate {
         }
         self.issued_at = Some(renewed_at);
         self.not_before = Some(renewed_at);
-        self.not_after = Some(renewed_at + CERTIFICATE_VALIDITY);
+        self.not_after = Some(renewed_at + self.issued_validity());
     }
 
     /// Whether ACM renews this certificate on request: "at this time, only exported
@@ -1402,6 +1549,31 @@ impl Certificate {
         export_option(self) == EXPORT_ENABLED
     }
 
+    /// Whether this certificate is one `ExportCertificate` applies to at all.
+    ///
+    /// Its PROVENANCE decides it: "exports a private certificate issued by a private
+    /// certificate authority (CA) or a public certificate for use anywhere"
+    /// (`ExportCertificate` doc), where only the public half of that sentence is what the
+    /// opt-in governs — "you can opt in to allow the export of your certificates by
+    /// specifying ENABLED" beside the note that "ACM public certificates created prior to
+    /// June 17, 2025 cannot be exported" (`CertificateOptions$Export`,
+    /// `ExportCertificate` docs). So:
+    ///
+    /// * a certificate a private CA issued ([`TYPE_PRIVATE`]) is exportable, which is what
+    ///   it is for — ACM holds the key pair it minted for it, and the point of a private
+    ///   certificate is to serve something ACM does not terminate;
+    /// * a certificate ACM's own public authority issued is exportable only with that
+    ///   opt-in;
+    /// * a certificate a client imported is not: ACM did not mint its key pair, and the
+    ///   client that brought it in already holds the key.
+    pub fn is_exportable(&self) -> bool {
+        match self.cert_type.as_str() {
+            TYPE_PRIVATE => true,
+            TYPE_IMPORTED => false,
+            _ => self.export_allowed(),
+        }
+    }
+
     /// Whether this certificate is in the state `RevokeCertificate` applies to.
     ///
     /// "Revokes a public ACM certificate. You can only revoke certificates that have
@@ -1440,15 +1612,55 @@ impl Certificate {
         }
         self.issued_at = Some(at);
         self.not_before = Some(at);
-        self.not_after = Some(at + CERTIFICATE_VALIDITY);
+        self.not_after = Some(at + self.issued_validity());
         self.key_usages = ISSUED_KEY_USAGES
             .iter()
             .map(|name| (*name).to_string())
             .collect();
-        self.extended_key_usages = ISSUED_EXTENDED_KEY_USAGE_OIDS
+        self.extended_key_usages = self
+            .issued_extended_key_usage_oids()
             .iter()
             .map(|oid| extended_key_usage(oid))
             .collect();
+    }
+
+    /// Record this certificate as issued at `at` with the material a private certificate
+    /// authority signed for it (`private_ca`).
+    ///
+    /// The same completion as [`Self::issue`] — a private request has nothing left to
+    /// prove either — with the facts that are the CERTIFICATE's own rather than ACM's
+    /// taken off the certificate the CA signed: its serial, its validity window, the
+    /// algorithm it was signed under and the authority that signed it. The material itself
+    /// is what `GetCertificate` reports and what an export hands out, and the private key
+    /// is held for that export alone.
+    fn issue_privately(&mut self, at: SystemTime, issuance: PrivateIssuance) {
+        self.issue(at);
+        self.serial = Some(issuance.serial);
+        self.not_before = Some(issuance.not_before);
+        self.not_after = Some(issuance.not_after);
+        self.signature_algorithm = Some(issuance.signature_algorithm);
+        // The issuer is reported only when the signing CA was configured with a common
+        // name to report; a certificate's issuer is that authority's name, never a
+        // stand-in.
+        if issuance.issuer.is_some() {
+            self.issuer = issuance.issuer;
+        }
+        self.certificate_body = Some(issuance.certificate_pem);
+        self.certificate_chain = issuance.certificate_chain_pem;
+        self.private_key = Some(issuance.private_key);
+    }
+
+    /// Record this certificate's request as failed for `failure_reason`, a verdict about
+    /// the REQUEST rather than about any name it covers.
+    ///
+    /// Nothing was proven and nothing was issued, so the issuance members stay absent and
+    /// every name keeps the `DomainStatus` it was waiting in: the request was refused
+    /// before any domain was judged, and `ValidationStatus` "is the validation status of
+    /// the domain name" (`DomainValidation$ValidationStatus` doc) — which this failure
+    /// says nothing about.
+    fn reject(&mut self, failure_reason: &str) {
+        self.status = STATUS_FAILED.to_string();
+        self.failure_reason = Some(failure_reason.to_string());
     }
 
     /// Record this certificate's request as failed for `reason`, on the name ACM could
@@ -3726,6 +3938,19 @@ pub fn validation_target(domain_name: &str) -> &str {
     domain_name.strip_prefix("*.").unwrap_or(domain_name)
 }
 
+/// The name a validation's challenge is IDENTIFIED by: the name ACM proves control of
+/// ([`validation_target`]), read the way DNS reads a name — labels are case-insensitive,
+/// so one name in two spellings is one name.
+///
+/// Every label of a challenge is derived from THIS name rather than from the spelling of
+/// the entry it is reported on, which is what makes a wildcard name and the name it
+/// wildcards one challenge: a certificate covering both is handed one record, and
+/// publishing that single record proves both. Any other pair of names proves control of
+/// different names, so each keeps a challenge of its own.
+pub fn validation_challenge_identity(domain_name: &str) -> String {
+    validation_target(domain_name).to_ascii_lowercase()
+}
+
 /// The mailbox local-parts ACM sends a domain-validation email to: "ACM sends email
 /// to the the following five addresses: admin@<suffix> administrator@<suffix>
 /// hostmaster@<suffix> postmaster@<suffix> webmaster@<suffix>"
@@ -3791,10 +4016,12 @@ pub fn is_validation_domain_for(validation_domain: &str, domain_name: &str) -> b
 ///
 /// DNS validation publishes a CNAME, email validation names the mailboxes ACM wrote
 /// to, and HTTP validation names the URL the CA fetches; `validation_method` decides
-/// which. Every value is derived from the certificate's own id, so the same
-/// `(certificate, domain, method)` always yields the same record — a later
+/// which. Every value of the evidence is derived from the certificate's own id, so the
+/// same `(certificate, domain, method)` always yields the same record — a later
 /// `DescribeCertificate` reports exactly what was stored, and a certificate migrated
-/// back to a method it already used reports the record it had.
+/// back to a method it already used reports the record it had. `minted_at` is the
+/// instant this call mints it at, which is what the challenge's own publication
+/// ([`DomainValidationRecord::challenge_published_at`]) is measured from.
 ///
 /// Shared, because the method a certificate validates its domains by is set when the
 /// certificate is requested and can be changed afterwards
@@ -3805,6 +4032,7 @@ pub fn domain_validation_record(
     validation_method: &str,
     validation_domain: Option<&str>,
     validation_zone: &str,
+    minted_at: SystemTime,
 ) -> DomainValidationRecord {
     let target = validation_target(domain_name);
     let mut record = DomainValidationRecord {
@@ -3833,11 +4061,20 @@ pub fn domain_validation_record(
         // `ResendValidationEmail` record.
         validation_emails: Vec::new(),
         resource_record: None,
+        // ACM publishes the challenge into the domain's validation configuration itself,
+        // a bounded span after the call that minted it, so the instant it lands is fixed
+        // here rather than waited for.
+        challenge_published_at: minted_at + VALIDATION_CHALLENGE_PUBLICATION_DELAY,
         http_redirect: None,
     };
+    // Whatever the method, the evidence proves control of the name ACM resolves it
+    // under, so it is identified by that name ([`validation_challenge_identity`]) and
+    // not by the spelling of the entry carrying it: a wildcard name and the name it
+    // wildcards share ONE challenge, while any other name keeps its own.
+    let proven = validation_challenge_identity(domain_name);
     match validation_method {
         "DNS" => {
-            let name = validation_label(certificate_id, domain_name, "dns-name");
+            let name = validation_label(certificate_id, &proven, "dns-name");
             record.resource_record = Some(ResourceRecord {
                 name: format!("_{name}.{target}."),
                 r#type: RECORD_TYPE_CNAME.to_string(),
@@ -3845,7 +4082,7 @@ pub fn domain_validation_record(
             });
         }
         "HTTP" => {
-            let token = validation_label(certificate_id, domain_name, "http-token");
+            let token = validation_label(certificate_id, &proven, "http-token");
             let path = HTTP_VALIDATION_PATH;
             record.http_redirect = Some(HttpRedirect {
                 redirect_from: Some(format!("http://{target}{path}{token}.txt")),
@@ -3879,7 +4116,11 @@ pub fn acme_prevalidation_resource_record(
     validation_zone: &str,
 ) -> ResourceRecord {
     let target = validation_target(domain_name);
-    let name = validation_label(validation_id, domain_name, "dns-name");
+    let name = validation_label(
+        validation_id,
+        &validation_challenge_identity(domain_name),
+        "dns-name",
+    );
     ResourceRecord {
         name: format!("_{name}.{target}."),
         r#type: RECORD_TYPE_CNAME.to_string(),
@@ -3904,18 +4145,21 @@ const VALIDATION_ZONE_LABEL_LENGTH: usize = 10;
 /// reads it as.
 ///
 /// Both labels are derived from the id of whatever the validation belongs to (a
-/// certificate, an ACME domain validation) through [`validation_label`], so repeated
-/// reads report the same target, two validations of the same domain differ, and no part
-/// of it comes from anything the caller sent. Rendered here so the certificate path
-/// ([`domain_validation_record`]) and the ACME prevalidation path
-/// ([`acme_prevalidation_resource_record`]) publish one shape.
+/// certificate, an ACME domain validation) through [`validation_label`], and from the
+/// name that validation PROVES control of ([`validation_challenge_identity`]) rather than
+/// from the spelling of the name it is reported under — so repeated reads report the same
+/// target, a wildcard name and the name it wildcards are handed the same one, two
+/// validations of the same domain differ, and no part of it comes from anything the
+/// caller sent. Rendered here so the certificate path ([`domain_validation_record`]) and
+/// the ACME prevalidation path ([`acme_prevalidation_resource_record`]) publish one shape.
 pub fn acm_validations_cname_target(
     owner_id: &str,
     domain_name: &str,
     validation_zone: &str,
 ) -> String {
-    let token = validation_label(owner_id, domain_name, "dns-value");
-    let label: String = validation_label(owner_id, domain_name, "dns-zone-label")
+    let proven = validation_challenge_identity(domain_name);
+    let token = validation_label(owner_id, &proven, "dns-value");
+    let label: String = validation_label(owner_id, &proven, "dns-zone-label")
         .chars()
         .take(VALIDATION_ZONE_LABEL_LENGTH)
         .collect();
@@ -4087,8 +4331,12 @@ pub fn export_option(cert: &Certificate) -> String {
 /// log, and one whose material came from outside ACM is not — ACM logs no certificate
 /// it did not issue, which is what the recorded responses of an imported certificate
 /// report, so the preference it reports for one is the disabled value.
+///
+/// An Amazon N2 certificate is the other certificate ACM issues that is not logged:
+/// "Amazon N2 certificates are not recorded in a certificate transparency log"
+/// (`RequestCertificateRequest$RootHierarchyType` doc).
 fn default_transparency_logging(cert: &Certificate) -> &'static str {
-    if cert.is_imported() {
+    if cert.is_imported() || cert.is_amazon_n2() {
         TRANSPARENCY_LOGGING_DISABLED
     } else {
         TRANSPARENCY_LOGGING_ENABLED
@@ -4321,6 +4569,11 @@ pub fn certificate_detail(cert: &Certificate, in_use_by: Vec<String>) -> Certifi
         revocation_reason: cert.revocation_reason.clone(),
         options: Some(certificate_options(cert)),
         certificate_key_pair_origin: Some(cert.key_pair_origin.clone()),
+        // Both "exist only for Amazon N2 certificates"
+        // (`CertificateDetail$RootHierarchyType` / `$CertificateUsage` docs), and the
+        // record carries each exactly for such a certificate.
+        root_hierarchy_type: cert.root_hierarchy_type.clone(),
+        certificate_usage: cert.certificate_usage.clone(),
         ..CertificateDetail::default()
     }
 }
@@ -4370,6 +4623,11 @@ pub fn certificate_summary(cert: &Certificate, in_use: bool) -> CertificateSumma
         revoked_at: cert.revoked_at.map(to_date_time),
         managed_by: cert.managed_by.clone(),
         certificate_key_pair_origin: Some(cert.key_pair_origin.clone()),
+        // As on `CertificateDetail`: both "exist only for Amazon N2 certificates"
+        // (`CertificateSummary$RootHierarchyType` / `$CertificateUsage` docs), so one
+        // certificate's summary and its detail report the same two members or neither.
+        root_hierarchy_type: cert.root_hierarchy_type.clone(),
+        certificate_usage: cert.certificate_usage.clone(),
     }
 }
 
@@ -4721,6 +4979,13 @@ pub fn certificate_search_result(cert: &Certificate, in_use: bool) -> Certificat
                 managed_by: cert.managed_by.clone(),
                 validation_method: cert.validation_method.clone(),
                 certificate_key_pair_origin: Some(cert.key_pair_origin.clone()),
+                // The root hierarchy an Amazon N2 certificate was issued from, which
+                // is the value the matching filter selects on, beside the Extended Key
+                // Usage profile that certificate carries; both are absent for every
+                // other record, which is what the root-hierarchy filter then keeps
+                // nothing on.
+                root_hierarchy_type: cert.root_hierarchy_type.clone(),
+                certificate_usage: cert.certificate_usage.clone(),
                 ..AcmCertificateMetadata::default()
             },
         )),

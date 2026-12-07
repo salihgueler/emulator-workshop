@@ -13,3 +13,12 @@ pub fn drive_mq_pollers<Eng: Send + Sync + 'static>(
 ) {
     let _ = (ctx, engine);
 }
+
+/// The same, over the mapping `only` names: no poller either.
+pub fn drive_mq_pollers_of<Eng: Send + Sync + 'static>(
+    ctx: &smithy_server_runtime::OperationContext<'_>,
+    engine: &Arc<Eng>,
+    only: Option<&str>,
+) {
+    let _ = (ctx, engine, only);
+}

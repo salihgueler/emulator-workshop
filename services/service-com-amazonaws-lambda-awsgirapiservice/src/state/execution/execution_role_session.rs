@@ -172,6 +172,9 @@ pub fn function_sdk_access<Eng: Send + Sync + 'static>(
                 ::service_common::dialable_data_planes::DialablePlanes::of(engine),
                 #[cfg(target_family = "wasm")]
                 None,
+            )
+            .asking_the_authoritative_dns(
+                ::service_common::authoritative_dns::AuthoritativeDnsPlane::of(engine),
             ),
     )
 }

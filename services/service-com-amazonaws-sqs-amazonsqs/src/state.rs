@@ -757,10 +757,27 @@ pub fn queues_quota_message(name: &str) -> String {
 /// accepted.
 pub const MAX_RECENTLY_DELETED_NAMES: usize = MAX_QUEUES;
 
-/// How many messages one queue holds. `MessageRetentionPeriod` is an AWS duration
-/// (4 days by default, up to 14), far longer than an emulator session, so it does not
-/// bound memory on its own: `SendMessage` refuses past this.
-pub const MAX_MESSAGES_PER_QUEUE: usize = 1_000;
+/// How many messages one queue holds — this emulator's own ceiling, kept CLEAR of the
+/// depth a client's workload reaches.
+///
+/// Amazon SQS bounds nothing by how many messages a queue has ALREADY accepted — a queue
+/// holds as many as a producer sends it — and the one depth quota it publishes is on
+/// messages IN FLIGHT, "approximately 120,000" for a standard queue, which a RECEIVE is
+/// answered `OverLimit` past. So a send is never refused because the queue a consumer has
+/// not drained yet is deep: a producer running ahead of its consumer is the ordinary use
+/// of a queue, and a fan-out subscriber's queue holds one message per published event
+/// until something drains it.
+///
+/// This figure is therefore a memory guard and nothing a client can read off the API, and
+/// it sits an order of magnitude above the depth those workloads reach — a batch
+/// publication of a thousand events, plus whatever its queue was already holding — rather
+/// than at the round number such a workload is built from, where it would refuse exactly
+/// the sends that workload makes. `MessageRetentionPeriod` is an AWS duration (4 days by
+/// default, up to 14), far longer than an emulator session, so it does not bound memory on
+/// its own, and the BYTE budgets below ([`MAX_RETAINED_MESSAGE_BYTES_PER_QUEUE`] per queue
+/// and [`MAX_RETAINED_MESSAGE_BYTES`] across every queue) bound what the store holds
+/// whatever the depth.
+pub const MAX_MESSAGES_PER_QUEUE: usize = 10_000;
 
 /// How many message bytes one queue holds, so a few large messages are bounded as well
 /// as many small ones.
@@ -907,7 +924,13 @@ pub const MAX_MESSAGE_ATTRIBUTES: usize = 10;
 /// are bounded by this emulator rather than by what it holds, exactly as the deleted ones
 /// are: past the bound the handles superseded earliest are forgotten, and a caller
 /// presenting one of those is answered for a handle this queue no longer recognises.
-pub const MAX_SUPERSEDED_HANDLES_PER_QUEUE: usize = MAX_MESSAGES_PER_QUEUE;
+///
+/// A figure of its own rather than the queue's depth ceiling
+/// ([`MAX_MESSAGES_PER_QUEUE`]), and the same one the deduplication tokens carry: a
+/// superseded handle is DERIVED data bounded by EVICTION, so what the store may hold of it
+/// is a choice about memory on its own, and it is not covered by the message BYTE budgets
+/// below, which count what a message carries.
+pub const MAX_SUPERSEDED_HANDLES_PER_QUEUE: usize = 1_000;
 
 /// How many receipt handles one queue remembers as deleted (see
 /// [`Queue::deleted_handles`]).
@@ -916,8 +939,10 @@ pub const MAX_SUPERSEDED_HANDLES_PER_QUEUE: usize = MAX_MESSAGES_PER_QUEUE;
 /// past this bound the queue forgets the handles it retired first. Like a deduplication
 /// token, a retired handle is derived data whose only effect is answering a repeat of a
 /// delete that already succeeded, so forgetting one loses nothing a client was told had
-/// been accepted.
-pub const MAX_DELETED_HANDLES_PER_QUEUE: usize = MAX_MESSAGES_PER_QUEUE;
+/// been accepted — which is why this is a figure of its own and not the queue's depth
+/// ceiling ([`MAX_MESSAGES_PER_QUEUE`]), bounded by eviction and not by the message BYTE
+/// budgets below.
+pub const MAX_DELETED_HANDLES_PER_QUEUE: usize = 1_000;
 
 /// How many deduplication tokens one queue remembers. A token outlives the message it
 /// suppressed ("Amazon SQS continues to keep track of the message deduplication ID even
@@ -1023,6 +1048,16 @@ pub struct StoredMessage {
     /// Set by a receive to `now + effective visibility timeout`; cleared once the clock
     /// passes it.
     pub invisible_until: Option<SystemTime>,
+    /// When the hold a delivery of this message took LAPSED, for a message that has had one
+    /// and is visible again: the instant that delivery hid it until, kept when the clock's own
+    /// bookkeeping clears the hold ([`ComAmazonawsSqsAmazonsqsState::materialise_due`]) so the
+    /// instant the message became available again outlives it. `None` for a message no
+    /// delivery has hidden and come back from.
+    ///
+    /// Every message of one delivery shares it, because one delivery hides its whole batch
+    /// until the same instant — which is what makes a batch that came back available
+    /// together. See [`StoredMessage::available_since`].
+    pub visible_again_at: Option<SystemTime>,
     /// How many times the message has been handed to a consumer without being deleted.
     /// Counted across every queue that has held it — "the number of times a message has
     /// been received across all queues but not deleted" (`ApproximateReceiveCount`) — so
@@ -1072,6 +1107,30 @@ impl StoredMessage {
             .len()
             .saturating_add(message_attribute_bytes(&self.message_attributes))
             .saturating_add(message_system_attribute_bytes(&self.message_system_attributes))
+    }
+
+    /// When this message became AVAILABLE to a consumer: the instant from which a receive
+    /// may hand it over.
+    ///
+    /// Its delay elapsing makes it available ([`available_at`](Self::available_at)), and a
+    /// delivery that hid it makes it available again when the hold that delivery took lapses —
+    /// the instant that hold was set to, whether the clock's bookkeeping has cleared it yet
+    /// ([`invisible_until`](Self::invisible_until)) or already has
+    /// ([`visible_again_at`](Self::visible_again_at)). So the latest of the three is the
+    /// instant from which this message has been continuously available, which is what a
+    /// consumer deciding which messages were available TOGETHER compares.
+    ///
+    /// For a message in flight the hold has not lapsed, so this answers the instant it is held
+    /// until: a message no receive may hand over yet.
+    pub fn available_since(&self) -> SystemTime {
+        let mut since = self.available_at;
+        if let Some(until) = self.invisible_until {
+            since = since.max(until);
+        }
+        if let Some(again) = self.visible_again_at {
+            since = since.max(again);
+        }
+        since
     }
 
     /// Where this message stands at `now`.
@@ -1802,6 +1861,10 @@ impl Queue {
         }
         for message in &mut self.messages {
             if message.invisible_until.is_some_and(|until| now >= until) {
+                // The hold lapsed AT the instant it was set to, which is when the message
+                // became available again: kept so clearing the hold does not lose it
+                // ([`StoredMessage::available_since`]).
+                message.visible_again_at = message.invisible_until;
                 message.invisible_until = None;
             }
         }
@@ -2786,6 +2849,9 @@ impl ComAmazonawsSqsAmazonsqsState {
                     // of that queue can take it: it is deliverable from the move.
                     available_at: now,
                     invisible_until: None,
+                    // It is available from the move, so the hold a delivery by the queue it
+                    // has left took is no part of when it became available here.
+                    visible_again_at: None,
                     // The deliveries it had from the queue it has left are not deliveries
                     // of this one; its cross-queue `receive_count` is untouched.
                     queue_receive_count: 0,
@@ -2982,6 +3048,9 @@ impl ComAmazonawsSqsAmazonsqsState {
                     // it, and a consumer of that queue can take it.
                     available_at: now,
                     invisible_until: None,
+                    // It is available from the move, so a hold the source queue's own
+                    // delivery took is no part of when it became available here.
+                    visible_again_at: None,
                     // Retention in the destination runs from the move, which is when that
                     // queue enqueued it, and so does the per-queue delivery count its own
                     // `RedrivePolicy` bounds: the deliveries the source queue made were
@@ -3230,11 +3299,50 @@ pub const MESSAGE_MOVE_CANCELLATION_SPAN: Duration = Duration::from_millis(500);
 pub fn message_move_task_handle(task_id: &str, source_arn: &str) -> String {
     encoded_opaque_token(
         &::serde_json::json!({
-            "taskId": task_id,
-            "sourceArn": source_arn,
+            TASK_HANDLE_TASK_ID: task_id,
+            TASK_HANDLE_SOURCE_ARN: source_arn,
         })
         .to_string(),
     )
+}
+
+/// The fields the document inside a task handle carries: the task's own identity and the
+/// source queue it moves messages out of. Named once, so what mints a handle
+/// ([`message_move_task_handle`]) and what reads one ([`is_message_move_task_handle`])
+/// cannot spell them differently.
+const TASK_HANDLE_TASK_ID: &str = "taskId";
+const TASK_HANDLE_SOURCE_ARN: &str = "sourceArn";
+
+/// Whether `task_handle` is a value of the FORM a message movement task handle has
+/// ([`message_move_task_handle`]): the encoded document naming a task — a `taskId` of the
+/// form this service mints an identifier in, and a `sourceArn` naming a queue of THIS
+/// account, which is the only kind of queue a task this service started takes messages from
+/// ([`queue_key_from_arn`], the one reading of what a queue ARN of this account is). The
+/// region that ARN names is not part of the question: a handle is read in the region the
+/// call addressed, and one naming another region's queue names a task that region holds and
+/// this one does not.
+///
+/// This is the line between a value that NAMES a task and one that is no handle at all,
+/// which is what decides which refusal a reader of a handle answers: a value this service
+/// cannot read as naming a task is a value the parameter does not accept, while one it can
+/// read names a task — and a named task no record answers to is a task that does not exist.
+/// Whether a task is RECORDED under the handle is a separate question, asked of the store
+/// ([`ComAmazonawsSqsAmazonsqsState::message_move_task`]).
+pub fn is_message_move_task_handle(task_handle: &str) -> bool {
+    let Some(decoded) = decoded_opaque_token(task_handle) else {
+        return false;
+    };
+    let Ok(named) = ::serde_json::from_str::<::serde_json::Value>(&decoded) else {
+        return false;
+    };
+    let task_id = named
+        .get(TASK_HANDLE_TASK_ID)
+        .and_then(::serde_json::Value::as_str);
+    let source_arn = named
+        .get(TASK_HANDLE_SOURCE_ARN)
+        .and_then(::serde_json::Value::as_str);
+    task_id.is_some_and(is_minted_identifier)
+        && source_arn.is_some_and(|arn| queue_key_from_arn(arn).is_some())
 }
 
 /// One message movement task `StartMessageMoveTask` started.

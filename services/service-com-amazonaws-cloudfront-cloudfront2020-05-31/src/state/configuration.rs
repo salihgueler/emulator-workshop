@@ -834,14 +834,19 @@ pub const TOO_MANY_TRUSTED_SIGNERS_MESSAGE: &str =
 
 /// The sentence CloudFront refuses a configuration associating more key groups with the
 /// distribution than the quota admits with — the modelled
-/// `TooManyKeyGroupsAssociatedToDistribution`, worded as the model documents that error shape
-/// ("The number of key groups referenced by this distribution is more than the maximum
-/// allowed.") and fixed for the reason [`TOO_MANY_CACHE_BEHAVIORS_MESSAGE`] is.
+/// `TooManyKeyGroupsAssociatedToDistribution`.
+///
+/// The WIRE text, which differs from the sentence the MODEL's documentation of the error
+/// shape uses ("The number of key groups referenced by this distribution is more than the
+/// maximum allowed."): that one documents the condition, this one is what the service
+/// answers. It states what the request would do to the account's quota rather than any count,
+/// and is fixed for the reason [`TOO_MANY_CACHE_BEHAVIORS_MESSAGE`] is. Do not "correct" this
+/// constant to the documentation sentence.
 ///
 /// NOT [`TOO_MANY_KEY_GROUPS_MESSAGE`], which is the ACCOUNT's own key-group quota.
 pub const TOO_MANY_KEY_GROUPS_ASSOCIATED_MESSAGE: &str =
-    "The number of key groups referenced by this distribution is more than the maximum \
-     allowed.";
+    "Processing your request will cause you to exceed the maximum number of key groups that \
+     can be associated to a distribution.";
 
 /// Every cache behaviour of `config` as the view that names the list wrappers they share:
 /// the default cache behaviour first, then the ordered ones.
@@ -2042,17 +2047,20 @@ pub fn no_such_continuous_deployment_policy() -> crate::ops::types::NoSuchContin
     }
 }
 
-/// `ContinuousDeploymentPolicyInUse`'s message: the sentence the model states on the shape
-/// itself, worded as the operation documents the condition — the policy is attached to a
-/// primary distribution, and the caller is told to detach it first.
+/// `ContinuousDeploymentPolicyInUse`'s message, on the wire.
+///
+/// The WIRE text — what the recorded service answers this code with, and what this emulator
+/// therefore serves. Like [`DISTRIBUTION_NOT_DISABLED_MESSAGE`] it differs from the sentence
+/// the MODEL's documentation of the error shape uses for the same condition ("You cannot
+/// delete a continuous deployment policy that is associated with a primary distribution."):
+/// that one documents the condition, this one is served. Do not "correct" this constant to the
+/// documentation sentence.
 ///
 /// A property of the CONDITION rather than of the request, so nothing from the request or
 /// from the store belongs in it and every refusal of it reads the same, exactly as
 /// [`CACHE_POLICY_IN_USE_MESSAGE`] words the same condition for a cache policy.
 pub const CONTINUOUS_DEPLOYMENT_POLICY_IN_USE_MESSAGE: &str =
-    "You cannot delete a continuous deployment policy that is associated with a primary \
-     distribution. First update your distribution to remove the continuous deployment \
-     policy, then you can delete the policy.";
+    "The specified continuous deployment policy is currently associated with a distribution.";
 
 /// The modelled `ContinuousDeploymentPolicyInUse` (HTTP 409) for a delete of a policy a
 /// stored distribution still attaches.
@@ -2234,9 +2242,9 @@ pub const PRECONDITION_FAILED_FOR_THIS_OPERATION_MESSAGE: &str =
     "The request failed because it didn't meet the preconditions for this operation.";
 
 /// `PreconditionFailed`'s message on the DISTRIBUTION-TENANT surface — the tenants, the
-/// connection groups and connection functions that route them, and the web-ACL associations
-/// of both — as CloudFront sends it: "Your request is missing requirements for this
-/// operation. Update your request and try again."
+/// connection groups and connection functions that route them, the web-ACL associations of
+/// both, and the mutual-TLS TRUST STORES — as CloudFront sends it: "Your request is missing
+/// requirements for this operation. Update your request and try again."
 ///
 /// The THIRD wording of the one condition, because CloudFront words this refusal per API
 /// FAMILY: this family reports the request as missing a requirement rather than reporting the
@@ -2284,6 +2292,32 @@ pub fn no_such_distribution() -> NoSuchDistribution {
     }
 }
 
+/// The modelled `NoSuchDistribution` an operation ADDRESSED by a distribution identifier
+/// answers an identifier it could not resolve — the split this resource kind's recorded
+/// contract makes, under the one error class this family's models bind for both conditions.
+///
+/// A value written in the alphabet CloudFront writes an entity identifier in
+/// ([`is_entity_id_form`]) is an identifier of that mint, and WHICH one was ever issued is a
+/// property of the STORE: such a value the account holds no distribution under is the
+/// distribution reported ABSENT ([`no_such_distribution`]). A value written OUTSIDE it — in
+/// lower case, around a separator, as a UUID, as a word or as a domain name — was never an
+/// identifier at all, so it is the identifier the route reports it cannot READ
+/// ([`id_format_invalid_message`]).
+///
+/// `member` is the MODEL's name for the member that carried the value, the one variable part
+/// of that sentence: [`ADDRESSED_BY_ID`] for the distribution's own routes, and
+/// [`ADDRESSED_BY_DISTRIBUTION_ID`] for the routes addressed by the distribution a resource
+/// is held under. Nothing the request supplied reaches the wire — both sentences are fixed
+/// text.
+pub fn unresolved_distribution_id(member: &str, id: &str) -> NoSuchDistribution {
+    if is_entity_id_form(id) {
+        return no_such_distribution();
+    }
+    NoSuchDistribution {
+        message: Some(id_format_invalid_message(member)),
+    }
+}
+
 /// The modelled `NoSuchInvalidation` for an invalidation id a distribution does not
 /// hold. Fixed service text, for the same reason [`no_such_distribution`] is.
 pub fn no_such_invalidation() -> NoSuchInvalidation {
@@ -2311,7 +2345,8 @@ pub fn precondition_failed_for_this_operation() -> crate::ops::types::Preconditi
 
 /// The modelled `PreconditionFailed` for an `If-Match` that is a well-formed version token
 /// but not the current one, worded as the DISTRIBUTION-TENANT surface words it
-/// ([`PRECONDITION_FAILED_MISSING_REQUIREMENTS_MESSAGE`]).
+/// ([`PRECONDITION_FAILED_MISSING_REQUIREMENTS_MESSAGE`]) — the surface the trust stores
+/// belong to as well.
 pub fn precondition_failed_missing_requirements() -> crate::ops::types::PreconditionFailed {
     crate::ops::types::PreconditionFailed {
         message: Some(PRECONDITION_FAILED_MISSING_REQUIREMENTS_MESSAGE.to_string()),
@@ -2471,25 +2506,6 @@ pub fn key_value_store_in_use(name: &str) -> crate::ops::types::CannotDeleteEnti
         )),
     }
 }
-
-/// The modelled `InvalidArgument` (HTTP 400) for a `ListKeyValueStores` `Marker` that is
-/// no resume point this service handed out.
-///
-/// ONE CONSTANT for the condition, for the same reason [`invalid_public_key_marker`] is
-/// one: what the refusal states is the CONSTRAINT on the parameter — a marker is a key
-/// value store name — which is a property of the parameter rather than of the value
-/// submitted, so nothing from the request belongs in the text.
-pub fn invalid_key_value_store_marker() -> crate::ops::types::InvalidArgument {
-    crate::ops::types::InvalidArgument {
-        message: Some(INVALID_KEY_VALUE_STORE_MARKER_MESSAGE.to_string()),
-    }
-}
-
-/// The message `ListKeyValueStores` refuses an unusable `Marker` with: the constraint on
-/// the parameter, worded as [`INVALID_PUBLIC_KEY_MARKER_MESSAGE`] words the same
-/// constraint on the other listing's marker.
-pub const INVALID_KEY_VALUE_STORE_MARKER_MESSAGE: &str =
-    "Marker must be a valid CF key value store Name";
 
 /// The modelled `EntityNotFound` (HTTP 404) for a distribution id no stored distribution
 /// carries, for the operations whose model names `EntityNotFound` rather than
@@ -3034,25 +3050,6 @@ pub fn unresolved_response_headers_policy_id(id: &str) -> NoSuchResponseHeadersP
 /// the two together so neither can drift.
 pub const RESPONSE_HEADERS_POLICY_ID_FORMAT_MESSAGE: &str = "Id format is invalid";
 
-/// The modelled `InvalidArgument` (HTTP 400) for a `ListResponseHeadersPolicies` `Marker`
-/// that is no resume point this service handed out.
-///
-/// ONE CONSTANT for the condition, for the same reason [`invalid_cache_policy_marker`] is
-/// one: what the refusal states is the CONSTRAINT on the parameter — a marker is a response
-/// headers policy id — which is a property of the parameter rather than of the value
-/// submitted, so nothing from the request belongs in the text.
-pub fn invalid_response_headers_policy_marker() -> crate::ops::types::InvalidArgument {
-    crate::ops::types::InvalidArgument {
-        message: Some(INVALID_RESPONSE_HEADERS_POLICY_MARKER_MESSAGE.to_string()),
-    }
-}
-
-/// The message `ListResponseHeadersPolicies` refuses an unusable `Marker` with, in the form
-/// this service states the constraint in ([`INVALID_CACHE_POLICY_MARKER_MESSAGE`] states the
-/// same one for the cache policy family).
-pub const INVALID_RESPONSE_HEADERS_POLICY_MARKER_MESSAGE: &str =
-    "Marker must be a valid CF response headers policy Id";
-
 /// The modelled `IllegalUpdate` (HTTP 400) for an update that would move a resource's
 /// `CallerReference` onto another value.
 ///
@@ -3156,7 +3153,19 @@ pub const NO_SUCH_RESPONSE_HEADERS_POLICY_MESSAGE: &str =
     "The specified response headers policy does not exist.";
 
 /// The modelled `NoSuchOriginAccessControl` (HTTP 404) for an origin access control id
-/// the store does not hold.
+/// the store does not hold, which is what an operation ADDRESSED by such an id answers a
+/// WELL-FORMED one it cannot resolve (`GetOriginAccessControl`,
+/// `GetOriginAccessControlConfig`, `UpdateOriginAccessControl`,
+/// `DeleteOriginAccessControl`, through
+/// [`unresolved_origin_access_control_id`], which words the other half).
+///
+/// `Id` is a plain `string` `@httpLabel` with no `@pattern` and no `@length`
+/// (`smithy_query(query="operation",operation="GetOriginAccessControlConfig")`), so no route
+/// refuses a value for breaking a modelled constraint; what the recorded service does read is
+/// the ALPHABET the value is written in, and a value written in the one an entity identifier is
+/// written in is resolved against the STORE alone — every id of that alphabet the account holds
+/// no control under is the control reported ABSENT, whatever width or namespace letter it
+/// carries, since the four kinds of that namespace share the letter.
 ///
 /// The sentence is a property of the store rather than of the request, so nothing from
 /// the request belongs in the text.
@@ -3419,24 +3428,6 @@ pub fn no_such_cache_policy() -> NoSuchCachePolicy {
 /// shorter form.
 pub const NO_SUCH_CACHE_POLICY_MESSAGE: &str = "The specified cache policy does not exist.";
 
-/// The modelled `InvalidArgument` (HTTP 400) for a `ListCachePolicies` `Marker` that is no
-/// resume point this service handed out.
-///
-/// ONE CONSTANT for the condition, for the same reason [`invalid_public_key_marker`] is one:
-/// what the refusal states is the CONSTRAINT on the parameter — a marker is a cache policy
-/// id — which is a property of the parameter rather than of the value submitted, so nothing
-/// from the request belongs in the text.
-pub fn invalid_cache_policy_marker() -> crate::ops::types::InvalidArgument {
-    crate::ops::types::InvalidArgument {
-        message: Some(INVALID_CACHE_POLICY_MARKER_MESSAGE.to_string()),
-    }
-}
-
-/// The message `ListCachePolicies` refuses an unusable `Marker` with: the constraint on the
-/// parameter, worded as [`INVALID_PUBLIC_KEY_MARKER_MESSAGE`] words the same constraint on
-/// the other listing's marker.
-pub const INVALID_CACHE_POLICY_MARKER_MESSAGE: &str = "Marker must be a valid CF cache policy Id";
-
 /// The modelled `CachePolicyInUse` (HTTP 409) for a delete of a policy a cache behaviour
 /// still attaches.
 ///
@@ -3568,22 +3559,95 @@ pub fn cache_policy_already_exists() -> CachePolicyAlreadyExists {
 /// literal, and a comment past it is refused with the one [`comment_too_long`] sentence.
 pub const MAX_PUBLIC_KEY_COMMENT: usize = MAX_ORIGIN_ACCESS_IDENTITY_COMMENT;
 
+/// The longest name a public key carries.
+///
+/// `PublicKeyConfig$Name` is "a name to help identify the public key" and carries no `@length`
+/// in the model, so the bound is not refused before a handler runs and the public key path
+/// checks it itself. What is RECORDED is that CloudFront refuses a longer name as the parameter
+/// it arrived in ([`public_key_name_too_long`]) and that every name a recorded upload is SERVED
+/// for is inside this bound — not the number itself, which no recorded refusal states (the
+/// sentence carries neither the submitted name nor the limit). So the value held to is the 128
+/// characters this configuration's other free-text member states
+/// ([`MAX_PUBLIC_KEY_COMMENT`]) — one bound for the configuration's text rather than a second
+/// literal, exactly as the key group surface holds its own name to its comment's bound
+/// ([`MAX_KEY_GROUP_NAME`]). A later reader should take the bound as THAT and not as a recorded
+/// number.
+pub const MAX_PUBLIC_KEY_NAME: usize = MAX_PUBLIC_KEY_COMMENT;
+
+/// The name the WIRE reports `PublicKeyConfig$Name` under, which is the name CloudFront's
+/// refusal of that member carries: the member named for the resource it identifies rather than
+/// the bare `Name` the payload spells it.
+pub const PUBLIC_KEY_NAME_PARAMETER: &str = "PublicKeyName";
+
+/// The modelled `InvalidArgument` (HTTP 400) for a public key name longer than
+/// [`MAX_PUBLIC_KEY_NAME`].
+///
+/// Recorded behaviour: the whole sentence is fixed text naming the PARAMETER the name arrived
+/// in ([`parameter_too_big_message`]) — neither the submitted name nor the bound is echoed, so
+/// the refusal reads the same for every name past it.
+pub fn public_key_name_too_long() -> crate::ops::types::InvalidArgument {
+    crate::ops::types::InvalidArgument {
+        message: Some(public_key_name_too_long_message()),
+    }
+}
+
+/// The message a public key write naming a name past [`MAX_PUBLIC_KEY_NAME`] is refused with.
+pub fn public_key_name_too_long_message() -> String {
+    parameter_too_big_message(PUBLIC_KEY_NAME_PARAMETER)
+}
+
+/// Whether `name` is a name a public key of this account can be identified by: a name built
+/// from the characters CloudFront admits in one.
+///
+/// `PublicKeyConfig$Name` is "a name to help identify the public key" and carries no `@pattern`
+/// in the model, so the alphabet is not enforced before a handler runs. Recorded behaviour on
+/// both sides of it: CloudFront refuses a name carrying a character outside the alphabet
+/// ([`public_key_name_illegal_characters`]), and every name a recorded upload is SERVED for is
+/// written from ASCII letters, digits, `-` and `_` — the SAME alphabet the sibling name of this
+/// surface is held to ([`is_key_group_name`]), read through that one reading rather than a
+/// second of its own.
+///
+/// The rule is about the CHARACTERS a name carries, so the empty name is not refused here, for
+/// the reason [`is_key_group_name`] does not refuse it either.
+pub fn is_public_key_name(name: &str) -> bool {
+    is_key_group_name(name)
+}
+
+/// The name the WIRE reports the offending member under when a public key name carries a
+/// character CloudFront does not admit: the member qualified by the resource whose
+/// configuration carries it, as the recorded refusal of that condition carries it — which is
+/// not how the recorded refusal of the same member's LENGTH names it
+/// ([`PUBLIC_KEY_NAME_PARAMETER`]), so the two are separate constants rather than one.
+pub const PUBLIC_KEY_NAME_MEMBER: &str = "PublicKey:Name";
+
+/// The modelled `InvalidArgument` (HTTP 400) for a public key name carrying a character
+/// CloudFront does not admit in one ([`is_public_key_name`]).
+///
+/// Recorded behaviour: the whole sentence is fixed text naming the member the value arrived in
+/// and nothing of the value itself, so the refusal reads the same for every such name.
+pub fn public_key_name_illegal_characters() -> crate::ops::types::InvalidArgument {
+    crate::ops::types::InvalidArgument {
+        message: Some(public_key_name_illegal_characters_message()),
+    }
+}
+
+/// The message a public key write naming a name outside [`is_public_key_name`] is refused with.
+pub fn public_key_name_illegal_characters_message() -> String {
+    format!("The parameter {PUBLIC_KEY_NAME_MEMBER} contains illegal characters.")
+}
+
 /// The modelled `NoSuchPublicKey` (HTTP 404) for a public key id the store does not hold.
 ///
 /// The sentence states a property of the store rather than of the request — the id names no
 /// public key — so nothing from the request belongs in the text and every path that raises
 /// this code reads the same.
 ///
-/// This is the answer EVERY operation addressed by a public key `Id` gives an `Id` the store
-/// holds no key under, whatever form that value takes: the model constrains that member no
-/// further than `string` — no `@pattern`, no `@length` — so its form is not something the
-/// route reads, and the STORE is what says whether a key answers to it. Recorded behaviour
-/// decides that: an `Id` written in another resource kind's form — a key group's UUID — is
-/// answered this very sentence, so the public key reads make no split of their own, unlike
-/// the reads of a resource whose identifier form IS fully specified
-/// ([`unresolved_key_group_id`]). A public key id borne by a submitted DOCUMENT rather than
-/// by the request's path addresses nothing either, so it too is resolved against the store
-/// alone and reports the absent key whatever its shape.
+/// This is the answer an operation gives an `Id` the store holds no key under once the value
+/// could be an identifier CloudFront issued for a public key at all: an identifier that
+/// ADDRESSES one is read for its form first ([`unresolved_public_key`]), and WHICH identifier of
+/// this kind was ever issued is a property of the STORE rather than of the value. A public key
+/// id borne by a submitted DOCUMENT rather than by the request's path addresses nothing, so it
+/// is resolved against the store alone and reports the absent key whatever its shape.
 pub fn no_such_public_key() -> crate::ops::types::NoSuchPublicKey {
     crate::ops::types::NoSuchPublicKey {
         message: Some(NO_SUCH_PUBLIC_KEY_MESSAGE.to_string()),
@@ -3675,16 +3739,16 @@ pub const NO_SUCH_FIELD_LEVEL_ENCRYPTION_PROFILE_MESSAGE: &str =
 ///
 /// These operations model this one not-found code and no argument error, so one code and one
 /// status cover two conditions and the MESSAGE is what tells them apart, decided from the value
-/// alone and therefore before the store is consulted. The FORM this route reads of the value is
-/// how much of it says the value could never be a profile identifier
-/// ([`could_be_issued_for`]): the identifier ALPHABET at the WIDTH CloudFront writes an entity
-/// identifier at, and the namespace letters of the OTHER kinds this service mints an
-/// identifier for. A value that could be issued for a profile and that the store holds no
-/// profile under names a profile that is simply ABSENT, because WHICH identifier of the form
-/// was ever issued is a property of the store; a value of another width or alphabet — a word, a
-/// UUID, a lower-cased value — or a well-formed identifier of ANOTHER kind, which was issued
-/// for that kind and can therefore never name a profile, is the identifier the service reports
-/// it cannot read ([`id_format_invalid_message`]).
+/// alone and therefore before the store is consulted. What the value has to say for the format
+/// refusal to be the answer is that it could never be an identifier CloudFront issued for a
+/// PROFILE ([`id_format_refused_for`]): it is written outside the alphabet an identifier is
+/// written in at all, or it is written exactly as an identifier is ISSUED under another kind's
+/// namespace letter, in which case it is that other kind's identifier. Either way the route
+/// reports the identifier it cannot READ ([`id_format_invalid_message`]). Every other value is
+/// carried through to the store — WHICH identifier of this kind was ever issued is a property of
+/// the STORE rather than of the value, and so is a value of the alphabet written at any width
+/// other than the issued one —
+/// and the profile the store holds none under is the profile that is simply ABSENT.
 ///
 /// Only an identifier that ADDRESSES the operation is judged this way: a profile id borne by a
 /// submitted CONFIGURATION (a query-arg or content-type mapping's `ProfileId`) addresses
@@ -3693,12 +3757,12 @@ pub const NO_SUCH_FIELD_LEVEL_ENCRYPTION_PROFILE_MESSAGE: &str =
 pub fn unresolved_field_level_encryption_profile(
     id: &str,
 ) -> crate::ops::types::NoSuchFieldLevelEncryptionProfile {
-    if could_be_issued_for(FIELD_LEVEL_ENCRYPTION_PROFILE_ID_PREFIX, id) {
-        no_such_field_level_encryption_profile()
-    } else {
+    if id_format_refused_for(FIELD_LEVEL_ENCRYPTION_PROFILE_ID_PREFIX, id) {
         crate::ops::types::NoSuchFieldLevelEncryptionProfile {
             message: Some(id_format_invalid_message(ADDRESSED_BY_ID)),
         }
+    } else {
+        no_such_field_level_encryption_profile()
     }
 }
 
@@ -3791,10 +3855,12 @@ pub const MAX_FIELD_LEVEL_ENCRYPTION_CONFIG_COMMENT: usize = MAX_ORIGIN_ACCESS_I
 /// [`no_such_field_level_encryption_profile`] keeps for the other field-level encryption
 /// resource: these operations model this one not-found code and no argument error
 /// (`smithy_query(query="operation",operation="GetFieldLevelEncryptionConfig")` reports
-/// `errors: [AccessDenied, NoSuchFieldLevelEncryptionConfig]`), and each route reports every id
-/// of the form IT reads that the account holds no configuration under as the configuration that
-/// is absent ([`unresolved_field_level_encryption_config`],
-/// [`unresolved_field_level_encryption_config_on_the_resource_read`]).
+/// `errors: [AccessDenied, NoSuchFieldLevelEncryptionConfig]`), and each route addressed by a
+/// configuration id reports every id of the form IT reads that the account holds no
+/// configuration under as the configuration that is absent
+/// ([`unresolved_field_level_encryption_config`]) — the configuration's own RESOURCE read
+/// (`GetFieldLevelEncryption`) reading no form at all, so it answers this sentence for every id
+/// it cannot resolve.
 ///
 /// The sentence states a property of the store rather than of the request — the id names no
 /// configuration — so nothing from the request belongs in the text and every refusal of this
@@ -3815,49 +3881,27 @@ pub const NO_SUCH_FIELD_LEVEL_ENCRYPTION_CONFIG_MESSAGE: &str =
     "The specified field level encryption config does not exist.";
 
 /// The modelled `NoSuchFieldLevelEncryptionConfig` (HTTP 404) the operations addressed by a
-/// field-level encryption configuration `Id` that read or delete the CONFIGURATION answer an
-/// `Id` they cannot resolve — the split [`unresolved_field_level_encryption_profile`] makes for
-/// the other field-level encryption record, over the configuration's own namespace letter
-/// ([`could_be_issued_for`]).
+/// field-level encryption configuration `Id` that read or write the CONFIGURATION DOCUMENT —
+/// its `/config` read, its update and its delete — answer an `Id` they cannot resolve: the
+/// split [`unresolved_field_level_encryption_profile`] makes for the other field-level
+/// encryption record, over the alphabet an identifier is written in and the namespace letter an
+/// identifier written as an ISSUED one carries ([`id_format_refused_for`]).
 ///
 /// The RESOURCE read of the same kind (`GetFieldLevelEncryption`, `GET
-/// /2020-05-31/field-level-encryption/{Id}`) reads less of the value, as its own recorded
-/// answers report: [`unresolved_field_level_encryption_config_on_the_resource_read`]. How much
-/// of an identifier's form a route reads is each route's recorded contract, so do not fold the
-/// two into one.
+/// /2020-05-31/field-level-encryption/{Id}`) reads NO form of the value at all, as its own
+/// recorded answers report: it carries every `Id` through to the store and answers
+/// [`no_such_field_level_encryption_config`] for the one it cannot resolve. How much of an
+/// identifier's form a route reads is each route's recorded contract, so do not fold the two
+/// into one.
 pub fn unresolved_field_level_encryption_config(
     id: &str,
 ) -> crate::ops::types::NoSuchFieldLevelEncryptionConfig {
-    if could_be_issued_for(FIELD_LEVEL_ENCRYPTION_CONFIG_ID_PREFIX, id) {
-        no_such_field_level_encryption_config()
-    } else {
+    if id_format_refused_for(FIELD_LEVEL_ENCRYPTION_CONFIG_ID_PREFIX, id) {
         crate::ops::types::NoSuchFieldLevelEncryptionConfig {
             message: Some(id_format_invalid_message(ADDRESSED_BY_ID)),
         }
-    }
-}
-
-/// The modelled `NoSuchFieldLevelEncryptionConfig` (HTTP 404) the RESOURCE read of a
-/// field-level encryption configuration (`GetFieldLevelEncryption`) answers an `Id` it cannot
-/// resolve.
-///
-/// This route reads the ALPHABET an identifier is written in and nothing more
-/// ([`is_entity_id_form`]) — neither the letter the value opens with nor the width of its body:
-/// its recorded answers report a value of that alphabet the store holds no configuration under
-/// as the configuration that is ABSENT, and `Id` is a plain `string` `@httpLabel` with no
-/// `@pattern` and no `@length`
-/// (`smithy_query(query="operation",operation="GetFieldLevelEncryption")`). A value written
-/// outside the alphabet was never an identifier CloudFront issued and is the identifier the
-/// service reports it cannot read ([`id_format_invalid_message`]).
-pub fn unresolved_field_level_encryption_config_on_the_resource_read(
-    id: &str,
-) -> crate::ops::types::NoSuchFieldLevelEncryptionConfig {
-    if is_entity_id_form(id) {
-        no_such_field_level_encryption_config()
     } else {
-        crate::ops::types::NoSuchFieldLevelEncryptionConfig {
-            message: Some(id_format_invalid_message(ADDRESSED_BY_ID)),
-        }
+        no_such_field_level_encryption_config()
     }
 }
 
@@ -4430,20 +4474,26 @@ pub const ABSENT_PUBLIC_KEY_IN_KEY_GROUP_MESSAGE: &str =
 /// The modelled `InvalidArgument` (HTTP 400) for a `ListKeyGroups` `Marker` that is no
 /// resume point this service handed out.
 ///
-/// ONE CONSTANT for the condition, for the same reason [`invalid_public_key_marker`] is one:
-/// what the refusal states is the CONSTRAINT on the parameter — a marker is a key group id
-/// ([`is_key_group_id`]) — which is a property of the parameter rather than of the value
-/// submitted, so nothing from the request belongs in the text.
+/// Recorded behaviour: this listing states the condition over the KIND of resource it pages
+/// ([`invalid_resource_marker_message`]) — the family the policy listings of this service
+/// already state, reached through that one renderer so no two listings word the same
+/// condition differently — rather than the constraint the value has to satisfy, which is what
+/// the listings of the resources whose marker the API publishes as an id state
+/// ([`invalid_public_key_marker`]). Which family a listing states is a property of the
+/// LISTING, and so is the sentence: fixed text throughout, carrying nothing of the marker
+/// submitted and nothing out of the store, so every refusal of this condition reads the same.
 pub fn invalid_key_group_marker() -> crate::ops::types::InvalidArgument {
     crate::ops::types::InvalidArgument {
-        message: Some(INVALID_KEY_GROUP_MARKER_MESSAGE.to_string()),
+        message: Some(invalid_key_group_marker_message()),
     }
 }
 
-/// The message `ListKeyGroups` refuses an unusable `Marker` with: the constraint on the
-/// parameter, worded as [`INVALID_PUBLIC_KEY_MARKER_MESSAGE`] words the same constraint on
-/// the neighbouring listing's marker, naming this listing's own resource.
-pub const INVALID_KEY_GROUP_MARKER_MESSAGE: &str = "Marker must be a valid CF key group Id";
+/// The message `ListKeyGroups` refuses an unusable `Marker` with: the kind of resource this
+/// listing pages ([`KEY_GROUP_MARKER_RESOURCE`]) in the sentence this service states that
+/// condition in.
+pub fn invalid_key_group_marker_message() -> String {
+    invalid_resource_marker_message(KEY_GROUP_MARKER_RESOURCE)
+}
 
 /// Mint the request id ONE response names the request it answers with — the `RequestId`
 /// element of this service's `<ErrorResponse>` envelope (`crate::service::envelope`).
@@ -4747,25 +4797,19 @@ pub const DEFAULT_ENABLE_ACCEPT_ENCODING_BROTLI: bool = false;
 ///   of one cannot leave it out ([`QUERY_ARG_PROFILE_CONFIG_REQUIRED_MESSAGE`]) — so a
 ///   configuration created without one carries the mapping that maps nothing
 ///   ([`default_query_arg_profile_config`]);
-/// * `QueryArgProfileConfig$ForwardWhenQueryArgProfileIsUnknown` is the SERVICE's where the
-///   mapping maps anything at all ([`forwards_an_unknown_query_arg_profile`]): a
-///   configuration that maps at least one query argument to a profile is stored forwarding
-///   the requests whose profile it cannot resolve, whatever the request asked for. Recorded
-///   behaviour.
 /// * `QueryArgProfileConfig$QueryArgProfiles$Items` is the list that wrapper's `Quantity`
 ///   counts, carried by every mapping this service stores — empty where the wrapper maps
 ///   nothing ([`resolve_query_arg_profiles`]), so a read reports the empty list beside the
-///   quantity rather than leaving the member out.
+///   quantity rather than leaving the member out;
+///   `QueryArgProfileConfig$ForwardWhenQueryArgProfileIsUnknown` is REQUIRED by the model and
+///   carries no default, so a section the request DID state keeps the flag it submitted;
+/// * `ContentTypeProfileConfig` is the content type-profile mapping every stored
+///   configuration carries, so a configuration created without one carries the mapping
+///   CloudFront supplies for it ([`default_content_type_profile_config`]).
 ///
-/// `ContentTypeProfileConfig` is left exactly as submitted: it is a CHOICE a configuration
-/// either made or did not, and neither the model nor the update rule makes it a member of
-/// every stored configuration — `ForwardWhenContentTypeIsUnknown` inside one it DID state is
-/// stored as stated, since the rules above are the query-argument mapping's own. A
-/// `QueryArgProfileConfig` the request DID state is otherwise stored as stated, down to
-/// whether it states a `QueryArgProfiles` wrapper at all: what the service supplies for a
-/// configuration that states no mapping is the whole mapping, and inside a wrapper the
-/// request DID state only that wrapper's `Items` list
-/// ([`resolve_query_arg_profiles`]).
+/// Nothing else is supplied: a section the request DID state is stored as stated, down to
+/// whether it states its wrapper at all and to its own required forwarding flag, with only
+/// that wrapper's `Items` list filled in ([`resolve_query_arg_profiles`]).
 pub fn resolve_field_level_encryption_config(
     mut config: FieldLevelEncryptionConfig,
 ) -> FieldLevelEncryptionConfig {
@@ -4776,17 +4820,55 @@ pub fn resolve_field_level_encryption_config(
             .map(resolve_query_arg_profile_config)
             .unwrap_or_else(default_query_arg_profile_config),
     );
+    config.content_type_profile_config = Some(
+        config
+            .content_type_profile_config
+            .unwrap_or_else(default_content_type_profile_config),
+    );
     config
 }
 
-/// Resolve the members of a submitted `QueryArgProfileConfig` the SERVICE supplies:
-/// `ForwardWhenQueryArgProfileIsUnknown` where the mapping maps a query argument to a profile
-/// ([`forwards_an_unknown_query_arg_profile`]), and the `Items` list of the wrapper the
-/// section states ([`resolve_query_arg_profiles`]). Which query arguments the mapping maps is
-/// stored as submitted.
+/// The content type-profile mapping a field-level encryption configuration that states none
+/// carries.
+///
+/// Field-level encryption reads the fields it encrypts out of a request BODY, and the one
+/// body layout it can read them from is the one the model's `Format` enum admits a single
+/// value for — `URLEncoded`, the layout of an `application/x-www-form-urlencoded` body
+/// (`smithy_query(query="shape",shape="Format,ContentTypeProfile")`). So the mapping
+/// CloudFront supplies covers that one content type under that one format, names no profile
+/// of its own — `ContentTypeProfile$ProfileId` is "the profile ID for a field-level
+/// encryption content type-profile mapping", and a supplied mapping designates none, leaving
+/// the profile to the query argument-profile mapping beside it — and does not forward a body
+/// whose content type it does not cover.
+pub fn default_content_type_profile_config() -> ContentTypeProfileConfig {
+    ContentTypeProfileConfig {
+        forward_when_content_type_is_unknown: false,
+        content_type_profiles: Some(ContentTypeProfiles {
+            quantity: 1,
+            items: Some(vec![ContentTypeProfile {
+                format: URL_ENCODED_FORMAT.to_string(),
+                profile_id: Some(String::new()),
+                content_type: FORM_URLENCODED_CONTENT_TYPE.to_string(),
+            }]),
+        }),
+    }
+}
+
+/// The only value the model's `Format` enum admits for a content type-profile mapping
+/// (`smithy_query(query="shape",shape="Format")` lists it and nothing else).
+pub const URL_ENCODED_FORMAT: &str = "URLEncoded";
+
+/// The content type whose body layout `URL_ENCODED_FORMAT` names, and the one the mapping
+/// CloudFront supplies covers.
+pub const FORM_URLENCODED_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
+
+/// Resolve the one member of a submitted `QueryArgProfileConfig` the SERVICE supplies: the
+/// `Items` list of the wrapper the section states ([`resolve_query_arg_profiles`]).
+///
+/// `ForwardWhenQueryArgProfileIsUnknown` is a REQUIRED member the model gives no default and
+/// no server-side override, so the submitted setting is what the configuration is stored and
+/// reported with — as is which query arguments the mapping maps.
 fn resolve_query_arg_profile_config(mut config: QueryArgProfileConfig) -> QueryArgProfileConfig {
-    config.forward_when_query_arg_profile_is_unknown =
-        forwards_an_unknown_query_arg_profile(&config);
     config.query_arg_profiles = config.query_arg_profiles.map(resolve_query_arg_profiles);
     config
 }
@@ -4807,27 +4889,6 @@ fn resolve_query_arg_profiles(mut profiles: QueryArgProfiles) -> QueryArgProfile
     profiles
 }
 
-/// What `ForwardWhenQueryArgProfileIsUnknown` is STORED as for the mapping `config`
-/// describes.
-///
-/// The flag is "Flag to set if you want a request to be forwarded to the origin even if the
-/// profile specified by the field-level encryption query argument, fle-profile, is unknown",
-/// and a mapping that maps at least one query argument to a profile is stored forwarding such
-/// a request whatever the request submitted: the mapping names the profiles this
-/// configuration encrypts for, so a request naming any OTHER profile is one the configuration
-/// has nothing to do with rather than one it means to drop. Recorded behaviour. A mapping
-/// that maps NOTHING carries the value the request stated — the configuration states nothing
-/// about any profile, so there is no mapping for the flag to follow — and the mapping this
-/// service supplies for a configuration that states none forwards too
-/// ([`default_query_arg_profile_config`]).
-pub fn forwards_an_unknown_query_arg_profile(config: &QueryArgProfileConfig) -> bool {
-    config.forward_when_query_arg_profile_is_unknown
-        || config
-            .query_arg_profiles
-            .as_ref()
-            .is_some_and(|profiles| items_len(&profiles.items) > 0)
-}
-
 /// The `QueryArgProfiles` wrapper of a mapping that maps no query argument to a profile:
 /// `Quantity` 0 beside no entries.
 fn empty_query_arg_profiles() -> QueryArgProfiles {
@@ -4838,19 +4899,24 @@ fn empty_query_arg_profiles() -> QueryArgProfiles {
 }
 
 /// The query argument-profile mapping a field-level encryption configuration that states
-/// none carries: a mapping of no query argument to any profile, under which a request
-/// naming a profile CloudFront cannot resolve is still forwarded to the origin.
+/// none carries: a mapping of no query argument to any profile, which forwards no request
+/// whose query-argument profile it cannot resolve.
+///
+/// A mapping the SERVICE supplies designates nothing, so it has designated no request as one
+/// to forward past field-level encryption: both forwarding flags of a supplied mapping are
+/// therefore `false`, as the sibling mapping's is
+/// ([`default_content_type_profile_config`]), and a configuration that wants a request
+/// naming a profile CloudFront cannot resolve forwarded states the block itself with the
+/// flag set.
 ///
 /// `QueryArgProfileConfig$ForwardWhenQueryArgProfileIsUnknown` is REQUIRED by the model, so
-/// the mapping cannot be half-present: a configuration that leaves the whole block out
-/// still carries the flag, and the value it carries is the one that forwards — "Flag to set
-/// if you want a request to be forwarded to the origin even if the profile specified by the
-/// field-level encryption query argument, fle-profile, is unknown" — since a configuration
-/// that maps no query argument to a profile cannot have meant to drop the requests it does
-/// not recognise.
+/// the mapping cannot be half-present: a configuration that leaves the whole block out still
+/// carries the flag, and an update of one cannot leave the block out either
+/// ([`QUERY_ARG_PROFILE_CONFIG_REQUIRED_MESSAGE`]), so every reader reports this mapping and
+/// a read-modify-write round trip of the configuration stores it again unchanged.
 pub fn default_query_arg_profile_config() -> QueryArgProfileConfig {
     QueryArgProfileConfig {
-        forward_when_query_arg_profile_is_unknown: true,
+        forward_when_query_arg_profile_is_unknown: false,
         query_arg_profiles: Some(empty_query_arg_profiles()),
     }
 }

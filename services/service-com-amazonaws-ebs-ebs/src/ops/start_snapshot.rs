@@ -3,7 +3,9 @@
 //! @op StartSnapshot
 //!
 //! Implemented: mints a snapshot, persists it in [`crate::state`] and answers from the
-//! stored record. `ClientToken` makes the call idempotent; `ParentSnapshotId` seeds the
+//! stored record. `ClientToken` makes the call idempotent, remembering the answer this
+//! call gave so a retry returns that answer rather than the snapshot's later life;
+//! `ParentSnapshotId` seeds the
 //! new snapshot with a copy of the parent's blocks, so the volume the request asks for
 //! must address at least as much as the parent's does, and it hands the new snapshot the
 //! parent's encryption unless the request names a key of its own.
@@ -152,11 +154,11 @@ use crate::state::kms_reference::{self, request_region, KeyReference};
 use crate::state::{
     blocks_in_volume, expiry_from_timeout, fingerprint_hex_sha256, invalid_volume_size_message,
     is_well_formed_snapshot_id, malformed_snapshot_id_message, snapshot_encryption,
-    snapshot_not_found_message, BlockEntry, Snapshot, SnapshotStatus,
-    StartSnapshotIdempotencyRecord, StoredTag, CLIENT_TOKEN_CONFLICT_MESSAGE,
+    snapshot_not_found_message, too_many_tags_message, BlockEntry, Snapshot, SnapshotStatus,
+    StartSnapshotAnswer, StartSnapshotIdempotencyRecord, StoredTag, CLIENT_TOKEN_CONFLICT_MESSAGE,
     DEFAULT_SNAPSHOT_TIMEOUT_MINUTES, MAX_STORED_BLOCKS_PER_SNAPSHOT, MAX_STORED_BLOCKS_TOTAL,
-    MAX_STORED_SNAPSHOTS, MAX_VOLUME_SIZE_GIB, PARENT_SNAPSHOT_ID_AND_ENCRYPT_MESSAGE,
-    SNAPSHOT_BLOCK_SIZE_BYTES,
+    MAX_STORED_SNAPSHOTS, MAX_TAGS_PER_SNAPSHOT, MAX_VOLUME_SIZE_GIB,
+    PARENT_SNAPSHOT_ID_AND_ENCRYPT_MESSAGE, SNAPSHOT_BLOCK_SIZE_BYTES,
 };
 
 // `#[operation_error]` below expands to an invocation of the LOCAL declarative
@@ -265,13 +267,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // `Encrypted`: "You can't specify Encrypted and ParentSnapshotId in the same
         // request. If you specify both parameters, the request fails with
-        // ValidationException." The refusal's sentence is fixed text naming the two
-        // members, stated once in `crate::state`.
-        if input.encrypted == Some(true) && input.parent_snapshot_id.is_some() {
+        // ValidationException." What conflicts is SPECIFYING the two members, not the
+        // value either one carries: an optional member is specified when the request
+        // carried it (`Some`, `false` included) and absent only when it did not (`None`),
+        // so `Encrypted: false` beside a parent is both parameters and is refused like
+        // any other pair. The refusal's sentence is fixed text naming the two members,
+        // stated once in `crate::state`.
+        if input.encrypted.is_some() && input.parent_snapshot_id.is_some() {
             return Err(validation(
                 "INVALID_PARAMETER_VALUE",
                 PARENT_SNAPSHOT_ID_AND_ENCRYPT_MESSAGE.to_string(),
             ));
+        }
+
+        // `Tags`: "You can specify up to 50 tags per snapshot." `Tags` is a bare list with
+        // no `@length`, so the request boundary applies no bound and the documented maximum
+        // is refused here, with the reason the model declares for a tag the service will
+        // not take (`INVALID_TAG`) and the service's fixed sentence for the ceiling.
+        if input.tags.as_ref().is_some_and(|tags| tags.len() > MAX_TAGS_PER_SNAPSHOT) {
+            return Err(validation("INVALID_TAG", too_many_tags_message()));
         }
 
         // `KmsKeyArn` is a reference to a KEY ANOTHER SERVICE holds, and all the model
@@ -294,9 +308,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let mut store = state.lock();
         store.apply_due_transitions(now);
 
+        // The `Timeout` the new snapshot GETS: the one the request carries, or the
+        // documented default when it carries none. Derived ONCE, before anything reads it,
+        // because it is both the value the record is built with and the value the
+        // `ClientToken` fingerprint is scoped to — two uses that must never disagree.
+        let timeout_minutes = input.timeout.unwrap_or(DEFAULT_SNAPSHOT_TIMEOUT_MINUTES);
+
         // `ClientToken` idempotency: the same token replays the original answer, a
         // different request under the same token is the modeled `ConflictException`.
-        let fingerprint = request_fingerprint(&input);
+        let fingerprint = request_fingerprint(&input, timeout_minutes);
         if let Some(token) = input.client_token.as_deref() {
             if let Some(record) = store.client_tokens.get(token) {
                 if record.request_fingerprint != fingerprint {
@@ -309,13 +329,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     )
                     .into());
                 }
-                let snapshot_id = record.snapshot_id.clone();
-                let snapshot = store.snapshots.get(&snapshot_id).ok_or_else(|| {
-                    no_state_message(format!(
-                        "ClientToken {token} names snapshot {snapshot_id}, which is no longer stored"
-                    ))
-                })?;
-                return Ok(response_for(snapshot));
+                // "The subsequent retries with the same client token return the result
+                // from the original successful request and they have no additional
+                // effect": the result is the one that call RETURNED, which the record
+                // holds, so a retry reports neither what the snapshot has become since
+                // (its seal, its cancellation) nor anything the retry itself did — it did
+                // nothing.
+                return Ok(response_for(&record.answer));
             }
         }
 
@@ -418,7 +438,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             input.kms_key_arn.as_deref(),
             parent_encryption.as_ref(),
         );
-        let timeout_minutes = input.timeout.unwrap_or(DEFAULT_SNAPSHOT_TIMEOUT_MINUTES);
 
         let snapshot = Snapshot {
             snapshot_id: snapshot_id.clone(),
@@ -460,21 +479,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         };
         store.snapshots.insert(snapshot_id.clone(), snapshot);
         store.refresh_transition_schedule();
-        if let Some(token) = input.client_token.as_deref() {
-            store.client_tokens.insert(
-                token.to_string(),
-                StartSnapshotIdempotencyRecord {
-                    snapshot_id: snapshot_id.clone(),
-                    request_fingerprint: fingerprint,
-                },
-            );
-        }
 
         // Answer from the record that was just persisted, never from the request.
         let stored = store.snapshots.get(&snapshot_id).ok_or_else(|| {
             no_state_message(format!("snapshot {snapshot_id} was not persisted"))
         })?;
-        Ok(response_for(stored))
+        let answer = stored.start_snapshot_answer();
+        // The answer is remembered beside the token, not just the id of the snapshot it
+        // named, because what a retry owes the caller is this answer and the snapshot's
+        // record does not stay as this answer found it.
+        if let Some(token) = input.client_token.as_deref() {
+            store.client_tokens.insert(
+                token.to_string(),
+                StartSnapshotIdempotencyRecord {
+                    answer: answer.clone(),
+                    request_fingerprint: fingerprint,
+                },
+            );
+        }
+        Ok(response_for(&answer))
     }
 }
 
@@ -524,54 +547,77 @@ fn quota_exceeded(message: String) -> StartSnapshotError {
 
 /// A stable digest of the request members a `ClientToken` is scoped to, so a retry of
 /// the identical request is recognised and a different one is a `ConflictException`.
-fn request_fingerprint(input: &StartSnapshotInput) -> String {
+///
+/// A member the model documents a value for when it is ABSENT is digested as the value
+/// that TAKES EFFECT, never as whether the request spelled it out: `timeout_minutes` is
+/// that value for `Timeout`, so a retry naming the default asks for the snapshot the
+/// store already holds and replays it. Members with no documented default keep the
+/// presence distinction [`push_optional_member`] draws, because for them absence IS the
+/// value that takes effect.
+fn request_fingerprint(input: &StartSnapshotInput, timeout_minutes: i32) -> String {
     let mut canonical = String::new();
     canonical.push_str(&format!("VolumeSize={}\n", input.volume_size));
-    canonical.push_str(&format!(
-        "ParentSnapshotId={}\n",
-        input.parent_snapshot_id.as_deref().unwrap_or_default()
-    ));
-    canonical.push_str(&format!(
-        "Description={}\n",
-        input.description.as_deref().unwrap_or_default()
-    ));
-    canonical.push_str(&format!(
-        "Encrypted={}\n",
-        input.encrypted.unwrap_or(false)
-    ));
-    canonical.push_str(&format!(
-        "KmsKeyArn={}\n",
-        input.kms_key_arn.as_deref().unwrap_or_default()
-    ));
-    canonical.push_str(&format!("Timeout={}\n", input.timeout.unwrap_or_default()));
+    push_optional_member(
+        &mut canonical,
+        "ParentSnapshotId",
+        input.parent_snapshot_id.as_deref(),
+    );
+    push_optional_member(&mut canonical, "Description", input.description.as_deref());
+    push_optional_member(
+        &mut canonical,
+        "Encrypted",
+        input
+            .encrypted
+            .map(|encrypted| encrypted.to_string())
+            .as_deref(),
+    );
+    push_optional_member(&mut canonical, "KmsKeyArn", input.kms_key_arn.as_deref());
+    // The timeout that takes effect, so an absent `Timeout` and one spelling the
+    // documented default out canonicalise alike. No legal request can be mistaken for
+    // another through it: every value admitted here is one a request could have carried.
+    canonical.push_str(&format!("Timeout={timeout_minutes}\n"));
     for tag in input.tags.iter().flatten() {
-        canonical.push_str(&format!(
-            "Tag={}={}\n",
-            tag.key.as_deref().unwrap_or_default(),
-            tag.value.as_deref().unwrap_or_default()
-        ));
+        push_optional_member(&mut canonical, "TagKey", tag.key.as_deref());
+        push_optional_member(&mut canonical, "TagValue", tag.value.as_deref());
     }
     fingerprint_hex_sha256(canonical.as_bytes())
 }
 
-/// Render the stored snapshot as this operation's output.
+/// Append one OPTIONAL request member with no documented absent-value default to a
+/// canonical form, so that a member the request did not carry and one it carried can
+/// never canonicalise to the same text: a request specifying `Encrypted` as `false` is a
+/// different request from one specifying no `Encrypted` at all, and the same holds for
+/// every other member digested through here.
 ///
-/// An optional member the stored snapshot does NOT have is left absent rather than
-/// materialised as a placeholder: restJson1 omits an absent member, and `SseType` and
-/// `Tags` are optional with no `@default`, so an unencrypted snapshot reports no
-/// `SseType` and an untagged one reports no `Tags` — a caller can tell "the service did
-/// not report one" from "the service reported this value".
-fn response_for(snapshot: &Snapshot) -> StartSnapshotOutput {
+/// A specified value is written behind its own byte length, so no value a member may
+/// carry can spell out another member's line (`Description`'s pattern `^[\S\s]+$` admits
+/// newlines).
+fn push_optional_member(canonical: &mut String, name: &str, value: Option<&str>) {
+    match value {
+        Some(value) => canonical.push_str(&format!("{name}={}:{value}\n", value.len())),
+        None => canonical.push_str(&format!("{name}=absent\n")),
+    }
+}
+
+/// Render ONE answer — the one this call took from the record it minted, or the one a
+/// past call took and the `ClientToken` remembers — as this operation's output.
+///
+/// An optional member the answer does NOT carry is left absent rather than materialised
+/// as a placeholder: restJson1 omits an absent member, and `SseType` and `Tags` are
+/// optional with no `@default`, so an unencrypted snapshot reports no `SseType` and an
+/// untagged one reports no `Tags` — a caller can tell "the service did not report one"
+/// from "the service reported this value".
+fn response_for(answer: &StartSnapshotAnswer) -> StartSnapshotOutput {
     StartSnapshotOutput {
-        description: snapshot.description.clone(),
-        snapshot_id: Some(snapshot.snapshot_id.clone()),
-        owner_id: Some(snapshot.owner_id.clone()),
-        status: Some(snapshot.status.as_wire().to_string()),
-        start_time: Some(::aws_smithy_types::DateTime::from(snapshot.start_time)),
-        volume_size: Some(snapshot.volume_size),
-        block_size: Some(snapshot.block_size),
-        tags: (!snapshot.tags.is_empty()).then(|| {
-            snapshot
+        description: answer.description.clone(),
+        snapshot_id: Some(answer.snapshot_id.clone()),
+        owner_id: Some(answer.owner_id.clone()),
+        status: Some(answer.status.as_wire().to_string()),
+        start_time: Some(::aws_smithy_types::DateTime::from(answer.start_time)),
+        volume_size: Some(answer.volume_size),
+        block_size: Some(answer.block_size),
+        tags: (!answer.tags.is_empty()).then(|| {
+            answer
                 .tags
                 .iter()
                 .map(|tag| Tag {
@@ -580,9 +626,9 @@ fn response_for(snapshot: &Snapshot) -> StartSnapshotOutput {
                 })
                 .collect()
         }),
-        parent_snapshot_id: snapshot.parent_snapshot_id.clone(),
-        kms_key_arn: snapshot.kms_key_arn.clone(),
-        sse_type: snapshot
+        parent_snapshot_id: answer.parent_snapshot_id.clone(),
+        kms_key_arn: answer.kms_key_arn.clone(),
+        sse_type: answer
             .sse_type
             .map(|sse_type| sse_type.as_wire().to_string()),
     }

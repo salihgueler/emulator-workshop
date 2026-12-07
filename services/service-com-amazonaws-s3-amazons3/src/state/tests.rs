@@ -333,7 +333,7 @@ fn a_caller_write_into_a_published_bucket_counts_against_the_whole_store_budgets
 
 #[test]
 fn every_published_destination_arn_pattern_judges_the_forms_it_admits() {
-    // Every destination kind, with the pattern its member publishes — `None` for the two S3
+    // Every destination kind, with the pattern its member publishes — `None` for the one S3
     // publishes none for, which is what keeps a refusal from quoting a constraint this crate
     // invented.
     for destination in [
@@ -444,6 +444,82 @@ fn every_published_destination_arn_pattern_judges_the_forms_it_admits() {
         assert_eq!(
             actual, admitted,
             "case {case:?} ({value}): expected the published pattern to admit it == \
+             {admitted}, got {actual}"
+        );
+    }
+
+    // (case, the value, whether the Topic pattern admits it). The rows differ along what THAT
+    // pattern constrains: the partition, the Region field, the width of the account id, and
+    // the alphabet and length of the topic name — the `.` of a FIFO topic's name being one
+    // character outside that alphabet rather than a case of its own.
+    let topic_at_the_bound = format!(
+        "arn:aws:sns:us-east-1:123456789012:{}",
+        "t".repeat(256)
+    );
+    let topic_past_the_bound = format!(
+        "arn:aws:sns:us-east-1:123456789012:{}",
+        "t".repeat(257)
+    );
+    let topic_rows: Vec<(&str, &str, bool)> = vec![
+        (
+            "a topic ARN",
+            "arn:aws:sns:us-east-1:123456789012:object-events",
+            true,
+        ),
+        (
+            "a topic ARN in another partition",
+            "arn:aws-us-gov:sns:us-gov-west-1:123456789012:object-events",
+            true,
+        ),
+        (
+            "a topic name with an underscore",
+            "arn:aws:sns:eu-west-1:123456789012:object_events-1",
+            true,
+        ),
+        ("a topic name of 256 characters", &topic_at_the_bound, true),
+        (
+            "a topic name one character past the bound",
+            &topic_past_the_bound,
+            false,
+        ),
+        (
+            "a FIFO topic, whose name carries a period",
+            "arn:aws:sns:us-east-1:123456789012:object-events.fifo",
+            false,
+        ),
+        (
+            "a topic name carrying a period anywhere",
+            "arn:aws:sns:us-east-1:123456789012:object.events",
+            false,
+        ),
+        (
+            "an account id narrower than twelve digits",
+            "arn:aws:sns:us-east-1:12345678901:object-events",
+            false,
+        ),
+        (
+            "an empty Region field",
+            "arn:aws:sns::123456789012:object-events",
+            false,
+        ),
+        (
+            "a resource of two segments",
+            "arn:aws:sns:us-east-1:123456789012:object-events:subscription",
+            false,
+        ),
+        (
+            "a function ARN",
+            "arn:aws:lambda:us-east-1:123456789012:function:object-events",
+            false,
+        ),
+        ("no ARN at all", "object-events", false),
+    ];
+
+    for (case, value, admitted) in topic_rows {
+        let actual = matches_arn_pattern(TOPIC_ARN_PATTERN, value);
+        assert_eq!(
+            actual, admitted,
+            "case {case:?} ({value}): expected the published Topic pattern to admit it == \
              {admitted}, got {actual}"
         );
     }
@@ -850,25 +926,40 @@ fn a_removal_reports_what_it_released_and_frees_the_byte_budget() {
         "a delete releases only the key it named"
     );
 
-    // The bytes the removed object retained are released with it: the per-bucket
-    // budget is over what the bucket WOULD hold, so a write that fills it succeeds
-    // after a delete that freed room for it. An object retains its payload AND the
-    // strings kept beside it, so the room left is the budget less what "kept" holds
-    // and less the empty object's own overhead.
-    let overhead = object(0).retained_bytes();
+    // The bytes the removed object retained are released with it: what the store measures
+    // is what it WOULD hold, so after the delete the bucket retains only what is left.
     let held = object(4).retained_bytes();
-    let fills_the_bucket = MAX_OBJECT_BYTES_PER_BUCKET - held - overhead;
     assert_eq!(
-        store.put_object("one", "large", object(fills_the_bucket)),
-        Some(ObjectWrite::Created),
-        "a write that exactly fits the per-bucket budget is recorded"
+        store
+            .bucket("one")
+            .expect("bucket one exists")
+            .retained_bytes(),
+        held,
+        "the removed object's bytes are released, leaving only what \"kept\" retains"
     );
+    // And no ceiling of the BUCKET's own bounds a write — "you can store any number of
+    // objects in a bucket" — so two objects whose bytes together are more than this
+    // emulator ever kept per bucket are both recorded beside the one already there.
+    let large = 48 * 1024 * 1024;
+    for key in ["large", "larger-still"] {
+        assert_eq!(
+            store.put_object("one", key, object(large)),
+            Some(ObjectWrite::Created),
+            "case {key:?}: a write of {large} bytes into a bucket that already holds \
+             objects must be recorded"
+        );
+    }
     assert!(
-        matches!(
-            store.put_object("one", "one-too-many", object(8)),
-            Some(ObjectWrite::ByteBudgetReached { .. })
-        ),
-        "a write past the per-bucket budget is refused"
+        store
+            .bucket("one")
+            .expect("bucket one exists")
+            .retained_bytes()
+            > 2 * large,
+        "both large writes must be retained, got {}",
+        store
+            .bucket("one")
+            .expect("bucket one exists")
+            .retained_bytes()
     );
     assert_eq!(
         store.remove_object("one", "large"),
@@ -876,9 +967,9 @@ fn a_removal_reports_what_it_released_and_frees_the_byte_budget() {
         "the large object was stored"
     );
     assert_eq!(
-        store.put_object("one", "one-too-many", object(8)),
+        store.put_object("one", "one-more", object(8)),
         Some(ObjectWrite::Created),
-        "the delete released the bytes the refused write needed"
+        "a write after the delete is recorded"
     );
 
     let mut tables = tables_store();
@@ -1069,4 +1160,153 @@ fn a_versioned_write_keeps_what_it_supersedes_and_counts_it_against_the_budgets(
         "the two versions the delete did not name are still stored, got {}",
         bucket.object_versions("key").len()
     );
+}
+
+/// Every id the store MINTS is a token the one `versionId` rule accepts, and none of them is
+/// written in the form an object's ENTITY TAG is: the two kinds of token this service publishes
+/// stay apart, so a request carrying a tag where a version id belongs names no version.
+///
+/// Over a bounded set of (bucket, key, sequence) triples rather than one: what the mint
+/// generalises over is the bucket, the key and the store's sequence.
+#[test]
+fn every_minted_version_id_is_a_token_the_shared_rule_accepts() {
+    let mut minted: BTreeSet<String> = BTreeSet::new();
+    for bucket in ["one", "two", "a-much-longer-bucket-name"] {
+        for key in ["key", "ledger/entry.bin", ""] {
+            for sequence in [0u64, 1, 7, 4096, u64::MAX] {
+                let id = mint_version_id(bucket, key, sequence);
+                let case = format!("{bucket:?}/{key:?}#{sequence}");
+                assert_eq!(
+                    id.chars().count(),
+                    VERSION_ID_CHARS,
+                    "case {case}: a minted id carries the published width, got {id:?}"
+                );
+                assert!(
+                    version_id_is_well_formed(&id),
+                    "case {case}: a minted id must be one the shared rule accepts, got {id:?}"
+                );
+                assert!(
+                    !is_entity_tag_shaped(&id),
+                    "case {case}: a minted id must not be written in an entity tag's form, got \
+                     {id:?}"
+                );
+                assert!(
+                    minted.insert(id.clone()),
+                    "case {case}: every minted id is unique, got {id:?} twice"
+                );
+                assert_eq!(
+                    mint_version_id(bucket, key, sequence),
+                    id,
+                    "case {case}: a minted id is derived, so it does not change, got {id:?}"
+                );
+            }
+        }
+    }
+}
+
+/// And no token of that same FORM which the mint did not write is: an id of this store's own
+/// making is readable as one, so one altered anywhere in it — or invented in the form — is not
+/// a version id at all, which is what keeps a mutated token apart from a version that is gone.
+///
+/// Over every position of the id rather than one: what the check generalises over is WHERE the
+/// token was altered.
+#[test]
+fn no_token_of_the_minted_form_the_mint_did_not_write_is_accepted() {
+    let issued = mint_version_id("one", "key", 1);
+    let characters: Vec<char> = issued.chars().collect();
+    for index in 0..characters.len() {
+        // The character after the one there in the alphabet the mint draws from, wrapping
+        // inside the class that character belongs to, so the altered token stays in the
+        // minted form: the lead character's own class for the first one, the digits and the
+        // letters for the rest.
+        let replacement = match (index, characters[index]) {
+            (0, lead) => match lead {
+                'Z' => 'G',
+                other => char::from(u8::try_from(other).expect("an ASCII lead character") + 1),
+            },
+            (_, '9') => '0',
+            (_, 'z') => 'a',
+            (_, 'Z') => 'A',
+            (_, other) => char::from(u8::try_from(other).expect("an ASCII character") + 1),
+        };
+        let mut altered = characters.clone();
+        altered[index] = replacement;
+        let token: String = altered.into_iter().collect();
+        assert_ne!(
+            token, issued,
+            "case {index}: the altered token must differ from the issued id"
+        );
+        assert!(
+            !version_id_is_well_formed(&token),
+            "case {index}: a token of the minted form the mint did not write names no version, \
+             got {token:?} accepted"
+        );
+    }
+    assert!(
+        version_id_is_well_formed(&issued),
+        "the issued id itself stays acceptable, got {issued:?} refused"
+    );
+}
+
+/// An object's entity tag is read as one WHEREVER it is written: the digest of a single write's
+/// object, the composite of a multipart one with its part count, and with or without the quotes
+/// the tag is reported inside — while a token of the version id's own form is not one.
+#[test]
+fn an_entity_tag_is_recognised_by_its_published_form() {
+    let single = object_etag(b"an object of some bytes");
+    let multipart = multipart_object_etag(&[b"part one", b"part two"]);
+    // (case, the value, whether it is written in an entity tag's form)
+    let rows: Vec<(&str, String, bool)> = vec![
+        ("the tag of a single write", single.clone(), true),
+        (
+            "that tag without its quotes",
+            etag_value(&single).to_string(),
+            true,
+        ),
+        ("the tag of a multipart object", multipart.clone(), true),
+        (
+            "that tag without its quotes",
+            etag_value(&multipart).to_string(),
+            true,
+        ),
+        (
+            "a digest of the tag's width in one digit",
+            "0".repeat(ENTITY_TAG_DIGEST_CHARS),
+            true,
+        ),
+        (
+            "a digest one digit short of that width",
+            "0".repeat(ENTITY_TAG_DIGEST_CHARS - 1),
+            false,
+        ),
+        (
+            "a token of the version id's own form",
+            mint_version_id("one", "key", 1),
+            false,
+        ),
+        (
+            // Amazon S3's own published example of a version id.
+            "the published example of a version id",
+            "3HL4kqtJlcpXroDTDmJ_RGrmHJ1PyFCY".to_string(),
+            false,
+        ),
+        (
+            "a digest of the tag's width with a part count that is no number",
+            format!("{}-many", "a".repeat(ENTITY_TAG_DIGEST_CHARS)),
+            false,
+        ),
+        (
+            "an uppercase rendering of a digest",
+            "A".repeat(ENTITY_TAG_DIGEST_CHARS),
+            false,
+        ),
+    ];
+    for (case, value, expected) in rows {
+        assert_eq!(
+            is_entity_tag_shaped(&value),
+            expected,
+            "case {case:?}: expected {expected} for {value:?}, got {}",
+            is_entity_tag_shaped(&value)
+        );
+    }
 }

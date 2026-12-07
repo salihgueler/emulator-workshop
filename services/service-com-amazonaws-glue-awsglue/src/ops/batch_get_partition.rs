@@ -118,9 +118,13 @@ smithy_macros::smithy_model!("smithy-model/com-amazonaws-glue-awsglue.json");
 // here — hence the `BatchGetPartitionError` alias below. An operation that models no errors
 // generates an UNINHABITED enum here, which is correct and expected: there is nothing
 // to construct until the model says otherwise.
-#[smithy_macros::operation_error("com.amazonaws.glue#BatchGetPartition")]
+#[smithy_macros::operation_error(
+    "com.amazonaws.glue#BatchGetPartition",
+    extra_errors = ["AccessDeniedException"]
+)]
 #[derive(Debug)]
 pub enum BatchGetPartitionErrorModeled {
+    AccessDeniedException(AccessDeniedException),
     EntityNotFoundException(EntityNotFoundException),
     FederationSourceException(FederationSourceException),
     FederationSourceRetryableException(FederationSourceRetryableException),
@@ -210,8 +214,47 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
+        // A partition's values are limited in aggregate, and this read ADDRESSES partitions
+        // by those lists, so a request carrying one over the ceiling is invalid input. The
+        // whole call is refused rather than one key dropped: `UnprocessedKeys` reports keys
+        // this read did not get to, which is not what a key the service will never accept is
+        // ([`crate::state::partition_values_over_aggregate_limit`]).
+        if input
+            .partitions_to_get
+            .iter()
+            .any(|requested| crate::state::partition_values_over_aggregate_limit(&requested.values))
+        {
+            return Err(BatchGetPartitionErrorModeled::InvalidInputException(
+                InvalidInputException {
+                    message: Some(crate::state::messages::partition_values_too_large()),
+                    from_federation_source: None,
+                },
+            )
+            .into());
+        }
         let catalog_id = crate::state::resolve_catalog_id(input.catalog_id.as_ref());
         let region = crate::state::request_region(ctx.parts());
+        // Whether IAM lets the CALLER read this table's partitions is decided here, on the
+        // table they belong to — which is the resource a Data Catalog partition call is taken
+        // on — before anything is looked up (`crate::state::identity_authorization`).
+        if let Some(message) = crate::state::identity_refusal(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            &crate::state::table_arn(
+                &region,
+                &catalog_id,
+                &input.database_name,
+                &input.table_name,
+            ),
+        ) {
+            return Err(BatchGetPartitionErrorModeled::AccessDeniedException(
+                AccessDeniedException {
+                    message: Some(message),
+                },
+            )
+            .into());
+        }
         // The answer is built under the store's guard and the guard released before KMS
         // is asked anything: the key material of the partitions answered travels out with
         // them.

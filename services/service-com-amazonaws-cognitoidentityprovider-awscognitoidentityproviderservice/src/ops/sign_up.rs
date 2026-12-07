@@ -290,7 +290,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             attempt,
             ::std::time::SystemTime::now(),
         );
-        crate::state::auth_events::record(
+        crate::state::auth_events::log_export::record_and_export(
+            ctx,
             &*self.engine,
             &crate::state::auth_events::Logged {
                 user_pool_id: None,
@@ -312,7 +313,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 outstanding_session: None,
             },
             ::std::time::SystemTime::now(),
-        );
+        )
+        .await;
         answered
     }
 }
@@ -367,20 +369,21 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> SignUp<Eng> {
         .map_err(trigger_failed)?;
         let registered = self.store(planned, &decision)?;
 
-        // A pool that routes a medium's messages to a custom sender delivers this sign-up's
-        // code by handing it to that function instead of sending it, with the app client the
-        // registration was made through as the event's caller. Which sender receives it is
-        // decided by the medium the code travelled over — the attribute it was addressed to.
-        // A sign-up that sent no code at all — the pool verifies nothing the user holds a
-        // value for — hands over nothing either.
+        // Whatever this pool's `LambdaConfig` puts over the message this sign-up sent is fired
+        // here, with the app client the registration was made through as the event's caller: a
+        // custom sender for the medium the code travelled over is handed the code and delivers
+        // it, and a pool that delivers the message itself has its custom message function word
+        // it ([`crate::state::lambda_triggers::message_delivery`]). Which medium that is was
+        // decided by the attribute the code was addressed to. A sign-up that sent no code at
+        // all — the pool verifies nothing the user holds a value for — fires nothing either.
         if let Some(issued_code) = registered.issued_code {
-            crate::state::lambda_triggers::custom_sender::fire_over_medium(
+            crate::state::lambda_triggers::message_delivery::fire_over_medium(
                 ctx,
                 &state,
                 &registered.user_pool_id,
                 &registered.username,
                 &issued_code.medium,
-                crate::state::lambda_triggers::custom_sender::Stage::SignUp,
+                crate::state::lambda_triggers::message_delivery::Stage::SignUp,
                 caller,
                 input.client_metadata.as_ref(),
                 &issued_code.code,
@@ -557,6 +560,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> SignUp<Eng> {
         ) {
             return Err(invalid_parameter(defect));
         }
+        // A pool that ALIASES `preferred_username` signs its users in by that
+        // name, and this operation registers an account that is not confirmed
+        // yet, so the name it submits is one no unconfirmed account may hold
+        // ([`crate::state::SIGN_UP_PREFERRED_USERNAME_ALIAS_MESSAGE`]): the
+        // registration is refused and no user is created. An administrative
+        // create is not this stage, and a pool that does not alias the attribute
+        // stores the value like any other.
+        if pool.is_alias_attribute(crate::state::PREFERRED_USERNAME_ATTRIBUTE)
+            && requested_attributes.iter().any(|attribute| {
+                attribute.name == crate::state::PREFERRED_USERNAME_ATTRIBUTE
+                    && attribute
+                        .value
+                        .as_deref()
+                        .is_some_and(|value| !value.is_empty())
+            })
+        {
+            return Err(invalid_parameter(
+                crate::state::SIGN_UP_PREFERRED_USERNAME_ALIAS_MESSAGE.to_string(),
+            ));
+        }
         // A submitted value also has to satisfy the constraints the pool's schema
         // declares for its attribute, the same rule every other writer of a user
         // attribute applies ([`crate::state::schema_constraint_refusal`]) — this
@@ -694,7 +717,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> SignUp<Eng> {
             // for one minted, and it has expressed no passkey MFA preference of
             // its own.
             software_token_registered: false,
-            software_token_authenticated_step: None,
+            software_token_spent_step: None,
             software_token_key: None,
             web_authn_mfa_enabled: None,
             // The registration this call logs is appended once the user is

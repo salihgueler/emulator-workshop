@@ -34,19 +34,26 @@ mod burstable_rows;
 mod burstable_xen_rows;
 mod dense_hdd_storage_rows;
 mod eighth_generation_intel_rows;
+mod fifth_generation_intel_compute_rows;
+mod fifth_generation_intel_nvme_compute_rows;
 mod fifth_generation_intel_rows;
+mod fifth_generation_network_optimized_rows;
+mod first_generation_graviton_rows;
 mod fourth_generation_xen_rows;
 mod general_purpose_nvme_rows;
 mod gpu_rows;
 mod intel_nvme_compute_rows;
 mod intel_storage_optimized_rows;
+mod mac_host_rows;
 mod memory_optimized_nvme_rows;
 mod network_optimized_rows;
 mod neuron_accelerated_rows;
 mod newest_generation_graviton_rows;
 mod previous_generation_rows;
 mod seventh_generation_graphics_rows;
+mod sixth_generation_graviton_rows;
 mod storage_optimized_graviton_rows;
+mod xen_high_memory_rows;
 mod xen_storage_optimized_rows;
 
 /// The EBS-optimized performance AWS publishes for one instance type: the two bandwidth and
@@ -324,6 +331,11 @@ pub struct PublishedInstanceTypeFacts {
     /// Is it "the latest generation instance type of an instance family" — AWS's "Previous
     /// generation instances" page answers per family, and a family that page lists is NOT.
     pub current_generation: Option<bool>,
+    /// Is it "a burstable performance T instance type"
+    /// (`InstanceTypeInfo$BurstablePerformanceSupported`), where the answer for the type is not
+    /// the one its family letter gives: the first burstable family predates the CPU credit
+    /// model that member reports, so AWS publishes it as not one.
+    pub burstable_performance_supported: Option<bool>,
     /// Its memory, in MiB, where the family's ratio of memory to vCPUs is its own.
     pub memory_mib: Option<i64>,
     /// The vCPUs it runs with, where AWS's figure for the type is its own rather than the one
@@ -388,6 +400,17 @@ pub struct PublishedInstanceTypeFacts {
     /// leaves the member absent, the way every other member the catalog has no fact for is
     /// reported absent rather than invented.
     pub ena_queues_per_interface: Option<i32>,
+    /// The ENA queue CEILINGS the type's network card publishes beside that default count: the
+    /// queues ONE card holds (`NetworkCardInfo$MaximumEnaQueueCount`) and the most one interface
+    /// of it may be given (`$MaximumEnaQueueCountPerInterface`), as (per card, per interface).
+    /// A row that publishes no ceiling leaves both members absent, the way every other member
+    /// the catalog has no fact for is reported absent rather than invented.
+    pub ena_queue_limits: Option<(i32, i32)>,
+    /// The interfaces one card takes BEYOND the ones the type publishes once its ENA queues are
+    /// configured (`NetworkCardInfo$AdditionalFlexibleNetworkInterfaces`, "in addition to the
+    /// base number specified by `maximumNetworkInterfaces`"), where the row publishes the
+    /// figure.
+    pub additional_flexible_network_interfaces: Option<i32>,
     /// The most network interfaces it can have attached.
     pub maximum_network_interfaces: Option<i32>,
     /// The most private IPv4 addresses each of those interfaces can have.
@@ -484,6 +507,7 @@ impl PublishedInstanceTypeFacts {
         Self {
             instance_type,
             current_generation: None,
+            burstable_performance_supported: None,
             memory_mib: None,
             default_vcpus: None,
             threads_per_core: None,
@@ -501,6 +525,8 @@ impl PublishedInstanceTypeFacts {
             bandwidth_weightings: None,
             flexible_ena_queues_supported: None,
             ena_queues_per_interface: None,
+            ena_queue_limits: None,
+            additional_flexible_network_interfaces: None,
             maximum_network_interfaces: None,
             ipv4_addresses_per_interface: None,
             efa_interfaces: None,
@@ -537,6 +563,18 @@ impl PublishedInstanceTypeFacts {
     /// latest generation of its family.
     const fn previous_generation(mut self) -> Self {
         self.current_generation = Some(false);
+        self
+    }
+
+    /// Whether the type is a burstable performance T instance type, as AWS publishes it for the
+    /// type rather than as its family letter reads.
+    ///
+    /// This answers the REPORTED member (and the burst model that follows from it) alone: which
+    /// hypervisor the type runs on, whether it has an EBS-optimized mode and how its sizes are
+    /// read off the ladder stay the family letter's own, so a type published as not burstable
+    /// is still described by its family's hardware.
+    const fn burstable_performance(mut self, supported: bool) -> Self {
+        self.burstable_performance_supported = Some(supported);
         self
     }
 
@@ -733,12 +771,34 @@ impl PublishedInstanceTypeFacts {
         self
     }
 
+    /// The ceilings those published counts carry: the queues one of the type's network cards
+    /// holds, and the most queues one interface of it may be given.
+    const fn ena_queue_limits(mut self, per_card: i32, per_interface: i32) -> Self {
+        self.ena_queue_limits = Some((per_card, per_interface));
+        self
+    }
+
+    /// The interfaces one card of the type takes beyond the ones it publishes, once its ENA
+    /// queues are configured.
+    const fn additional_flexible_interfaces(mut self, interfaces: i32) -> Self {
+        self.additional_flexible_network_interfaces = Some(interfaces);
+        self
+    }
+
     /// The type's EBS volumes have a limit of their OWN — they are attached to EBS hardware
     /// of the type's own rather than out of a pool shared with its interfaces and its instance
     /// store devices — where the published figure itself is not recorded yet, which leaves the
     /// limit the one the derivation above counts.
     const fn dedicated_attachment_limit(mut self) -> Self {
         self.attachment_limit_type = Some(DEDICATED_ATTACHMENT_LIMIT);
+        self
+    }
+
+    /// The type's EBS volumes SHARE their limit with its network interfaces and its instance
+    /// store devices, where the published figure itself is not recorded yet, which leaves the
+    /// limit the one the derivation above counts.
+    const fn shared_attachment_limit(mut self) -> Self {
+        self.attachment_limit_type = Some(SHARED_ATTACHMENT_LIMIT);
         self
     }
 
@@ -1034,10 +1094,77 @@ const UEFI_BOOT_MODE: &[&str] = &["uefi"];
 /// single one an earlier generation's largest size publishes.
 const NEWEST_GENERATION_EFA_INTERFACES: i32 = 16;
 
+/// The network bandwidth, in Gbps, of a WHOLE host of the newest AWS Graviton hardware
+/// generation: the figure the "Network performance" column publishes for the size that holds
+/// one, which is both the bandwidth that size sustains and the bandwidth it reaches, there
+/// being no wider share of the host to burst into.
+const NEWEST_GENERATION_GRAVITON_HOST_GBPS: f64 = 100.0;
+
+/// The ENA queues each interface of a newest-generation AWS Graviton instance that holds a
+/// WHOLE host is given by default (`NetworkCardInfo$DefaultEnaQueueCountPerInterface`): the
+/// published count of the adapter that host's network card carries.
+const NEWEST_GENERATION_GRAVITON_ENA_QUEUES: i32 = 32;
+
+/// The network interfaces a size that holds a whole host of the newest hardware generation can
+/// have attached, and the private IPv4 addresses each of them takes: the figures the published
+/// "IP addresses per network interface per instance type" table carries for a whole host of it,
+/// well above the ones an earlier generation's whole-host sizes publish.
+///
+/// The widest VIRTUALIZED size of a host and the bare metal size of the same host are the same
+/// hardware — one host, one network card — so the two publish these figures alike, exactly as
+/// they publish one bandwidth figure.
+const WHOLE_HOST_NETWORK_INTERFACES: i32 = 24;
+
+/// The private IPv4 addresses one interface of that size takes.
+const WHOLE_HOST_IPV4_PER_INTERFACE: i32 = 64;
+
+/// The ENA queues ONE network card of such a size holds
+/// (`NetworkCardInfo$MaximumEnaQueueCount`): the queue count its published interfaces are given
+/// together — [`WHOLE_HOST_NETWORK_INTERFACES`] of them at
+/// [`NEWEST_GENERATION_GRAVITON_ENA_QUEUES`] queues each.
+const WHOLE_HOST_ENA_QUEUES_PER_CARD: i32 = 768;
+
+/// The most ENA queues ONE interface of that card may be given
+/// (`NetworkCardInfo$MaximumEnaQueueCountPerInterface`): four times the count an interface is
+/// given by default, which an interface reaches on queues the card's others give up.
+const WHOLE_HOST_ENA_QUEUES_PER_INTERFACE: i32 = 128;
+
+/// The interfaces a card takes BEYOND the ones its instance type publishes once its ENA queues
+/// are configured (`NetworkCardInfo$AdditionalFlexibleNetworkInterfaces`, "in addition to the
+/// base number specified by `maximumNetworkInterfaces`"): none, where the queues the card holds
+/// are exactly the ones its published interfaces are given by default.
+const NO_ADDITIONAL_FLEXIBLE_INTERFACES: i32 = 0;
+
+/// The sustained all-core frequency, in GHz, of the AWS Graviton2 processor the sixth
+/// generation Graviton families are built on — shared by the burstable and the general purpose
+/// families built on it, which is why it is here rather than in one of their tables.
+const GRAVITON2_SUSTAINED_GHZ: f64 = 2.5;
+
 /// The sustained all-core frequency, in GHz, of the Intel Xeon 6 processor the eighth
 /// generation Intel families are built on — shared by the burstable and the compute families
 /// built on it, which is why it is here rather than in one of their tables.
 const XEON6_SUSTAINED_GHZ: f64 = 3.9;
+
+/// The network bandwidth, in Gbps, of the whole host the fifth generation network optimized
+/// compute family is built on: the figure its two full-size rows publish as both the bandwidth
+/// they sustain and the bandwidth they reach.
+const C5N_HOST_GBPS: f64 = 100.0;
+
+/// The bandwidth, in Gbps, the sizes of that family below a dedicated share burst to: the
+/// ceiling their published "Network performance" column reads as `Up to`, which every one of
+/// them reaches whatever the share it sustains.
+const C5N_BURST_GBPS: f64 = 25.0;
+
+/// The ENA queues each interface of a NARROW size of that family is given by default
+/// (`NetworkCardInfo$DefaultEnaQueueCountPerInterface`): the queue count of the adapter the
+/// family's network card carries, eight being the fewest queues any size of it publishes — the
+/// three narrowest sizes publish that count whatever their vCPUs.
+const C5N_ENA_QUEUES_PER_INTERFACE: i32 = 8;
+
+/// And the adapter's FULL count, published by every size from the `4xlarge` up — the sizes that
+/// hold a dedicated share of the host, and the bare metal size whose guest drives that adapter
+/// directly, included.
+const C5N_FULL_ENA_QUEUES_PER_INTERFACE: i32 = 32;
 
 /// The published hardware facts of the instance types recorded so far, one row per type.
 ///
@@ -1048,70 +1175,6 @@ const XEON6_SUSTAINED_GHZ: f64 = 3.9;
 /// limits" (the EBS attachment limit and whether it is dedicated), and the "IP addresses per
 /// network interface per instance type" table (the interface limits).
 static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
-    // C4 — compute optimized, 2nd generation Intel Xeon E5-2666 v3 (Haswell) at a sustained
-    // 2.9 GHz, EBS-optimized by default with a DEDICATED figure per size (a pre-Nitro type
-    // does not burst above it, so each size publishes one bandwidth and one IOPS figure), and
-    // no local instance store. The family is on AWS's "Previous generation instances" page, so
-    // it is not the latest generation of its family, and it predates the Elastic Network
-    // Adapter. Its EBS volumes share one attachment total with its other devices — 40, the
-    // figure "Instance volume limits" publishes for the type — rather than having a limit of
-    // their own. Dedicated Hosts ARE offered on the family, and reboot migration is, while a
-    // PTP hardware clock is not. Memory is the family's published 3.75 GiB per two vCPUs,
-    // which is not a whole number of GiB at the small sizes; the largest size carries 36
-    // vCPUs on two sockets rather than the 32 its step of the ladder would give, and its
-    // cores are configured one per socket.
-    PublishedInstanceTypeFacts::of("c4.large")
-        .previous_generation()
-        .memory_mib(3_840)
-        .ebs(500, 4_000, 500, 4_000)
-        .shared_ebs_attachments(40)
-        .network("Moderate")
-        .processor("Intel", 2.9)
-        .ena(ENA_UNSUPPORTED)
-        .dedicated_hosts(true)
-        .host_features(true, false),
-    PublishedInstanceTypeFacts::of("c4.xlarge")
-        .previous_generation()
-        .memory_mib(7_680)
-        .ebs(750, 6_000, 750, 6_000)
-        .shared_ebs_attachments(40)
-        .network("High")
-        .processor("Intel", 2.9)
-        .ena(ENA_UNSUPPORTED)
-        .dedicated_hosts(true)
-        .host_features(true, false),
-    PublishedInstanceTypeFacts::of("c4.2xlarge")
-        .previous_generation()
-        .memory_mib(15_360)
-        .ebs(1_000, 8_000, 1_000, 8_000)
-        .shared_ebs_attachments(40)
-        .network("High")
-        .processor("Intel", 2.9)
-        .ena(ENA_UNSUPPORTED)
-        .dedicated_hosts(true)
-        .host_features(true, false),
-    PublishedInstanceTypeFacts::of("c4.4xlarge")
-        .previous_generation()
-        .memory_mib(30_720)
-        .ebs(2_000, 16_000, 2_000, 16_000)
-        .shared_ebs_attachments(40)
-        .network("High")
-        .processor("Intel", 2.9)
-        .ena(ENA_UNSUPPORTED)
-        .dedicated_hosts(true)
-        .host_features(true, false),
-    PublishedInstanceTypeFacts::of("c4.8xlarge")
-        .previous_generation()
-        .memory_mib(61_440)
-        .vcpus(36)
-        .cores_in_steps_of(2)
-        .ebs(4_000, 32_000, 4_000, 32_000)
-        .shared_ebs_attachments(40)
-        .network("10 Gigabit")
-        .processor("Intel", 2.9)
-        .ena(ENA_UNSUPPORTED)
-        .dedicated_hosts(true)
-        .host_features(true, false),
     // C5ad — compute optimized, 2nd generation AMD EPYC 7002 series (7R32) at a sustained
     // 3.3 GHz, with local NVMe SSD devices. The family's EBS figures are DEDICATED from
     // `8xlarge` up — 3,170 Mbps and 13,300 IOPS there, then its own figure per size — and the
@@ -1644,97 +1707,16 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .ipv4_per_secondary_interface(0)
         .flexible_ena_queues(false)
         .traffic_mirroring(false),
-    // C5 — compute optimized on the AWS Nitro System, Intel Xeon Platinum: the 8124M
-    // (Skylake) at a sustained 3.4 GHz on most of the ladder, and the 8275CL (Cascade Lake) at
-    // a sustained 3.6 GHz on the sizes built on it (`12xlarge`, `24xlarge` and the bare metal
-    // size). The family is NOT the latest generation of its family, and no size carries a
-    // local instance store. Its EBS figures are the family's own rows of "Amazon EBS optimized
-    // instance types": the three smallest sizes publish a baseline they burst above, up to
-    // 4,750 Mbps and 20,000 IOPS, and the family's bandwidth is dedicated from the `4xlarge`
-    // up, two sizes sharing each of the figures above that one. The published core counts go
-    // up in twos from the `xlarge`, the bare metal size publishing every count. Dedicated
-    // Hosts are offered on the family EXCEPT on the two sizes that hold the whole host, and
-    // the bare metal size is offered the legacy BIOS boot mode alone, supports CloudWatch
-    // action based recovery — which the sizes with no instance store already do — and supports
-    // reboot migration, the move to another host being the HOST's to make and not the
-    // hypervisor's that a bare metal instance has none of.
-    PublishedInstanceTypeFacts::of("c5.large")
-        .previous_generation()
-        .ebs(650, 4_000, 4_750, 20_000)
-        .network("Up to 10 Gigabit")
-        .processor("Intel", 3.4)
-        .dedicated_hosts(true),
-    PublishedInstanceTypeFacts::of("c5.xlarge")
-        .previous_generation()
-        .cores_in_steps_of(2)
-        .ebs(1_150, 6_000, 4_750, 20_000)
-        .network("Up to 10 Gigabit")
-        .processor("Intel", 3.4)
-        .dedicated_hosts(true),
-    PublishedInstanceTypeFacts::of("c5.2xlarge")
-        .previous_generation()
-        .cores_in_steps_of(2)
-        .ebs(2_300, 10_000, 4_750, 20_000)
-        .network("Up to 10 Gigabit")
-        .processor("Intel", 3.4)
-        .dedicated_hosts(true),
-    PublishedInstanceTypeFacts::of("c5.4xlarge")
-        .previous_generation()
-        .cores_in_steps_of(2)
-        .ebs(4_750, 20_000, 4_750, 20_000)
-        .network("Up to 10 Gigabit")
-        .processor("Intel", 3.4)
-        .dedicated_hosts(true),
-    PublishedInstanceTypeFacts::of("c5.9xlarge")
-        .previous_generation()
-        .cores_in_steps_of(2)
-        .ebs(9_500, 40_000, 9_500, 40_000)
-        // The two sizes carved out of the same half of the host report the same figure, which
-        // is the one the API publishes for them rather than the round number of the family's
-        // specification page.
-        .network("12 Gigabit")
-        .processor("Intel", 3.4)
-        .dedicated_hosts(true),
-    PublishedInstanceTypeFacts::of("c5.12xlarge")
-        .previous_generation()
-        .cores_in_steps_of(2)
-        .ebs(9_500, 40_000, 9_500, 40_000)
-        .network("12 Gigabit")
-        .processor("Intel", 3.6)
-        .dedicated_hosts(true),
-    PublishedInstanceTypeFacts::of("c5.18xlarge")
-        .previous_generation()
-        .cores_in_steps_of(2)
-        .ebs(19_000, 80_000, 19_000, 80_000)
-        .network("25 Gigabit")
-        .processor("Intel", 3.4)
-        .dedicated_hosts(true),
-    PublishedInstanceTypeFacts::of("c5.24xlarge")
-        .previous_generation()
-        .cores_in_steps_of(2)
-        .ebs(19_000, 80_000, 19_000, 80_000)
-        .network("25 Gigabit")
-        .processor("Intel", 3.6)
-        .dedicated_hosts(false),
-    PublishedInstanceTypeFacts::of("c5.metal")
-        .previous_generation()
-        .ebs(19_000, 80_000, 19_000, 80_000)
-        .network("25 Gigabit")
-        .processor("Intel", 3.6)
-        .dedicated_hosts(false)
-        .auto_recovery(true)
-        .host_features(true, false)
-        .boot_modes(&["legacy-bios"]),
     // C5a — compute optimized on the AMD EPYC 7R32 at a sustained 3.3 GHz, with no local
     // instance store. The family's EBS bandwidth doubles up the ladder and is DEDICATED from
-    // the 8xlarge up, the four sizes below that one bursting to the 8xlarge's figure. Its EBS
+    // the 8xlarge up, the four sizes below that one bursting to the 8xlarge's figure; the
+    // `4xlarge` publishes HALF the dedicated figures of that size, bandwidth and IOPS alike,
+    // rather than the four IOPS per Mbps the three smaller sizes carry. Its EBS
     // volumes come out of the shared Nitro attachment pool, which the derivation above already
     // counts, so these rows leave that limit unset. The family is offered on NO Dedicated Host
-    // and supports no On-Demand hibernation. Two cells are the family's own RATIO rather than a
-    // figure read off the published table — the 4xlarge's IOPS, which is four times its
-    // bandwidth as the three smaller sizes' published pairs are, and the core counts going up
-    // in twos from the 4xlarge, where the published list is shorter than every count up to the
-    // default — so a published figure for either replaces it.
+    // and supports no On-Demand hibernation. Its three narrowest sizes publish every core count
+    // up to their own, while each size from the `4xlarge` up takes its cores ALL at once — so
+    // the one count such a size publishes is its default.
     PublishedInstanceTypeFacts::of("c5a.large")
         .ebs(200, 800, 3_170, 13_300)
         .network("Up to 10 Gigabit")
@@ -1754,131 +1736,40 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .dedicated_hosts(false)
         .hibernation(false),
     PublishedInstanceTypeFacts::of("c5a.4xlarge")
-        .cores_in_steps_of(2)
-        .ebs(1_580, 6_320, 3_170, 13_300)
+        .cores_all_at_once()
+        .ebs(1_580, 6_600, 3_170, 13_300)
         .network("Up to 10 Gigabit")
         .processor("AMD", 3.3)
         .dedicated_hosts(false)
         .hibernation(false),
     PublishedInstanceTypeFacts::of("c5a.8xlarge")
-        .cores_in_steps_of(2)
+        .cores_all_at_once()
         .ebs(3_170, 13_300, 3_170, 13_300)
         .network("10 Gigabit")
         .processor("AMD", 3.3)
         .dedicated_hosts(false)
         .hibernation(false),
     PublishedInstanceTypeFacts::of("c5a.12xlarge")
-        .cores_in_steps_of(2)
+        .cores_all_at_once()
         .ebs(4_750, 20_000, 4_750, 20_000)
         .network("12 Gigabit")
         .processor("AMD", 3.3)
         .dedicated_hosts(false)
         .hibernation(false),
     PublishedInstanceTypeFacts::of("c5a.16xlarge")
-        .cores_in_steps_of(2)
+        .cores_all_at_once()
         .ebs(6_300, 26_700, 6_300, 26_700)
         .network("20 Gigabit")
         .processor("AMD", 3.3)
         .dedicated_hosts(false)
         .hibernation(false),
     PublishedInstanceTypeFacts::of("c5a.24xlarge")
-        .cores_in_steps_of(2)
+        .cores_all_at_once()
         .ebs(9_500, 40_000, 9_500, 40_000)
         .network("20 Gigabit")
         .processor("AMD", 3.3)
         .dedicated_hosts(false)
         .hibernation(false),
-    // C5d — the C5 family's hardware with local NVMe SSD devices, on the same Intel Xeon
-    // Platinum processors: the 8124M (Skylake) at a sustained 3.4 GHz on most of the ladder,
-    // and the 8275CL (Cascade Lake) at a sustained 3.6 GHz on the sizes built on it
-    // (`12xlarge`, `24xlarge` and the bare metal size). Its EBS figures are the family's own
-    // rows of "Amazon EBS optimized instance types" — the three smallest sizes publish a
-    // baseline they burst above, up to 4,750 Mbps and 20,000 IOPS, and the bandwidth is
-    // dedicated from the `4xlarge` up, two sizes sharing each of the figures above that one —
-    // and its local devices are the ones its specification page publishes per size: ONE device
-    // that doubles with the size up to 900 GB, then two and four of that device, which is a
-    // step of its own rather than a share of the size. Those devices come out of the shared
-    // Nitro attachment pool on every virtualized size, so the EBS volume limit each of those
-    // reports is what the pool leaves once they are counted and those rows leave it unset; the
-    // BARE METAL size publishes the limit of a bare metal instance instead — its local devices
-    // are the host's own hardware rather than attachments a hypervisor presents, so they take
-    // nothing from it — which is the 31 volumes "Instance volume limits" publishes for one.
-    // Reboot migration moves a running instance to another host, which cannot carry the local
-    // devices' data, so no size of the family is offered it, and a PTP hardware clock is not on
-    // this hardware generation. The published core counts go up in twos from the `xlarge` and
-    // start at four on the `18xlarge`, whose published list begins above that step, while the
-    // bare metal size publishes every count. Dedicated Hosts are offered on the family except
-    // on the bare metal size, which holds the whole host; that size is offered the legacy BIOS
-    // boot mode alone, and the packets of a session CAN be mirrored on it.
-    PublishedInstanceTypeFacts::of("c5d.large")
-        .ebs(650, 4_000, 4_750, 20_000)
-        .instance_store(1, 50)
-        .network("Up to 10 Gigabit")
-        .processor("Intel", 3.4)
-        .host_features(false, false),
-    PublishedInstanceTypeFacts::of("c5d.xlarge")
-        .cores_in_steps_of(2)
-        .ebs(1_150, 6_000, 4_750, 20_000)
-        .instance_store(1, 100)
-        .network("Up to 10 Gigabit")
-        .processor("Intel", 3.4)
-        .host_features(false, false),
-    PublishedInstanceTypeFacts::of("c5d.2xlarge")
-        .cores_in_steps_of(2)
-        .ebs(2_300, 10_000, 4_750, 20_000)
-        .instance_store(1, 200)
-        .network("Up to 10 Gigabit")
-        .processor("Intel", 3.4)
-        .host_features(false, false),
-    PublishedInstanceTypeFacts::of("c5d.4xlarge")
-        .cores_in_steps_of(2)
-        .ebs(4_750, 20_000, 4_750, 20_000)
-        .instance_store(1, 400)
-        .network("Up to 10 Gigabit")
-        .processor("Intel", 3.4)
-        .host_features(false, false),
-    PublishedInstanceTypeFacts::of("c5d.9xlarge")
-        .cores_in_steps_of(2)
-        .ebs(9_500, 40_000, 9_500, 40_000)
-        .instance_store(1, 900)
-        // The two sizes carved out of the same half of the host report the same figure, which
-        // is the one the API publishes for them rather than the round number of the family's
-        // specification page.
-        .network("12 Gigabit")
-        .processor("Intel", 3.4)
-        .host_features(false, false),
-    PublishedInstanceTypeFacts::of("c5d.12xlarge")
-        .cores_in_steps_of(2)
-        .ebs(9_500, 40_000, 9_500, 40_000)
-        .instance_store(2, 900)
-        .network("12 Gigabit")
-        .processor("Intel", 3.6)
-        .host_features(false, false),
-    PublishedInstanceTypeFacts::of("c5d.18xlarge")
-        .cores_in_steps_of(2)
-        .cores_from(4)
-        .ebs(19_000, 80_000, 19_000, 80_000)
-        .instance_store(2, 900)
-        .network("25 Gigabit")
-        .processor("Intel", 3.4)
-        .host_features(false, false),
-    PublishedInstanceTypeFacts::of("c5d.24xlarge")
-        .cores_in_steps_of(2)
-        .ebs(19_000, 80_000, 19_000, 80_000)
-        .instance_store(4, 900)
-        .network("25 Gigabit")
-        .processor("Intel", 3.6)
-        .host_features(false, false),
-    PublishedInstanceTypeFacts::of("c5d.metal")
-        .ebs(19_000, 80_000, 19_000, 80_000)
-        .ebs_attachments(31)
-        .instance_store(4, 900)
-        .network("25 Gigabit")
-        .processor("Intel", 3.6)
-        .dedicated_hosts(false)
-        .traffic_mirroring(true)
-        .host_features(false, false)
-        .boot_modes(&["legacy-bios"]),
     // C5n — the C5 family's hardware built for the NETWORK, on the same Intel Xeon Platinum
     // 8000 series (Skylake) processors at a sustained 3.4 GHz and with no local instance
     // store at any size. Two columns are the family's own rather than the C5 ladder's: its
@@ -1898,11 +1789,20 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
     // publishes for a bare metal instance, it is offered the legacy BIOS boot mode alone, it
     // supports CloudWatch action based recovery — which the sizes with no instance store
     // already do — and it supports reboot migration, the move to another host being the
-    // HOST's to make and not the hypervisor's that a bare metal instance has none of.
+    // HOST's to make and not the hypervisor's that a bare metal instance has none of. The
+    // network figures are the family's own published pair per size — the Gbps each size
+    // sustains and the Gbps it reaches, the four narrowest sizes sustaining 3, 5, 10 and 15
+    // of the 25 Gigabit they burst to, the `9xlarge` holding half the host and the two
+    // full-size rows the whole of it — which is neither the size's share of the host nor a
+    // multiple of the size below it; and each interface is given the queues the family's
+    // adapter publishes for the size, eight on the three narrowest sizes and the adapter's
+    // full thirty-two from the `4xlarge` up ([`C5N_ENA_QUEUES_PER_INTERFACE`]).
     PublishedInstanceTypeFacts::of("c5n.large")
         .memory_mib(5_376)
         .ebs(650, 4_000, 4_750, 20_000)
         .network("Up to 25 Gigabit")
+        .network_bandwidth(3.0, C5N_BURST_GBPS)
+        .ena_queues(C5N_ENA_QUEUES_PER_INTERFACE)
         .processor("Intel", 3.4)
         .hibernation(false),
     PublishedInstanceTypeFacts::of("c5n.xlarge")
@@ -1910,6 +1810,8 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .cores_in_steps_of(2)
         .ebs(1_150, 6_000, 4_750, 20_000)
         .network("Up to 25 Gigabit")
+        .network_bandwidth(5.0, C5N_BURST_GBPS)
+        .ena_queues(C5N_ENA_QUEUES_PER_INTERFACE)
         .processor("Intel", 3.4)
         .hibernation(false),
     PublishedInstanceTypeFacts::of("c5n.2xlarge")
@@ -1917,6 +1819,8 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .cores_in_steps_of(2)
         .ebs(2_300, 10_000, 4_750, 20_000)
         .network("Up to 25 Gigabit")
+        .network_bandwidth(10.0, C5N_BURST_GBPS)
+        .ena_queues(C5N_ENA_QUEUES_PER_INTERFACE)
         .processor("Intel", 3.4)
         .hibernation(false),
     PublishedInstanceTypeFacts::of("c5n.4xlarge")
@@ -1924,6 +1828,8 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .cores_in_steps_of(2)
         .ebs(4_750, 20_000, 4_750, 20_000)
         .network("Up to 25 Gigabit")
+        .network_bandwidth(15.0, C5N_BURST_GBPS)
+        .ena_queues(C5N_FULL_ENA_QUEUES_PER_INTERFACE)
         .processor("Intel", 3.4)
         .hibernation(false),
     PublishedInstanceTypeFacts::of("c5n.9xlarge")
@@ -1931,6 +1837,10 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .cores_in_steps_of(2)
         .ebs(9_500, 40_000, 9_500, 40_000)
         .network("50 Gigabit")
+        // Half of the family's 100 Gigabit host, held dedicated: the figure the size
+        // sustains IS the figure it reaches.
+        .network_bandwidth(50.0, 50.0)
+        .ena_queues(C5N_FULL_ENA_QUEUES_PER_INTERFACE)
         .efa(1)
         .processor("Intel", 3.4)
         .hibernation(false),
@@ -1940,6 +1850,8 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .cores_from(4)
         .ebs(19_000, 80_000, 19_000, 80_000)
         .network("100 Gigabit")
+        .network_bandwidth(C5N_HOST_GBPS, C5N_HOST_GBPS)
+        .ena_queues(C5N_FULL_ENA_QUEUES_PER_INTERFACE)
         .efa(1)
         .processor("Intel", 3.4)
         .hibernation(false),
@@ -1948,6 +1860,8 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .ebs(19_000, 80_000, 19_000, 80_000)
         .ebs_attachments(31)
         .network("100 Gigabit")
+        .network_bandwidth(C5N_HOST_GBPS, C5N_HOST_GBPS)
+        .ena_queues(C5N_FULL_ENA_QUEUES_PER_INTERFACE)
         .efa(1)
         .processor("Intel", 3.4)
         .auto_recovery(true)
@@ -2054,49 +1968,49 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .network("Up to 10 Gigabit")
         .interfaces(2)
         .ipv4_per_interface(4)
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .ena_srd(false),
     PublishedInstanceTypeFacts::of("c6g.large")
         .ebs(630, 3_600, 4_750, 20_000)
         .network("Up to 10 Gigabit")
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .ena_srd(false)
         .nitro_enclaves(true),
     PublishedInstanceTypeFacts::of("c6g.xlarge")
         .ebs(1_188, 6_000, 4_750, 20_000)
         .network("Up to 10 Gigabit")
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .ena_srd(false),
     PublishedInstanceTypeFacts::of("c6g.2xlarge")
         .ebs(2_375, 12_000, 4_750, 20_000)
         .network("Up to 10 Gigabit")
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .ena_srd(false),
     PublishedInstanceTypeFacts::of("c6g.4xlarge")
         .ebs(4_750, 20_000, 4_750, 20_000)
         .network("Up to 10 Gigabit")
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .ena_srd(false),
     PublishedInstanceTypeFacts::of("c6g.8xlarge")
         .ebs(9_500, 40_000, 9_500, 40_000)
         .network("12 Gigabit")
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .ena_srd(false),
     PublishedInstanceTypeFacts::of("c6g.12xlarge")
         .ebs(14_250, 50_000, 14_250, 50_000)
         .network("20 Gigabit")
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .ena_srd(false),
     PublishedInstanceTypeFacts::of("c6g.16xlarge")
         .ebs(19_000, 80_000, 19_000, 80_000)
         .network("25 Gigabit")
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .ena_srd(false),
     PublishedInstanceTypeFacts::of("c6g.metal")
         .ebs(19_000, 80_000, 19_000, 80_000)
         .ebs_attachments(31)
         .network("25 Gigabit")
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .ena_srd(false)
         .auto_recovery(true)
         .host_features(true, false)
@@ -2999,52 +2913,135 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .secondary_network(false)
         .ipv4_per_secondary_interface(0)
         .efa(NEWEST_GENERATION_EFA_INTERFACES),
-    // C9gd — compute optimized with local NVMe on the newest AWS Graviton hardware. The
-    // family's network and EBS bandwidth is CONFIGURABLE: it publishes the bandwidth
-    // weightings a launch may ask for, which the families whose split is fixed publish none
-    // of, and its EBS volumes are attached to EBS hardware of the type's own rather than out
-    // of the pool shared with its interfaces and instance store devices, so the limit it
-    // reports is of the `dedicated` kind at every size. The Elastic Fabric Adapter is offered
-    // on the two sizes that hold the whole host. Its bare metal size's published hardware is
-    // recorded below; the figures of the other sizes are not recorded yet, so each of those
-    // rows carries only what IS published for it and the derivation answers the rest.
+    // C9gd — compute optimized with local NVMe on the newest AWS Graviton hardware, the
+    // hardware generation its sibling family above sits on, so what that generation publishes
+    // it publishes at every size: the bandwidth weightings a launch may ask for, which the
+    // families whose network and EBS split is fixed publish none of; the shorter idle timeout
+    // its connection tracking holds an established TCP connection for; no interface attachment
+    // from a secondary network, so no private address at all is available on one; and no
+    // copying of a session's packets under its guest. Its EBS volumes are attached to EBS
+    // hardware of the type's own rather than out of the pool shared with its interfaces and
+    // instance store devices, so a virtualized size reports the `dedicated` kind of limit, and
+    // so does the BARE METAL size, which holds the 79 attachments of a whole host of this
+    // generation. The Elastic Fabric Adapter is offered on the two sizes that hold the whole
+    // host. That bare metal size's published hardware is recorded below, the host's whole 100
+    // Gigabit of network among it; the network figures of the other sizes are not recorded yet,
+    // so each of those rows carries only what IS published for it and the derivation answers
+    // the rest. The two sizes that hold a WHOLE host — the widest virtualized one and the bare
+    // metal one — are the same hardware, one host and one network card, so they publish one set
+    // of network figures: the host's whole 100 Gigabit, both sustained and reached, its
+    // interfaces and the addresses each of them takes, and the queues its adapter gives an
+    // interface.
     PublishedInstanceTypeFacts::of("c9gd.medium")
         .dedicated_attachment_limit()
-        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS),
+        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS)
+        .tcp_established_timeout(SHORT_TCP_ESTABLISHED_TIMEOUT)
+        .traffic_mirroring(false)
+        .secondary_network(false)
+        .ipv4_per_secondary_interface(0),
     PublishedInstanceTypeFacts::of("c9gd.large")
         .dedicated_attachment_limit()
-        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS),
+        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS)
+        .tcp_established_timeout(SHORT_TCP_ESTABLISHED_TIMEOUT)
+        .traffic_mirroring(false)
+        .secondary_network(false)
+        .ipv4_per_secondary_interface(0),
     PublishedInstanceTypeFacts::of("c9gd.xlarge")
         .dedicated_attachment_limit()
-        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS),
+        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS)
+        .tcp_established_timeout(SHORT_TCP_ESTABLISHED_TIMEOUT)
+        .traffic_mirroring(false)
+        .secondary_network(false)
+        .ipv4_per_secondary_interface(0),
     PublishedInstanceTypeFacts::of("c9gd.2xlarge")
         .dedicated_attachment_limit()
-        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS),
+        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS)
+        .tcp_established_timeout(SHORT_TCP_ESTABLISHED_TIMEOUT)
+        .traffic_mirroring(false)
+        .secondary_network(false)
+        .ipv4_per_secondary_interface(0),
     PublishedInstanceTypeFacts::of("c9gd.4xlarge")
         .dedicated_attachment_limit()
-        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS),
+        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS)
+        .tcp_established_timeout(SHORT_TCP_ESTABLISHED_TIMEOUT)
+        .traffic_mirroring(false)
+        .secondary_network(false)
+        .ipv4_per_secondary_interface(0),
     PublishedInstanceTypeFacts::of("c9gd.8xlarge")
         .dedicated_attachment_limit()
-        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS),
+        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS)
+        .tcp_established_timeout(SHORT_TCP_ESTABLISHED_TIMEOUT)
+        .traffic_mirroring(false)
+        .secondary_network(false)
+        .ipv4_per_secondary_interface(0),
     PublishedInstanceTypeFacts::of("c9gd.12xlarge")
         .dedicated_attachment_limit()
-        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS),
+        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS)
+        .tcp_established_timeout(SHORT_TCP_ESTABLISHED_TIMEOUT)
+        .traffic_mirroring(false)
+        .secondary_network(false)
+        .ipv4_per_secondary_interface(0),
     PublishedInstanceTypeFacts::of("c9gd.16xlarge")
         .dedicated_attachment_limit()
-        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS),
+        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS)
+        .tcp_established_timeout(SHORT_TCP_ESTABLISHED_TIMEOUT)
+        .traffic_mirroring(false)
+        .secondary_network(false)
+        .ipv4_per_secondary_interface(0),
     PublishedInstanceTypeFacts::of("c9gd.24xlarge")
         .dedicated_attachment_limit()
-        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS),
+        .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS)
+        .tcp_established_timeout(SHORT_TCP_ESTABLISHED_TIMEOUT)
+        .traffic_mirroring(false)
+        .secondary_network(false)
+        .ipv4_per_secondary_interface(0),
     PublishedInstanceTypeFacts::of("c9gd.48xlarge")
         .dedicated_attachment_limit()
+        .network_bandwidth(
+            NEWEST_GENERATION_GRAVITON_HOST_GBPS,
+            NEWEST_GENERATION_GRAVITON_HOST_GBPS,
+        )
+        .interfaces(WHOLE_HOST_NETWORK_INTERFACES)
+        .ipv4_per_interface(WHOLE_HOST_IPV4_PER_INTERFACE)
+        .ena_queues(NEWEST_GENERATION_GRAVITON_ENA_QUEUES)
+        .ena_queue_limits(
+            WHOLE_HOST_ENA_QUEUES_PER_CARD,
+            WHOLE_HOST_ENA_QUEUES_PER_INTERFACE,
+        )
+        .additional_flexible_interfaces(NO_ADDITIONAL_FLEXIBLE_INTERFACES)
         .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS)
+        .tcp_established_timeout(SHORT_TCP_ESTABLISHED_TIMEOUT)
+        .traffic_mirroring(false)
+        .secondary_network(false)
+        .ipv4_per_secondary_interface(0)
         .efa(1),
     PublishedInstanceTypeFacts::of("c9gd.metal-48xl")
         .ebs(72_000, 288_000, 72_000, 288_000)
         .dedicated_ebs_attachments(79)
         .instance_store(3, 3_800)
+        .network_bandwidth(
+            NEWEST_GENERATION_GRAVITON_HOST_GBPS,
+            NEWEST_GENERATION_GRAVITON_HOST_GBPS,
+        )
+        .interfaces(WHOLE_HOST_NETWORK_INTERFACES)
+        .ipv4_per_interface(WHOLE_HOST_IPV4_PER_INTERFACE)
+        .ena_queues(NEWEST_GENERATION_GRAVITON_ENA_QUEUES)
+        .ena_queue_limits(
+            WHOLE_HOST_ENA_QUEUES_PER_CARD,
+            WHOLE_HOST_ENA_QUEUES_PER_INTERFACE,
+        )
+        .additional_flexible_interfaces(NO_ADDITIONAL_FLEXIBLE_INTERFACES)
+        .flexible_ena_queues(true)
         .bandwidth_weightings(CONFIGURABLE_BANDWIDTH_WEIGHTINGS)
-        .efa(1),
+        .tcp_established_timeout(SHORT_TCP_ESTABLISHED_TIMEOUT)
+        .traffic_mirroring(false)
+        .secondary_network(false)
+        .ipv4_per_secondary_interface(0)
+        .efa(1)
+        .auto_recovery(true)
+        .ena_srd(true)
+        .nitro_tpm(true)
+        .host_features(true, true),
     // D3en — dense HDD storage, 2nd generation Intel Xeon Scalable (Cascade Lake) at a
     // sustained 3.1 GHz, 14 TB magnetic devices (13,980 GB as the catalog counts them), and
     // the enhanced network the family's `n` names, up to 75 Gigabit on its largest size. The
@@ -3107,7 +3104,9 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
     // eight Qualcomm AI100 accelerators of 16 GB each and NO local instance store, with the
     // 100 Gigabit network and the in-transit encryption of that class of adapter. Its EBS
     // volumes are limited to 19 attachments, below what the shared Nitro pool would leave, and
-    // its 48 cores sit on two sockets, so they are configured one per socket.
+    // its 48 cores sit on two sockets, so they are configured one per socket. It takes no
+    // interface attachment from a secondary network, so it publishes none of the addresses
+    // such an interface would take.
     PublishedInstanceTypeFacts::of("dl2q.24xlarge")
         .memory_gib(768)
         .cores_in_steps_of(2)
@@ -3117,6 +3116,7 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .network("100 Gigabit")
         .processor("Intel", 3.5)
         .encryption_in_transit(true)
+        .ipv4_per_secondary_interface(0)
         .inference(8, "Qualcomm AI100", "Qualcomm", 16_000),
     // F2 — FPGA accelerated, 3rd generation AMD EPYC (Milan) at a sustained 3.6 GHz, with
     // one Xilinx Virtex UltraScale+ (VU47P) accelerator of 80 GiB and one 1,900 GB local NVMe
@@ -3284,7 +3284,7 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .ebs(625, 2_500, 10_000, 40_000)
         .instance_store(1, 468)
         .network("Up to 10 Gigabit")
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .hibernation(true)
         .nitro_enclaves(true)
         .nitro_tpm(false)
@@ -3294,7 +3294,7 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .ebs(1_250, 5_000, 10_000, 40_000)
         .instance_store(1, 937)
         .network("Up to 10 Gigabit")
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .hibernation(true)
         .nitro_tpm(false)
         .host_features(false, false)
@@ -3303,7 +3303,7 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .ebs(2_500, 10_000, 10_000, 40_000)
         .instance_store(1, 1_875)
         .network("Up to 12 Gigabit")
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .hibernation(true)
         .nitro_tpm(false)
         .host_features(false, false)
@@ -3312,7 +3312,7 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .ebs(5_000, 20_000, 10_000, 40_000)
         .instance_store(1, 3_750)
         .network("Up to 25 Gigabit")
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .ena_srd(true)
         .hibernation(true)
         .nitro_tpm(false)
@@ -3322,7 +3322,7 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .ebs(10_000, 40_000, 10_000, 40_000)
         .instance_store(2, 3_750)
         .network("18.75 Gigabit")
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .ena_srd(true)
         .nitro_tpm(false)
         .host_features(false, false)
@@ -3332,7 +3332,7 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
         .instance_store(4, 3_750)
         .network("37.5 Gigabit")
         .efa(1)
-        .processor("AWS", 2.5)
+        .processor("AWS", GRAVITON2_SUSTAINED_GHZ)
         .ena_srd(true)
         .nitro_tpm(false)
         .host_features(false, false)
@@ -4788,16 +4788,19 @@ static PUBLISHED_INSTANCE_TYPE_FACTS: &[PublishedInstanceTypeFacts] = &[
 /// groups — the AMD EPYC families, the accelerated ones, the network optimized ones, the
 /// previous generation ones, the burstable families on Nitro and the one on pre-Nitro
 /// hardware, the dense HDD storage ones, the eighth generation Intel compute optimized ones,
-/// the fifth generation Intel general purpose one, those of them that carry local NVMe
+/// the fifth generation Intel general purpose one, the fifth generation network optimized
+/// ones, those of them that carry local NVMe
 /// devices, the general purpose families with local
 /// NVMe devices, the families whose accelerators are Neuron devices, the compute optimized
 /// families on the newest AWS Graviton hardware, the storage optimized Graviton ones, the
 /// fourth generation families on the Xen hypervisor and the memory optimized ones with local
 /// NVMe devices, the seventh generation graphics family, the block storage optimized memory
 /// one on the newest AWS Graviton hardware, the two storage optimized families on the Xen
-/// hypervisor and the two Intel storage optimized ones. A row is reached by its instance type
-/// alone, so which table it is written in is nothing but where the figures of one group of
-/// families are kept together.
+/// hypervisor, the two Intel storage optimized ones, the two high-memory families on the
+/// Xen hypervisor, the sixth generation AWS Graviton general purpose one, the first generation
+/// AWS Graviton general purpose one and the EC2 Mac hosts. A row is reached by its instance
+/// type alone, so which table it is written in is nothing but where the figures of one group
+/// of families are kept together.
 fn published_rows() -> impl Iterator<Item = &'static PublishedInstanceTypeFacts> {
     PUBLISHED_INSTANCE_TYPE_FACTS
         .iter()
@@ -4815,6 +4818,18 @@ fn published_rows() -> impl Iterator<Item = &'static PublishedInstanceTypeFacts>
         .chain(dense_hdd_storage_rows::DENSE_HDD_STORAGE_INSTANCE_TYPE_FACTS)
         .chain(eighth_generation_intel_rows::EIGHTH_GENERATION_INTEL_INSTANCE_TYPE_FACTS)
         .chain(fifth_generation_intel_rows::FIFTH_GENERATION_INTEL_INSTANCE_TYPE_FACTS)
+        .chain(
+            fifth_generation_intel_compute_rows::FIFTH_GENERATION_INTEL_COMPUTE_INSTANCE_TYPE_FACTS,
+        )
+        .chain(
+            fifth_generation_intel_nvme_compute_rows::FIFTH_GENERATION_INTEL_NVME_COMPUTE_INSTANCE_TYPE_FACTS,
+        )
+        .chain(
+            first_generation_graviton_rows::FIRST_GENERATION_GRAVITON_INSTANCE_TYPE_FACTS,
+        )
+        .chain(
+            fifth_generation_network_optimized_rows::FIFTH_GENERATION_NETWORK_OPTIMIZED_INSTANCE_TYPE_FACTS,
+        )
         .chain(fourth_generation_xen_rows::FOURTH_GENERATION_XEN_INSTANCE_TYPE_FACTS)
         .chain(general_purpose_nvme_rows::GENERAL_PURPOSE_NVME_INSTANCE_TYPE_FACTS)
         .chain(memory_optimized_nvme_rows::MEMORY_OPTIMIZED_NVME_INSTANCE_TYPE_FACTS)
@@ -4827,6 +4842,9 @@ fn published_rows() -> impl Iterator<Item = &'static PublishedInstanceTypeFacts>
         )
         .chain(xen_storage_optimized_rows::XEN_STORAGE_OPTIMIZED_INSTANCE_TYPE_FACTS)
         .chain(intel_storage_optimized_rows::INTEL_STORAGE_OPTIMIZED_INSTANCE_TYPE_FACTS)
+        .chain(xen_high_memory_rows::XEN_HIGH_MEMORY_INSTANCE_TYPE_FACTS)
+        .chain(sixth_generation_graviton_rows::SIXTH_GENERATION_GRAVITON_INSTANCE_TYPE_FACTS)
+        .chain(mac_host_rows::MAC_HOST_INSTANCE_TYPE_FACTS)
 }
 
 /// The published facts of `instance_type`, or `None` where the catalog holds no row for it

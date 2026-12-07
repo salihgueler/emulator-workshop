@@ -78,6 +78,10 @@ aws-sdk-kms = { version = "1", default-features = false, features = ["behavior-v
 aws-sigv4 = { version = "1", features = ["http1"] }
 # The signing identity `aws-sigv4` takes: this registry's own ephemeral download-plane key.
 aws-credential-types = "1"
+# The `replicationBackfillId` a started replication backfill is addressed by is a UUID
+# (`ReplicationBackfillId`'s own `@pattern`), minted by this crate rather than laid out by
+# hand (`state::replication_backfill`).
+uuid = { version = "1", features = ["v4"] }
 
 [build-dependencies]
 emulator-core-build-support = { workspace = true }

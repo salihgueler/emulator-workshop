@@ -27,10 +27,33 @@ pub mod gauge_sampling;
 /// is one.
 pub mod graphql_data_plane;
 
+/// WHERE a `GraphqlApi`'s two endpoints are PUBLISHED: the name each is announced under
+/// (`GraphqlApi$dns`) and the URL a client dials it at (`GraphqlApi$uris`), both derived from
+/// the API's own identity so the two members cannot disagree about where the API is served.
+pub mod graphql_endpoints;
+pub use graphql_endpoints::{api_endpoints, PublishedEndpoint};
+
 /// The decisions a GraphQL API's `AWS_LAMBDA` authorizer has taken, for as long as each may
 /// be reused. A field of the store below for the same reason the planes are: the window a
 /// decision may be reused in is read under the same lock as the API that configured it.
 pub mod lambda_authorizer_cache;
+
+/// The turn each item of a VERSIONED `AMAZON_DYNAMODB` data source is written under, so two
+/// writes of one item cannot read the same version and stamp the same next one. A field of
+/// the store below, because the turns are shared by every request this emulator serves.
+pub mod versioned_writes;
+
+/// The CONTINUATION each selection of an `AMAZON_DYNAMODB` data source reported, under the
+/// opaque token that stands for it, so a page cursor renders nothing of the stored key it
+/// stopped at. A field of the store below, because a client carries a token back on a later
+/// request than the one that minted it.
+pub mod resolver_pages;
+
+/// The ENTRIES a GraphQL API's server-side cache holds: what its GraphQL endpoint already
+/// answered, for as long as each answer may be served again. A field of the cache INSTANCE
+/// ([`ApiCacheRecord`]), so the teardown of the instance takes its entries with it.
+pub mod api_cache_entries;
+pub use api_cache_entries::CacheEntries;
 
 /// The GraphQL types created under a GraphQL API, and how one type definition is
 /// parsed, kept and reported.
@@ -66,6 +89,11 @@ pub use introspection_schema::*;
 /// withdrawal of it when the association is deleted.
 mod schema_merge;
 
+/// What RESOLVES a merged field: the resolvers, functions and data sources a performed merge
+/// carried into a Merged API beside the source API's types.
+mod merged_definitions;
+pub use merged_definitions::*;
+
 /// How the type systems of several source APIs COMBINE into the one a Merged API holds.
 mod type_composition;
 pub use type_composition::*;
@@ -95,6 +123,12 @@ pub use free_text::*;
 /// framework-level constraint report a value outside that form is refused with.
 mod api_name;
 pub use api_name::*;
+
+/// The members whose refusal is the framework's own CONSTRAINT REPORT rather than a
+/// sentence of this service's, and the checks their handlers take because that choice
+/// belongs to the operation.
+mod stated_constraints;
+pub use stated_constraints::*;
 
 /// How a modelled `@pattern` a handler checks itself is evaluated: compiled once, with
 /// the engine the request boundary's own walk uses.
@@ -143,6 +177,16 @@ pub use channel_namespace_handlers::*;
 mod tagged_resource;
 pub use tagged_resource::*;
 
+/// The `additionalAuthenticationProviders` a GraphQL API is configured with: what makes two
+/// of them the same way of authenticating the API, and how many of them one API holds.
+mod authentication_providers;
+pub use authentication_providers::*;
+
+/// The CloudWatch Logs configuration an API is created or updated with: the role AppSync
+/// assumes to publish, and the refusal a value that names no role takes.
+mod log_config;
+pub use log_config::*;
+
 /// The data source introspections this service has run, and how the schema one read is
 /// reported.
 mod data_source_introspection;
@@ -156,12 +200,16 @@ pub use introspected_cluster::*;
 /// Where the certificate a custom domain is created with came from and whether it covers the
 /// name the domain is created under, read in the services that hold a certificate for this
 /// account.
-mod domain_certificate;
-/// The two forms a request can name a GraphQL API by — the `apiId` AppSync minted and the
+mod domain_certificate;/// The two forms a request can name a GraphQL API by — the `apiId` AppSync minted and the
 /// ARN built on it — and the lookups that resolve either form to the one API.
 mod api_reference;
 pub use api_reference::*;
 pub use domain_certificate::*;
+
+/// The MOCK CONTEXT a sandbox evaluation is run over, checked against the shape of a resolver
+/// context: which of its properties failed that check, and the sentence they are reported
+/// with.
+pub mod mock_context;
 
 use crate::ops::types::{
     AdditionalAuthenticationProvider, Api, ApiAssociation, ApiCache, ApiKey, AppSyncRuntime,
@@ -203,10 +251,12 @@ pub struct GraphqlApiRecord {
     pub lambda_authorizer_config: Option<LambdaAuthorizerConfig>,
     pub additional_authentication_providers: Vec<AdditionalAuthenticationProvider>,
     pub enhanced_metrics_config: Option<EnhancedMetricsConfig>,
-    /// The API's DNS records — one hostname per endpoint, keyed as AppSync keys
-    /// them (`GRAPHQL`, `REALTIME`). `uris` is derived from these, so the two
-    /// members can never disagree about where the API is served.
-    pub dns: BTreeMap<String, String>,
+    /// WHERE the API's two endpoints are published, keyed as AppSync keys them
+    /// (`GRAPHQL`, `REALTIME`): the name each endpoint is announced under and the port
+    /// of the socket serving it ([`PublishedEndpoint`]). Both `dns` and `uris` are
+    /// derived from these, so the two members can never disagree about where the API is
+    /// served.
+    pub endpoints: BTreeMap<String, PublishedEndpoint>,
     pub tags: BTreeMap<String, String>,
     /// The API's environmental variables, the whole list the last write left
     /// behind: a write REPLACES this map rather than merging into it.
@@ -345,6 +395,21 @@ impl GraphqlApiRecord {
             .filter(|cache| !cache.is_being_removed())
     }
 
+    /// The cache instance this API SERVES requests from at `now`, or `None` where it
+    /// serves none.
+    ///
+    /// The transition the clock owes the instance is materialised first
+    /// ([`Self::settle_api_cache`]) — it was owed at this instant whether or not
+    /// anybody read the cache — and the instance is then answered only where it serves
+    /// entries at all ([`ApiCacheRecord::serves_entries`]). Mutable, because serving a
+    /// request from a cache both reads its entries and writes the ones it did not hold.
+    pub fn serving_api_cache(&mut self, now: SystemTime) -> Option<&mut ApiCacheRecord> {
+        self.settle_api_cache(now);
+        self.api_cache
+            .as_mut()
+            .filter(|cache| cache.serves_entries())
+    }
+
     /// Materialise the cache transition the CLOCK already made due at `now`.
     ///
     /// Owed by the clock alone: the due instant was recorded by the call that started the
@@ -376,7 +441,10 @@ impl GraphqlApiRecord {
             user_pool_config: self.user_pool_config.clone(),
             open_id_connect_config: self.open_id_connect_config.clone(),
             arn: Some(self.arn.clone()),
-            uris: Some(uris_from_dns(&self.dns)),
+            // "The URIs." — the URL of each endpoint over the host its own `dns` record
+            // names, so a client that composes the host and the path lands where the URI
+            // already points ([`graphql_endpoints`]).
+            uris: Some(graphql_endpoints::uris_of(&self.endpoints)),
             // The tag map is reported whether or not it holds tags, so a caller
             // reads the same member on every API. `TagMap`'s modelled minimum
             // length of 1 is not the rule for the RESPONSE: the recorded creates
@@ -399,9 +467,10 @@ impl GraphqlApiRecord {
             // operation.
             waf_web_acl_arn: None,
             lambda_authorizer_config: self.lambda_authorizer_config.clone(),
-            // "The DNS records for the API" — the hostnames the endpoints in
-            // `uris` are served on.
-            dns: Some(map_out(&self.dns)),
+            // "The DNS records for the API" — the host NAME each endpoint in `uris` is
+            // published under, which is all a DNS record can hold: no scheme, no port and
+            // no path.
+            dns: Some(map_out(&graphql_endpoints::dns_of(&self.endpoints))),
             visibility: Some(self.visibility.clone()),
             api_type: Some(self.api_type.clone()),
             merged_api_execution_role_arn: self.merged_api_execution_role_arn.clone(),
@@ -469,13 +538,23 @@ pub struct ApiCacheRecord {
     pub available_at: Option<SystemTime>,
     /// The instant the cache's entries were last discarded, or `None` while nothing
     /// has discarded them. Not a member of the modelled `ApiCache`, so no operation
-    /// projects it: it is read only by whatever serves an entry.
+    /// projects it.
     ///
     /// A cache entry is a response the GraphQL endpoint served, so the entries are
-    /// written by the data plane rather than by any control-plane call: what a flush
-    /// leaves behind is this boundary, after which no entry cached before it is
-    /// served. [`ApiCacheRecord::flush`] moves it; nothing else does.
+    /// written by the data plane rather than by any control-plane call:
+    /// [`ApiCacheRecord::flush`] discards them and records the instant it did here;
+    /// nothing else moves it.
     pub last_flushed_at: Option<SystemTime>,
+    /// The entries this instance HOLDS: what the API's GraphQL endpoint already
+    /// answered, for as long as each answer may be served again
+    /// ([`api_cache_entries`]).
+    ///
+    /// Held on the instance rather than beside it, because an entry belongs to the
+    /// cache that holds it: the teardown of the instance and the deletion of the API
+    /// drop the record, and the entries go with it. Not a member of the modelled
+    /// `ApiCache`, so no operation projects it — it is read and written only by what
+    /// serves a request on the API's own data plane.
+    pub entries: CacheEntries,
     /// The instant the teardown of this instance finishes removing it, or `None` while no
     /// teardown of it has been accepted. Stored rather than slept on, like
     /// [`Self::available_at`].
@@ -541,10 +620,25 @@ impl ApiCacheRecord {
     /// Discard every entry the cache holds, as of `now`.
     ///
     /// The instance itself is untouched — its settings and the status it is in are
-    /// properties of the instance, not of the entries it holds — so the only thing a
-    /// flush leaves behind is the new entry boundary ([`Self::last_flushed_at`]).
+    /// properties of the instance, not of the entries it holds — so what a flush leaves
+    /// behind is a cache that holds nothing, and the instant it was emptied
+    /// ([`Self::last_flushed_at`]). The next request for any key the cache held before
+    /// is a miss, which is the whole observable effect of a flush.
     pub fn flush(&mut self, now: SystemTime) {
+        self.entries.discard_all();
         self.last_flushed_at = Some(now);
+    }
+
+    /// Whether this instance SERVES entries at all: `true` only for one the service
+    /// reports as [`CACHE_AVAILABLE`] ("the instance is available for use") whose
+    /// teardown has not been accepted.
+    ///
+    /// An instance still being created, one that failed creation and one on its way out
+    /// holds nothing a request is answered from: a request on an API whose cache is not
+    /// available is executed, which is what a caller polling for availability before
+    /// enabling caching depends on.
+    pub fn serves_entries(&self) -> bool {
+        self.status == CACHE_AVAILABLE && !self.is_being_removed()
     }
 
     /// This record as the modelled `ApiCache` shape — the single projection the
@@ -691,6 +785,37 @@ pub fn unix_seconds() -> i64 {
 /// The fixed half of the text `NotFoundException` (HTTP 404) carries for an API key its
 /// parent API does not hold ([`api_key_not_found_message`] fills the rest).
 pub const API_KEY_NOT_FOUND_PREFIX: &str = "API key not found: ";
+
+/// The longest `description` an API key accepts.
+///
+/// `CreateApiKey$description` and `UpdateApiKey$description` ("A description of the purpose
+/// of the API key") both target a plain `String` with no modelled `@length`, so the bound
+/// is the service's: a description of exactly this many characters is accepted and one
+/// character more is refused with `BadRequestException` (HTTP 400), the client error both
+/// operations model.
+pub const API_KEY_DESCRIPTION_MAX_LEN: usize = 256;
+
+/// AppSync's fixed text for a `description` past [`API_KEY_DESCRIPTION_MAX_LEN`], carried
+/// by `BadRequestException` (HTTP 400).
+///
+/// The sentence states the member and the ceiling and echoes nothing of the submitted
+/// value.
+pub fn api_key_description_too_long_message() -> String {
+    format!("Invalid description given, must be less than {API_KEY_DESCRIPTION_MAX_LEN} characters.")
+}
+
+/// Why the `description` an API-key create or update carries is not one a key can hold, as
+/// the text a `BadRequestException` (HTTP 400) states it with, or `None` when it is —
+/// including a request that carries none.
+///
+/// Shared by the create and the update, which take the same member under the same
+/// documentation, so neither can store a description the other would refuse. The length is
+/// counted in CHARACTERS, the unit a string bound is stated in.
+pub fn api_key_description_refusal(description: Option<&str>) -> Option<String> {
+    let description = description?;
+    (description.chars().count() > API_KEY_DESCRIPTION_MAX_LEN)
+        .then(api_key_description_too_long_message)
+}
 
 /// The text `NotFoundException` (HTTP 404) carries for an API key its parent API does
 /// not hold: AppSync's fixed sentence ([`API_KEY_NOT_FOUND_PREFIX`]) followed by the key
@@ -839,7 +964,7 @@ pub const DATA_SOURCE_NOT_FOUND_MESSAGE: &str = "Data source not found.";
 /// already taken within the API: the name, which is the member the caller has to
 /// change.
 pub fn data_source_exists_message(name: &str) -> String {
-    format!("Data source with name {name} already exists.")
+    format!("Data source with name {name} already exists")
 }
 
 /// The text a `BadRequestException` (HTTP 400) carries for a data source whose type
@@ -852,12 +977,12 @@ pub fn data_source_exists_message(name: &str) -> String {
 /// DynamoDB configuration states, i.e. the product's name without the vendor prefix the
 /// member's doc writes ("the new Amazon DynamoDB configuration"). The other members take
 /// the subject of their own doc on `CreateDataSourceRequest` /
-/// `UpdateDataSourceRequest` — `lambdaConfig` "the new Lambda configuration",
-/// `elasticsearchConfig` and `openSearchServiceConfig` "the new OpenSearch
-/// configuration", `httpConfig` "the new HTTP endpoint configuration",
+/// `UpdateDataSourceRequest` with the same vendor prefix dropped — `lambdaConfig` "the new
+/// Lambda configuration", `elasticsearchConfig` and `openSearchServiceConfig` "the new
+/// OpenSearch configuration", `httpConfig` "the new HTTP endpoint configuration",
 /// `relationalDatabaseConfig` "the new relational database configuration" and
-/// `eventBridgeConfig` "the new Amazon EventBridge settings". A configuration member
-/// added to the request later falls back to its own name.
+/// `eventBridgeConfig` "the new Amazon EventBridge settings", stated as `EventBridge`. A
+/// configuration member added to the request later falls back to its own name.
 pub fn missing_data_source_config_message(member: &str) -> String {
     let subject = match member {
         "lambdaConfig" => "Lambda",
@@ -865,7 +990,7 @@ pub fn missing_data_source_config_message(member: &str) -> String {
         "elasticsearchConfig" | "openSearchServiceConfig" => "OpenSearch",
         "httpConfig" => "HTTP endpoint",
         "relationalDatabaseConfig" => "relational database",
-        "eventBridgeConfig" => "Amazon EventBridge",
+        "eventBridgeConfig" => "EventBridge",
         other => other,
     };
     format!("Missing {subject} data source config")
@@ -951,9 +1076,14 @@ pub const FUNCTION_NOT_FOUND_MESSAGE: &str = "Function not found.";
 /// The refusal text for a function definition AppSync could not run, or `None` when
 /// the request describes one it could.
 ///
-/// Three documented requirements, each over the members that carry the definition
+/// Four documented requirements, each over the members that carry the definition
 /// rather than over one request's values:
 ///
+/// * a `runtime` names the engine that runs the definition's `code`, and a mapping
+///   template is a definition in VTL, so the two describe two different definitions of
+///   one function and cannot both be supplied ([`runtime_templates_refusal`], which is
+///   decided FIRST because it is a property of the pair the request carries rather than
+///   of a member it left out);
 /// * `code` "When code is used, the runtime is required";
 /// * `runtime` "if a runtime is specified, code must also be specified";
 /// * `functionVersion` "when using VTL and mapping templates, the functionVersion is
@@ -966,7 +1096,16 @@ pub fn function_definition_refusal(
     code: Option<&str>,
     runtime: Option<&AppSyncRuntime>,
     function_version: Option<&str>,
+    request_mapping_template: Option<&str>,
+    response_mapping_template: Option<&str>,
 ) -> Option<String> {
+    if let Some(message) = runtime_templates_refusal(
+        runtime,
+        request_mapping_template,
+        response_mapping_template,
+    ) {
+        return Some(message);
+    }
     match (code, runtime) {
         (None, None) if function_version.is_none_or(str::is_empty) => Some(
             "Invalid functionVersion given. A functionVersion is required when using mapping \
@@ -975,6 +1114,42 @@ pub fn function_definition_refusal(
         ),
         pair => code_runtime_refusal(pair.0, pair.1),
     }
+}
+
+/// The text a `BadRequestException` (HTTP 400) carries for a definition that names a
+/// runtime AND supplies a mapping template.
+///
+/// Entirely fixed text: the sentence states which two members cannot be combined, so it
+/// interpolates nothing of the request.
+pub const TEMPLATES_WITH_RUNTIME_MESSAGE: &str =
+    "Request and Response mapping templates can not be supplied with provided runtime.";
+
+/// The refusal text for a definition that supplies a mapping template beside a `runtime`,
+/// or `None` when the two are not combined.
+///
+/// A `runtime` "Describes a runtime used by an … AppSync pipeline resolver or … function"
+/// and is the engine that runs that definition's `code` (`AppSyncRuntime`: "if a runtime is
+/// specified, code must also be specified"), while a `requestMappingTemplate` /
+/// `responseMappingTemplate` IS the definition, written in VTL — so a request carrying both
+/// describes one function or resolver two ways and AppSync refuses the combination
+/// ([`TEMPLATES_WITH_RUNTIME_MESSAGE`]) rather than the member the other definition left
+/// out.
+///
+/// The rule is over the MEMBERS, so it is the same for every operation that takes a runtime
+/// beside the two templates — the function writes and the resolver writes alike — and it is
+/// decided before the `code`/`runtime` pair rule ([`code_runtime_refusal`]): a request that
+/// supplies templates has a definition already and is not missing its `code`.
+///
+/// A template the request carries at all counts as supplied: `MappingTemplate`'s modelled
+/// `@length` of 1..65536 rules the empty string out before this, so there is no
+/// present-but-empty template to tell apart ([`mapping_templates_refusal`]).
+pub fn runtime_templates_refusal(
+    runtime: Option<&AppSyncRuntime>,
+    request_mapping_template: Option<&str>,
+    response_mapping_template: Option<&str>,
+) -> Option<String> {
+    let templated = request_mapping_template.is_some() || response_mapping_template.is_some();
+    (runtime.is_some() && templated).then(|| TEMPLATES_WITH_RUNTIME_MESSAGE.to_string())
 }
 
 /// The refusal text for a `code`/`runtime` pair that defines nothing AppSync could run,
@@ -1040,6 +1215,14 @@ pub struct EventApiRecord {
     /// Bounded: `CreateApiKey` refuses a create once the API holds the AppSync
     /// per-API quota of keys, so this map cannot grow without limit.
     pub api_keys: BTreeMap<String, ApiKeyRecord>,
+    /// The data sources created under this API, keyed by name — the same resource a
+    /// `GraphqlApiRecord` holds, since the data-source operations address an API of
+    /// either family by the same `apiId` label (see
+    /// [`ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState::data_sources_of`]).
+    /// They are what a channel namespace's `handlerConfigs` integrations name.
+    /// Bounded the same way the keys are: `CreateDataSource` refuses a create once the
+    /// API holds the per-API quota of data sources.
+    pub data_sources: BTreeMap<String, DataSourceRecord>,
 }
 
 impl EventApiRecord {
@@ -1284,7 +1467,10 @@ pub fn invalid_event_config_auth_message(call: &str) -> String {
 /// * `connectionAuthModes`, `defaultPublishAuthModes` and `defaultSubscribeAuthModes`
 ///   are each "a list of VALID authorization modes", i.e. modes the API's own
 ///   authorization providers set up — refused by the CALL the list authorizes
-///   ([`invalid_event_config_auth_message`]).
+///   ([`invalid_event_config_auth_message`]);
+/// * `logConfig.cloudWatchLogsRoleArn` is "The IAM service role that AppSync assumes to
+///   publish CloudWatch Logs in your account", so it has to name a role AppSync could
+///   assume ([`cloud_watch_logs_role_refusal`]).
 pub fn event_config_refusal(event_config: &EventConfig) -> Option<String> {
     let mut configured: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (position, provider) in event_config.auth_providers.iter().enumerate() {
@@ -1330,7 +1516,12 @@ pub fn event_config_refusal(event_config: &EventConfig) -> Option<String> {
         }
     }
 
-    None
+    cloud_watch_logs_role_refusal(
+        event_config
+            .log_config
+            .as_ref()
+            .map(|config| config.cloud_watch_logs_role_arn.as_str()),
+    )
 }
 
 /// The text a `BadRequestException` (HTTP 400) carries for a channel namespace whose
@@ -1368,6 +1559,40 @@ pub fn channel_namespace_auth_modes_refusal(
         .into_iter()
         .any(|modes| unconfigured_auth_mode(modes, configured).is_some())
         .then(|| CHANNEL_NAMESPACE_AUTH_MODE_MESSAGE.to_string())
+}
+
+/// The text a `BadRequestException` (HTTP 400) carries for a channel-namespace handler
+/// whose integration names a data source the `Api` does not hold.
+///
+/// A fixed sentence with no variable part: it states the absent dependency the way the v2
+/// surface words it, and names neither the data source the request asked for nor the API.
+pub const HANDLER_CONFIG_DATA_SOURCE_NOT_FOUND_MESSAGE: &str = "DataSource not found.";
+
+/// Why the `handlerConfigs` a channel-namespace create or update carries are not ones the
+/// `Api` could run, as the text a `BadRequestException` (HTTP 400) states it with, or
+/// `None` when they are.
+///
+/// A handler's `integration.dataSourceName` is "The unique name of the data source that
+/// has been configured ON the API" (`Integration$dataSourceName`), so it has to name a
+/// data source that API holds — the data sources `CreateDataSource` creates under it
+/// ([`ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState::data_sources_of`]) — and a
+/// name it does not hold names no integration the handler could run, including one held by
+/// a DIFFERENT API. Both handlers are checked, in the order the shape declares them
+/// (`onPublish`, then `onSubscribe`), and both the create and the update carry the member,
+/// so the rule lives here once.
+pub fn handler_configs_refusal(
+    handler_configs: Option<&HandlerConfigs>,
+    data_sources: &BTreeMap<String, DataSourceRecord>,
+) -> Option<String> {
+    let handler_configs = handler_configs?;
+    [
+        handler_configs.on_publish.as_ref(),
+        handler_configs.on_subscribe.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|handler| !data_sources.contains_key(&handler.integration.data_source_name))
+    .then(|| HANDLER_CONFIG_DATA_SOURCE_NOT_FOUND_MESSAGE.to_string())
 }
 
 /// One stored custom domain name, plus the API association it carries.
@@ -1694,8 +1919,14 @@ pub struct SourceApiAssociationRecord {
     /// The `SourceApiAssociationStatus` the association is in.
     pub status: String,
     /// "The detailed message related to the current state of the source API
-    /// association" — the text that goes with [`Self::status`].
-    pub status_detail: String,
+    /// association" — the text that goes with [`Self::status`], or `None` while the
+    /// service has detailed nothing about it.
+    ///
+    /// A merge the service has merely SCHEDULED has not been attempted yet, so there is
+    /// nothing to detail about it and the member is absent: the detail appears with the
+    /// outcome of an attempt ([`SourceApiAssociationRecord::merge_performed`],
+    /// [`SourceApiAssociationRecord::merge_failed`]).
+    pub status_detail: Option<String>,
     /// When the association last merged the source API's schema into the Merged API,
     /// or `None` while it never has.
     pub last_successful_merge_date: Option<SystemTime>,
@@ -1722,6 +1953,11 @@ pub struct SourceApiAssociationRecord {
     /// refuses a second one) and an account holds at most the per-Region quota of GraphQL
     /// APIs, so the snapshots this store keeps cannot grow without limit.
     pub merged_types: BTreeMap<String, TypeRecord>,
+    /// What RESOLVES the types above: the source API's resolvers, functions and data sources
+    /// as they stood when that same merge came due ([`MergedDefinitions`]). Held and
+    /// withdrawn with [`Self::merged_types`], because a schema the Merged API holds and a
+    /// definition that answers it are carried by one merge.
+    pub merged_definitions: MergedDefinitions,
     /// When this association's contribution was recorded, relative to the other
     /// associations of the same Merged API: drawn from the state's own counter by the
     /// merge that recorded it, so a later merge always carries a higher value. Zero while
@@ -1752,6 +1988,12 @@ impl SourceApiAssociationRecord {
         self.merge_pending() || self.deletion_pending()
     }
 
+    /// Whether the `SourceApiAssociationStatus` this association reports is a TERMINAL
+    /// one ([`merge_status_terminal`]), i.e. whether the service has finished with it.
+    pub fn status_terminal(&self) -> bool {
+        merge_status_terminal(&self.status)
+    }
+
     /// Schedule this association's deletion at `now`.
     ///
     /// The deletion is SCHEDULED rather than performed, so the association is left in
@@ -1762,7 +2004,7 @@ impl SourceApiAssociationRecord {
         self.merge_due_at = None;
         self.deletion_due_at = Some(now + DELETION_SPAN);
         self.status = DELETION_SCHEDULED.to_string();
-        self.status_detail = DELETION_SCHEDULED_DETAIL.to_string();
+        self.status_detail = Some(DELETION_SCHEDULED_DETAIL.to_string());
     }
 
     /// Whether the deletion this association scheduled has come due at `now`, i.e.
@@ -1778,7 +2020,10 @@ impl SourceApiAssociationRecord {
     pub fn merge_performed(&mut self, due: SystemTime) {
         self.merge_due_at = None;
         self.status = MERGE_SUCCESS.to_string();
-        self.status_detail = merge_success_detail(&self.source_api_id, &self.association_id);
+        self.status_detail = Some(merge_success_detail(
+            &self.source_api_id,
+            &self.association_id,
+        ));
         self.last_successful_merge_date = Some(due);
     }
 
@@ -1791,8 +2036,26 @@ impl SourceApiAssociationRecord {
     pub fn merge_failed(&mut self, conflict: &str) {
         self.merge_due_at = None;
         self.status = MERGE_FAILED.to_string();
-        self.status_detail =
-            merge_failed_detail(&self.source_api_id, &self.association_id, conflict);
+        self.status_detail = Some(merge_failed_detail(
+            &self.source_api_id,
+            &self.association_id,
+            conflict,
+        ));
+    }
+
+    /// Record that the merge the clock made due COULD NOT be performed, because the
+    /// source API held no type at all when it came due.
+    ///
+    /// The merge of a source API that declares nothing has no schema to carry, which the
+    /// service details by naming the API it found nothing in and the account that holds
+    /// it ([`no_types_detail`]) — both read from the stored API, never from the request.
+    /// As with any merge that was not performed, the merge date stays what the last
+    /// SUCCESSFUL merge left behind and [`MERGE_FAILED`] is terminal, so the association
+    /// stops owing the clock anything.
+    pub fn merge_failed_without_types(&mut self, account_id: &str) {
+        self.merge_due_at = None;
+        self.status = MERGE_FAILED.to_string();
+        self.status_detail = Some(no_types_detail(account_id, &self.source_api_id));
     }
 
     /// Initiate a merge of the source API's schema into the Merged API, and report the
@@ -1811,35 +2074,52 @@ impl SourceApiAssociationRecord {
     /// activity on that API cannot postpone an owed merge and leave the association
     /// non-terminal for as long as a caller keeps changing the source schema.
     ///
-    /// A merge the clock ALREADY owes this association is the very merge this call is
-    /// asking for, so the initiation COALESCES into it: nothing is scheduled a second
-    /// time, the owed due instant is not pushed out, and the answer is the non-terminal
-    /// status the association already carries ([`MERGE_SCHEDULED`]). One merge stays owed
-    /// at a time either way, and a caller that initiates a merge straight after the
-    /// create that scheduled one is answered the merge it asked for rather than a
-    /// conflict with itself.
-    ///
-    /// An association whose DELETION the clock still owes is being destroyed and has no
-    /// schema left to merge, and that deletion is a modification that genuinely conflicts
-    /// with this one, so the call is refused rather than overwriting the status the
-    /// deletion left behind.
+    /// An association the service has NOT finished with — one whose
+    /// `SourceApiAssociationStatus` is not a terminal one ([`merge_status_terminal`]):
+    /// a merge it still owes, or the deletion that is destroying it — already has an
+    /// operation in progress, so initiating another is refused for the whole of that
+    /// window ([`ASSOCIATION_OPERATION_IN_PROGRESS_MESSAGE`]) rather than coalescing
+    /// into the owed one. Serializing merges is what the refusal is for: a caller told
+    /// 200 takes it to mean the merge it asked for is the one now pending, which a merge
+    /// that was folded into somebody else's is not. Only an association in a terminal
+    /// status admits a new merge — which the clock reaches with no further call, so the
+    /// guard clears by itself.
     pub fn start_merge(
         &mut self,
         now: SystemTime,
         source_schema_due: Option<SystemTime>,
     ) -> Result<String, AssociationRefusal> {
-        if self.deletion_pending() {
+        if !self.status_terminal() {
             return Err(AssociationRefusal::ConcurrentModification(
-                associations_being_updated_message(&self.merged_api_id),
+                ASSOCIATION_OPERATION_IN_PROGRESS_MESSAGE.to_string(),
             ));
         }
-        if self.merge_pending() {
-            return Ok(self.status.clone());
+        self.schedule_merge(now, source_schema_due);
+        Ok(self.status.clone())
+    }
+
+    /// Schedule a merge of the source API's schema into the Merged API that NO call asked
+    /// for — the one an `AUTO_MERGE` association owes once its source API changed
+    /// ([`ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState::prompt_auto_merge`]) —
+    /// and the write [`Self::start_merge`] performs once it has admitted the call.
+    ///
+    /// Scheduling is all it does: the merge comes due one [`MERGE_SPAN`] after the
+    /// schema creation it depends on, if any ([`merge_due_instant`]), and [`Self::settle`]
+    /// materialises it.
+    ///
+    /// A modification the clock already owes is left exactly where it is: a change that
+    /// arrives while a merge is owed is carried BY that merge rather than postponing it,
+    /// however many changes arrive, and an association whose deletion is owed is being
+    /// destroyed and has no schema left to merge.
+    pub fn schedule_merge(&mut self, now: SystemTime, source_schema_due: Option<SystemTime>) {
+        if self.modification_pending() {
+            return;
         }
         self.merge_due_at = Some(merge_due_instant(now, source_schema_due));
         self.status = MERGE_SCHEDULED.to_string();
-        self.status_detail = MERGE_SCHEDULED_DETAIL.to_string();
-        Ok(self.status.clone())
+        // Nothing has been attempted yet, so there is nothing to detail: whatever a
+        // previous attempt detailed is no longer the detail of THIS state.
+        self.status_detail = None;
     }
 
     /// Apply the configuration choices an update asks this association for, or report
@@ -1891,7 +2171,7 @@ impl SourceApiAssociationRecord {
                 merge_type: Some(self.merge_type.clone()),
             }),
             source_api_association_status: Some(self.status.clone()),
-            source_api_association_status_detail: Some(self.status_detail.clone()),
+            source_api_association_status_detail: self.status_detail.clone(),
             last_successful_merge_date: self
                 .last_successful_merge_date
                 .map(::aws_smithy_types::DateTime::from),
@@ -2103,9 +2383,9 @@ pub fn create_source_api_association(
 
     // The id is drawn from the state's own counter, never from the request, so
     // associating two different pairs can never collide on it.
-    let mut association_id = state.mint_id();
+    let mut association_id = state.mint_association_id();
     while state.source_api_associations.contains_key(&association_id) {
-        association_id = state.mint_id();
+        association_id = state.mint_association_id();
     }
     let seq = state.next_seq();
     // The merge this create schedules carries the types the source API holds, so it
@@ -2131,13 +2411,16 @@ pub fn create_source_api_association(
         // Creating the association SCHEDULES the merge; the clock owes its outcome, so
         // nothing here performs it or waits for it.
         status: MERGE_SCHEDULED.to_string(),
-        status_detail: MERGE_SCHEDULED_DETAIL.to_string(),
+        // The merge has not been attempted yet, so the service details nothing about it.
+        status_detail: None,
         last_successful_merge_date: None,
         merge_due_at: Some(merge_due_instant(now, source_schema_due)),
         deletion_due_at: None,
         // Nothing has been merged yet, so the association contributes no type to the
-        // Merged API's schema until the merge it scheduled is performed.
+        // Merged API's schema — and nothing that resolves one — until the merge it
+        // scheduled is performed.
         merged_types: BTreeMap::new(),
+        merged_definitions: MergedDefinitions::default(),
         merge_order: 0,
     };
     let association = record.to_source_api_association();
@@ -2287,6 +2570,14 @@ pub struct ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState {
     /// The decisions each GraphQL API's `AWS_LAMBDA` authorizer has taken, for as long as
     /// each may be reused ([`lambda_authorizer_cache`]).
     pub lambda_authorizer_cache: lambda_authorizer_cache::LambdaAuthorizerCache,
+    /// The turn each item being written through a VERSIONED `AMAZON_DYNAMODB` data source is
+    /// written under ([`versioned_writes`]), so two writes of one item are each compared
+    /// against what the one before it left.
+    pub versioned_writes: versioned_writes::VersionedWrites,
+    /// The continuation each selection of an `AMAZON_DYNAMODB` data source has reported, under
+    /// the opaque token that stands for it ([`resolver_pages`]), so a client carries a page
+    /// cursor back without reading the stored key it stopped at out of it.
+    pub resolver_pages: resolver_pages::ResolverPages,
     /// Advanced once per minted id, so no id is ever a function of the request.
     id_seed: u64,
     /// Advanced once per created resource, giving each record its creation order.
@@ -2500,6 +2791,78 @@ impl ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState {
         }
     }
 
+    /// The data sources the API `api_identifier` names holds, or `None` when no stored
+    /// API has that id.
+    ///
+    /// A data source belongs to the API its `apiId` path label names, and that label is
+    /// ONE identifier space over both API resource families — a `GraphqlApi` and an `Api`
+    /// are created by operations of their own, but either is given its data sources
+    /// through the same `/v1/apis/{apiId}/datasources` path — so an `apiId` is resolved
+    /// against both stores here, the single lookup every data-source operation uses, and
+    /// only a reference that names no API at all is a not-found. The same rule
+    /// [`Self::api_keys_of`] follows for the other child resource both families share.
+    pub fn data_sources_of(
+        &self,
+        api_identifier: &str,
+    ) -> Option<&BTreeMap<String, DataSourceRecord>> {
+        self.graphql_apis
+            .get(api_identifier)
+            .map(|api| &api.data_sources)
+            .or_else(|| {
+                self.event_apis
+                    .get(api_identifier)
+                    .map(|api| &api.data_sources)
+            })
+    }
+
+    /// The data sources the API `api_identifier` names holds, for a call that writes one.
+    ///
+    /// Resolves the reference exactly as [`Self::data_sources_of`] does, so a write and a
+    /// read of one API's data sources can never disagree about which APIs exist.
+    pub fn data_sources_of_mut(
+        &mut self,
+        api_identifier: &str,
+    ) -> Option<&mut BTreeMap<String, DataSourceRecord>> {
+        match self.graphql_apis.get_mut(api_identifier) {
+            Some(api) => Some(&mut api.data_sources),
+            None => self
+                .event_apis
+                .get_mut(api_identifier)
+                .map(|api| &mut api.data_sources),
+        }
+    }
+
+    /// The `apiId` AppSync minted for the API `api_identifier` names, whichever family it
+    /// belongs to and whichever published form the reference takes, or `None` when no
+    /// stored API has that id.
+    ///
+    /// Every record kept UNDER an API — and every ARN built for one — is keyed by that
+    /// minted id ([`ApiStore::api_id_of`]), so an operation addressing a child resource
+    /// reads the parent's own id from here rather than from the reference it was handed.
+    pub fn minted_api_id(&self, api_identifier: &str) -> Option<String> {
+        self.graphql_apis
+            .api_id_of(api_identifier)
+            .or_else(|| self.event_apis.api_id_of(api_identifier))
+    }
+
+    /// Whether the API `api_identifier` names SET UP an authorization type of
+    /// `auth_type` — the question a data source that would act with the caller's own
+    /// credentials is judged against.
+    ///
+    /// Both families answer it from their own configuration: a GraphQL API's
+    /// `authenticationType` and its additional providers
+    /// ([`crate::service::graphql_api::configures`]), and an `Api`'s Event API
+    /// authorization providers ([`configured_auth_types`]). `false` for a reference no
+    /// stored API answers to, which configures nothing.
+    pub fn api_configures_auth(&self, api_identifier: &str, auth_type: &str) -> bool {
+        if let Some(api) = self.graphql_apis.get(api_identifier) {
+            return crate::service::graphql_api::configures(api, auth_type);
+        }
+        self.event_apis.get(api_identifier).is_some_and(|api| {
+            configured_auth_types(&api.event_config).contains(auth_type)
+        })
+    }
+
     /// The tags the resource `resource_arn` names holds, or `None` when this account
     /// holds no such resource.
     ///
@@ -2595,6 +2958,19 @@ impl ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState {
         }
     }
 
+    /// A fresh `associationId`: "the ID generated by the AppSync service for the source
+    /// API association" (`SourceApiAssociation$associationId`).
+    ///
+    /// A UUID in the canonical hyphenated form ([`is_association_id`] states why that is
+    /// the form), which is what makes an association reference distinguishable from an
+    /// `apiId` and what the association's ARN carries as its last segment. The bytes come
+    /// from this state's own id counter rather than from the request, so two associations
+    /// never share one.
+    pub fn mint_association_id(&mut self) -> String {
+        let draw = self.next_id_draw();
+        event_data_plane::uuid_from(ASSOCIATION_ID_MIX_DOMAIN, draw)
+    }
+
     /// The next creation-order number.
     pub fn next_seq(&mut self) -> u64 {
         self.seq_counter = self.seq_counter.wrapping_add(1);
@@ -2628,31 +3004,31 @@ pub const LAMBDA_AUTHORIZER_CONFIG: &str = "Lambda Authorizer Config";
 ///   the API's own `authenticationType` and, independently, for every
 ///   `additionalAuthenticationProviders` entry, which the refusal names by its
 ///   1-based position, the only way a caller can tell them apart;
-/// * an authentication type identifies ONE way of authenticating the API, so the API
-///   cannot name it twice;
+/// * a provider is ONE way of authenticating the API, identified by its CONFIGURATION, and
+///   an API holds at most a quota's worth of additional providers
+///   ([`additional_auth_providers_refusal`], where both rules are stated);
 /// * an OIDC provider is identified by its issuer, which "must exactly match the
 ///   value of `iss` in the ID token" — an absolute URL;
 /// * `ownerContact` "accepts any string input with a length of 0 - 256 characters"
 ///   (its own member documentation), a bound the plain `String` target leaves to the
 ///   service.
 ///
-/// The per-type presence of the API's OWN user-pool and Lambda configurations is
-/// taken as a flag rather than as the structure, because the API-level and the
-/// per-provider user-pool configurations are modelled with different shapes
-/// (`UserPoolConfig` vs `CognitoUserPoolConfig`) while the rule over them is one.
+/// The API's OWN user-pool configuration is modelled with a different shape from a
+/// provider's (`UserPoolConfig` vs `CognitoUserPoolConfig`) while the rules over the two
+/// are one, so each rule reads the member it needs out of whichever shape carries it.
 pub fn graphql_api_config_refusal(
     authentication_type: &str,
     open_id_connect_config: Option<&OpenIDConnectConfig>,
-    user_pool_config: bool,
-    lambda_authorizer_config: bool,
+    user_pool_config: Option<&UserPoolConfig>,
+    lambda_authorizer_config: Option<&LambdaAuthorizerConfig>,
     additional_authentication_providers: &[AdditionalAuthenticationProvider],
     owner_contact: Option<&str>,
 ) -> Option<String> {
     if let Some(config) = missing_auth_config(
         Some(authentication_type),
         open_id_connect_config.is_some(),
-        user_pool_config,
-        lambda_authorizer_config,
+        user_pool_config.is_some(),
+        lambda_authorizer_config.is_some(),
     ) {
         return Some(api_level_missing_config_message(config));
     }
@@ -2670,23 +3046,17 @@ pub fn graphql_api_config_refusal(
         }
     }
 
-    // The set of types already named holds at most one entry per value of the
-    // modelled `AuthenticationType` enum, because the request is refused as soon as a
-    // type repeats: its size is bounded by the model, not by the length of the list
-    // the caller sent, and membership is a set lookup rather than a scan of it.
-    let mut specified = std::collections::BTreeSet::from([authentication_type.to_string()]);
-    for (position, provider) in additional_authentication_providers.iter().enumerate() {
-        let Some(provider_type) = provider.authentication_type.clone() else {
-            continue;
-        };
-        if specified.contains(&provider_type) {
-            return Some(format!(
-                "Authentication type {provider_type} for additional authentication provider {} \
-                 already specified on the API. It can only be specified once.",
-                position + 1
-            ));
-        }
-        specified.insert(provider_type);
+    // A provider is one WAY of authenticating the API, identified by the configuration it
+    // names rather than by its type, and an API holds at most a quota's worth of them
+    // ([`additional_auth_providers_refusal`]).
+    if let Some(message) = additional_auth_providers_refusal(
+        authentication_type,
+        open_id_connect_config,
+        user_pool_config,
+        lambda_authorizer_config,
+        additional_authentication_providers,
+    ) {
+        return Some(message);
     }
 
     for config in open_id_connect_config.into_iter().chain(
@@ -3022,6 +3392,12 @@ fn is_uuid(candidate: &str) -> bool {
         .is_ok_and(|parsed| parsed.hyphenated().to_string() == candidate)
 }
 
+/// What an `associationId`'s bytes are mixed with, so one can never coincide with
+/// another UUID this service mints from the same counter value.
+///
+/// [`mint_association_id`]: ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState::mint_association_id
+const ASSOCIATION_ID_MIX_DOMAIN: u64 = 0x4170_7053_796E_6305;
+
 /// AppSync's refusal text for an `associationId` that resolves to no association of the
 /// Merged API addressed, where the operation treats that as a MALFORMED request rather
 /// than an absent resource ([`AssociationLookupRefusal::AssociationNotFound`]).
@@ -3032,6 +3408,16 @@ fn is_uuid(candidate: &str) -> bool {
 pub fn invalid_association_id_message(association_id: &str) -> String {
     format!("Invalid SourceApi Association ID {association_id}")
 }
+
+/// The text `ConcurrentModificationException` (HTTP 409) carries when the modification
+/// already in progress is one the ADDRESSED association itself owes.
+///
+/// AppSync states this refusal about the association the call names rather than about the
+/// Merged API behind it — a merge initiated on an association the service has not
+/// finished with ([`merge_status_terminal`]) is answered with it — and the sentence
+/// interpolates no request value, so it is entirely fixed text.
+pub const ASSOCIATION_OPERATION_IN_PROGRESS_MESSAGE: &str =
+    "This association currently has an operation in progress, please wait until that is complete";
 
 /// The text `ConcurrentModificationException` (HTTP 409) carries when the modification
 /// already in progress is one of a Merged API's SOURCE-API ASSOCIATIONS.
@@ -3082,6 +3468,14 @@ pub const MERGED_API_TYPE: &str = "MERGED";
 /// (`SourceApiAssociationConfig$mergeType`).
 pub const DEFAULT_MERGE_TYPE: &str = "MANUAL_MERGE";
 
+/// The other `MergeType`: the one whose merged API is kept in step with its source APIs
+/// without a caller asking for each merge — the role a Merged API carries is assumed, among
+/// other things, "to prompt the AUTO_MERGE to update the merged API endpoint with the source
+/// API changes automatically" (`GraphqlApi$mergedApiExecutionRoleArn`), so a change in a
+/// source API schedules the merge that carries it
+/// ([`ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState::prompt_auto_merge`]).
+pub const AUTO_MERGE_TYPE: &str = "AUTO_MERGE";
+
 /// The `GraphQLApiIntrospectionConfig` a GraphQL API takes when the request that
 /// created or updated it named none: "If no value is provided, the introspection
 /// configuration will be set to `ENABLED` by default"
@@ -3102,9 +3496,22 @@ pub const MERGE_SUCCESS: &str = "MERGE_SUCCESS";
 /// one the Merged API holds ([`combine_type_definitions`] states when it cannot).
 pub const MERGE_FAILED: &str = "MERGE_FAILED";
 
-/// The `sourceApiAssociationStatusDetail` that goes with [`MERGE_SCHEDULED`].
-pub const MERGE_SCHEDULED_DETAIL: &str =
-    "The source API merge is scheduled and has not been performed yet.";
+/// The `SourceApiAssociationStatus` an `AUTO_MERGE` association carries when the merge
+/// its source API's change should have scheduled could not be scheduled at all. Source:
+/// the `SourceApiAssociationStatus` enum.
+pub const AUTO_MERGE_SCHEDULE_FAILED: &str = "AUTO_MERGE_SCHEDULE_FAILED";
+
+/// Whether `status` is a `SourceApiAssociationStatus` the service owes the association
+/// nothing after: a merge that was performed ([`MERGE_SUCCESS`]), one that could not be
+/// ([`MERGE_FAILED`]), or one that was never scheduled ([`AUTO_MERGE_SCHEDULE_FAILED`]).
+///
+/// Every other value of the enum names work that is still to come — a merge that is
+/// scheduled or running, or a deletion — so it is a status the service is not finished
+/// with, which is what an operation refusing a concurrent modification goes on
+/// ([`SourceApiAssociationRecord::start_merge`]).
+pub fn merge_status_terminal(status: &str) -> bool {
+    [MERGE_SUCCESS, MERGE_FAILED, AUTO_MERGE_SCHEDULE_FAILED].contains(&status)
+}
 
 /// The `sourceApiAssociationStatusDetail` that goes with [`MERGE_SUCCESS`], for the
 /// merge of the source API `source_api_id` under the association `association_id`.
@@ -3136,17 +3543,39 @@ pub fn merge_failed_detail(source_api_id: &str, association_id: &str, conflict: 
     )
 }
 
+/// The `sourceApiAssociationStatusDetail` that goes with [`MERGE_FAILED`] for a merge
+/// that found NO type in the source API `source_api_id`, held by the account
+/// `account_id`.
+///
+/// The service's own sentence for that outcome (recorded behavior): fixed text whose
+/// variable parts are the account that holds the API the merge read and that API's own
+/// `apiId`, both read from the store.
+pub fn no_types_detail(account_id: &str, source_api_id: &str) -> String {
+    format!("There's no types found in this API (AccountID: {account_id}, ApiId: {source_api_id})")
+}
+
 /// How long after an association is created the merge it scheduled comes due.
 ///
-/// A chosen span, inside the emulator's 250-750 ms band for a transition the clock
-/// owes: AppSync reports a new association in the non-terminal [`MERGE_SCHEDULED`]
-/// status, so the span is never zero — a caller reading straight after the create still
-/// observes that status, and one initiating a merge is answered it. A merge that DEPENDS on a schema
+/// A chosen span, and a deliberately SHORT one. A merge is work the service performs by
+/// itself, and the only way a client learns it has been performed is by reading the
+/// association again: a client waiting for a terminal `SourceApiAssociationStatus` issues
+/// one read after another as fast as the calls themselves go, and against AppSync the
+/// merge is performed while that client is still reading. A span of the 250-750 ms band
+/// this project fixes for a provisioning transition outlasts such a run of reads
+/// altogether, so the association is reported as merely SCHEDULED for as long as anybody
+/// looks at it — which is indistinguishable from a merge that is never performed, the one
+/// outcome a scheduled merge must not have.
+///
+/// It is never zero, and it is longer than a call of this emulator takes: AppSync
+/// reports a new association in the non-terminal [`MERGE_SCHEDULED`] status, so a caller
+/// acting straight after the create still observes that status and the refusals that go
+/// with it — a merge initiation arriving then is answered
+/// [`ASSOCIATION_OPERATION_IN_PROGRESS_MESSAGE`]. A merge that DEPENDS on a schema
 /// creation the source API still owes takes one such span after that creation comes due
 /// ([`merge_due_instant`]). Nothing sleeps for it — the due instant is stored on the
 /// record and [`ComAmazonawsAppsyncAwsdeepdishcontrolplaneserviceState::settle_associations`]
 /// applies it.
-pub const MERGE_SPAN: Duration = Duration::from_millis(500);
+pub const MERGE_SPAN: Duration = Duration::from_millis(3);
 
 /// When a merge scheduled at `now` comes due, given the instant `source_schema_due` the
 /// source API's own schema creation comes due (`None` when it owes none).
@@ -3534,22 +3963,6 @@ where
     })
 }
 
-/// The API's endpoint URIs, built from the DNS record of each endpoint: the
-/// realtime endpoint is a WebSocket URL and every other endpoint an HTTPS one, both
-/// addressing the API's `/graphql` path on the hostname `dns` publishes.
-fn uris_from_dns(dns: &BTreeMap<String, String>) -> std::collections::HashMap<String, String> {
-    dns.iter()
-        .map(|(endpoint, host)| {
-            let scheme = if endpoint == REALTIME_ENDPOINT {
-                "wss"
-            } else {
-                "https"
-            };
-            (endpoint.clone(), format!("{scheme}://{host}/graphql"))
-        })
-        .collect()
-}
-
 /// The key AppSync gives the realtime (WebSocket) endpoint in `dns` and `uris`.
 pub const REALTIME_ENDPOINT: &str = "REALTIME";
 
@@ -3560,31 +3973,6 @@ pub const GRAPHQL_ENDPOINT: &str = "GRAPHQL";
 /// `Api$dns` "will include an HTTP and a real-time endpoint", the realtime one under
 /// [`REALTIME_ENDPOINT`].
 pub const HTTP_ENDPOINT: &str = "HTTP";
-
-/// The DNS records AppSync publishes for a GRAPHQL API it created: the address each of the
-/// API's two endpoints is SERVED on — the GraphQL one under [`GRAPHQL_ENDPOINT`] and the
-/// real-time one under [`REALTIME_ENDPOINT`] — which `uris` is derived from, so the two
-/// members can never disagree about where the API is served.
-///
-/// Both values are the `host:port` that endpoint is reached at
-/// ([`crate::service::graphql_api`]). AWS publishes the API's
-/// `<label>.appsync-api.<region>.amazonaws.com` and
-/// `<label>.appsync-realtime-api.<region>.amazonaws.com` hostnames there; this emulator
-/// publishes the addresses those endpoints are REACHED at, because the whole purpose of
-/// either value is that a client dials it — a client POSTs a GraphQL document to
-/// `https://<value>/graphql` and a subscriber completes a WebSocket handshake against
-/// `wss://<value>/graphql` — and no client on this machine resolves an AWS hostname
-/// (`service_common::data_plane_addressing`). An Event API publishes the addresses of both
-/// its endpoints the same way ([`event_api_dns`]).
-pub fn api_dns(graphql_authority: &str, realtime_authority: &str) -> BTreeMap<String, String> {
-    BTreeMap::from([
-        (GRAPHQL_ENDPOINT.to_string(), graphql_authority.to_string()),
-        (
-            REALTIME_ENDPOINT.to_string(),
-            realtime_authority.to_string(),
-        ),
-    ])
-}
 
 /// The DNS records an Event API publishes for the two endpoints it is SERVED on: the
 /// `host:port` of the API's own HTTP socket under [`HTTP_ENDPOINT`] and of its real-time
@@ -3599,6 +3987,11 @@ pub fn api_dns(graphql_authority: &str, realtime_authority: &str) -> BTreeMap<St
 /// (`service_common::data_plane_addressing`). The two endpoints stay distinct, by PORT
 /// rather than by host label, and each is a socket this emulator answers on
 /// ([`crate::service::event_api`]).
+///
+/// It differs from a GRAPHQL API's pair ([`graphql_endpoints`]) in what the member carries,
+/// because an `Api` has no `uris` member beside its `dns` records: the record is the ONLY
+/// address its caller is handed, so it carries the authority a publisher or a subscriber
+/// dials rather than a name whose port nothing else would report.
 pub fn event_api_dns(http_authority: &str, realtime_authority: &str) -> BTreeMap<String, String> {
     BTreeMap::from([
         (HTTP_ENDPOINT.to_string(), http_authority.to_string()),

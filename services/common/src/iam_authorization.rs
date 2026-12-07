@@ -97,12 +97,13 @@
 //! A caller that must report which keys the request should have carried — the IAM policy
 //! simulator's `MissingContextValues` — reads them off the documents
 //! ([`required_context_keys`]): a key is reported when a statement of a document included in
-//! the simulation TESTS it and the request carried no value for it, whether or not the
-//! decision reached that statement. A caller that needs only the keys ONE DECISION was left
-//! unable to settle reads those off the decision instead
-//! ([`Outcome::required_context_keys`]), where a clause the ABSENCE itself satisfies (a
-//! negated operator, an `IfExists` spelling, `Null` asking for absence) needs nothing and
-//! names no key.
+//! the simulation TESTS it in a clause its absence does not settle and the request carried no
+//! value for it, whether or not the decision reached that statement. A caller that needs only
+//! the keys ONE DECISION was left unable to settle reads those off the decision instead
+//! ([`Outcome::required_context_keys`]). Either way a clause the ABSENCE itself satisfies (a
+//! negated operator, an `IfExists` spelling, `ForAllValues:` over the empty set, `Null`
+//! asking for absence) needs nothing and names no key: what settles it is one rule
+//! ([`absent_key_satisfies`]), so the decision and the report agree.
 //!
 //! ## Policy variables
 //!
@@ -550,20 +551,28 @@ pub fn resource_outcome_prepared(document: &PreparedDocument, request: &Request<
     )
 }
 
-/// The condition keys the policy `documents` TEST and `request` carries no value for, over
-/// every statement of theirs — identity-based or resource-based alike.
+/// The condition keys the policy `documents` TEST, `request` carries no value for, and whose
+/// absence does not itself settle the clause testing them — over every statement of theirs,
+/// identity-based or resource-based alike.
 ///
 /// What the IAM policy simulator reports as missing context values: "a list of context keys
 /// that are required by the included input policies but that were not provided by one of
 /// the input parameters … to discover the context keys used by a set of policies, you can
 /// call GetContextKeysForCustomPolicy or GetContextKeysForPrincipalPolicy"
 /// (`EvaluationResult$MissingContextValues`). A key is REQUIRED because a statement of an
-/// included document tests it — the set those operations answer for the same documents —
-/// and PROVIDED because the request carries a value for it. So the answer is a fact about
-/// those documents and that request, and not about what the DECISION reached: a clause the
-/// absent value itself settles, one in a statement scoped to another resource and one in a
-/// statement about another action all still name a key the included policies require and
+/// included document tests it in a clause the missing value leaves unsettled — the request
+/// should have carried one — and PROVIDED because the request carries a value for it. So the
+/// answer is a fact about those documents and that request rather than about what the
+/// DECISION reached: a clause in a statement scoped to another resource and one in a
+/// statement about another action both still name a key the included policies require and
 /// the caller did not supply.
+///
+/// A clause the ABSENCE ITSELF settles ([`absent_key_satisfies`]) requires nothing, and so
+/// names no key here: a negated comparison, an `IfExists` spelling, `ForAllValues:` over the
+/// empty set and `Null` asking for absence each hold on a key the request carries no value
+/// for, so the statement carrying one of them applies — or does not — on what the documents
+/// and the request already say, and supplying the key could only change the answer, never
+/// complete it.
 ///
 /// The list is bounded exactly as a decision's own is ([`MAX_REQUIRED_CONTEXT_KEYS`]), and
 /// its names are folded by case the same way.
@@ -575,14 +584,29 @@ pub fn required_context_keys(documents: &[PreparedDocument], request: &Request<'
             let Some(clauses) = statement["Condition"].as_object() else {
                 continue;
             };
-            for keys in clauses.values().filter_map(|keys| keys.as_object()) {
-                for key in keys.keys() {
+            for (clause, keys) in clauses {
+                let Some(keys) = keys.as_object() else {
+                    continue;
+                };
+                let (qualifier, named) = split_set_qualifier(clause);
+                let (operator, absence_holds) = split_if_exists(named);
+                for (key, expected) in keys {
                     let actual: Vec<&str> = request
                         .context
                         .iter()
                         .filter(|(known, _)| known.eq_ignore_ascii_case(key))
                         .map(|(_, value)| value.as_str())
                         .collect();
+                    if actual.is_empty()
+                        && absent_key_satisfies(
+                            qualifier,
+                            operator,
+                            absence_holds,
+                            &clause_values(expected),
+                        ) == Some(true)
+                    {
+                        continue;
+                    }
                     required.note(key, &actual);
                 }
             }
@@ -636,6 +660,141 @@ pub fn identity_may_allow_action(documents: &[PreparedDocument], action: &str) -
     })
 }
 
+/// Whether these documents state an `Allow` whose action element SPELLS `action` itself, as
+/// against one that reaches it through a wildcard over a namespace or over every action there
+/// is.
+///
+/// The question a caller asks when a grant's SPECIFICITY is what it has to tell apart: a
+/// document written about this very action, as against one written about everything the
+/// holder may do, of which this action happens to be one. Read in the same weaker direction
+/// as [`identity_may_allow_action`]: the resource the statement is scoped to and whether its
+/// `Condition` holds are not asked about, so `true` says only that a statement spells the
+/// action. A `NotAction` element never spells it — it puts its values OUTSIDE the statement —
+/// and case is ignored, which is how IAM compares an action name everywhere else here.
+#[must_use]
+pub fn identity_names_action_exactly(documents: &[PreparedDocument], action: &str) -> bool {
+    documents.iter().any(|document| {
+        statements(document).into_iter().any(|statement| {
+            statement["Effect"]
+                .as_str()
+                .unwrap_or_default()
+                .eq_ignore_ascii_case("Allow")
+                && matches!(element(statement, "Action", "NotAction"), Some((values, false))
+                    if values.iter().any(|value| value.eq_ignore_ascii_case(action)))
+        })
+    })
+}
+
+/// Whether these identity-based documents could allow SOME action of `namespace` at all — any
+/// action of that service, on any resource.
+///
+/// The question a caller asks when it knows which SERVICE a call is made to but cannot
+/// establish the exact action a grant would have to name: a gate standing in front of work
+/// whose API calls it only approximates, where withholding every call for want of a grant on
+/// the one action it happens to make would refuse work the real service performs. `false` is
+/// the one answer that establishes something — no readable `Allow` is about that service at
+/// all, so no call to it can be granted and every one of them falls to IAM's default deny.
+///
+/// `namespace` is the action namespace of the called service (`sqs`), which is its signing
+/// name. Read in the same weaker direction as [`identity_may_allow_action`] reads its
+/// question: a grant scoped to resources the call may not even be about, and one whose
+/// `Condition` this evaluator cannot decide, both answer `true`. It says nothing about `Deny`,
+/// which is decided against the resource through [`identity_decision`].
+///
+/// The tree's ONE reading of this question: IAM's own
+/// `ListPoliciesGrantingServiceAccess` family asks it of a stored policy document
+/// (that crate's `state::grants_service_access`, which reads this one), so the service that
+/// REPORTS which policies grant access to a service and a gate that decides a call to it
+/// cannot answer differently.
+#[must_use]
+pub fn identity_may_allow_an_action_of(documents: &[PreparedDocument], namespace: &str) -> bool {
+    documents.iter().any(|document| {
+        statements(document).into_iter().any(|statement| {
+            statement["Effect"]
+                .as_str()
+                .unwrap_or_default()
+                .eq_ignore_ascii_case("Allow")
+                && names_an_action_of(statement, namespace)
+        })
+    })
+}
+
+/// The separator between an action's namespace and its own name, and the value that names
+/// every action there is — the two spellings [`names_an_action_of`] reads an action element by.
+const ACTION_SEPARATOR: char = ':';
+const ANY_ACTION: &str = "*";
+
+/// Whether the statement's action element is about some action of `namespace`.
+///
+/// An `Action` element is about the namespace when one of its values NAMES an action of it
+/// ([`reaches_namespace`]). A `NotAction` element permits the complement of its values, so it
+/// is about the namespace unless one of them covers EVERY action of it
+/// ([`covers_namespace`]): a value excluding one action of the namespace, or excluding another
+/// namespace altogether, leaves actions of this one allowed. A statement carrying neither
+/// element is about no action at all.
+fn names_an_action_of(statement: &::serde_json::Value, namespace: &str) -> bool {
+    match element(statement, "Action", "NotAction") {
+        Some((values, false)) => values
+            .iter()
+            .any(|value| reaches_namespace(value, namespace)),
+        Some((values, true)) => !values
+            .iter()
+            .any(|value| covers_namespace(value, namespace)),
+        None => false,
+    }
+}
+
+/// Whether the action-element value `value` names at least ONE action of `namespace`.
+///
+/// An action is `<namespace>:<ApiName>`, so what decides it is the part before the separator,
+/// matched as the pattern it is (`*`, `sq*`) and without regard to case, which is the
+/// comparison [`wildcard_match`] makes for every action name here. A value carrying no
+/// separator names an action only when it is the whole-element wildcard.
+fn reaches_namespace(value: &str, namespace: &str) -> bool {
+    match value.split_once(ACTION_SEPARATOR) {
+        Some((named, _action)) => wildcard_match(named, namespace, false),
+        None => value == ANY_ACTION,
+    }
+}
+
+/// Whether the action-element value `value` names EVERY action of `namespace` — what a
+/// `NotAction` value has to do to put the whole service outside the statement's grant.
+fn covers_namespace(value: &str, namespace: &str) -> bool {
+    match value.split_once(ACTION_SEPARATOR) {
+        Some((named, action)) => action == ANY_ACTION && wildcard_match(named, namespace, false),
+        None => value == ANY_ACTION,
+    }
+}
+
+/// The action namespaces whose own authorization refusal names the action CASE-FOLDED.
+///
+/// IAM compares action names case-insensitively, so the case a refusal reports is the refusing
+/// service's WORDING rather than part of the decision — and Amazon SQS words its refusals with
+/// the action case-folded throughout (`sqs:createqueue`), whatever case the policy and the
+/// model spell it in. One entry per namespace whose refusals are worded that way; a service
+/// with no entry names an action as its model spells it.
+pub const CASE_FOLDED_ACTION_NAMESPACES: &[&str] = &["sqs"];
+
+/// `action` as the service that refuses it names an action in its OWN authorization refusal
+/// ([`CASE_FOLDED_ACTION_NAMESPACES`]).
+///
+/// Stated here beside the sentences that name an action
+/// ([`not_authorized_by_identity_policy`] and its siblings) and read by both gates that word
+/// such a refusal — the service refusing its own caller, and CloudFormation reporting a call
+/// it did not make under a stack's service role — so one call cannot be refused in two
+/// spellings. `action` is the fully qualified IAM action ([`iam_action`]).
+#[must_use]
+pub fn reported_action(action: &str) -> String {
+    let namespace = action.split(ACTION_SEPARATOR).next().unwrap_or_default();
+    if CASE_FOLDED_ACTION_NAMESPACES
+        .iter()
+        .any(|folded| folded.eq_ignore_ascii_case(namespace))
+    {
+        return action.to_lowercase();
+    }
+    action.to_string()
+}
+
 /// Whether a statement of the resource-based `document` that is ABOUT `request` narrows its
 /// grant with a `Condition` over `key` — "is the decision this document took about this
 /// request one that TURNS ON that condition key?".
@@ -675,6 +834,52 @@ fn names_condition_key(statement: &::serde_json::Value, key: &str) -> bool {
                     .is_some_and(|keys| keys.keys().any(|named| named.eq_ignore_ascii_case(key)))
             })
         })
+}
+
+/// Whether a statement of the IDENTITY-based `documents` that is ABOUT `request` — its
+/// `Action` and `Resource` elements both cover it — grants that request only `when` a
+/// `Condition` over `key` holds, and that clause is decidably FALSE for what the request
+/// carries.
+///
+/// In one sentence: "was it a CONDITION over this key that withheld the grant, rather than
+/// there being no grant about the request at all?" — the question a caller WORDING a refusal
+/// asks once the decision has already refused ([`identity_decision`]), because the two have
+/// different remedies: widen the clause, or grant the action. A service whose recorded refusal
+/// of the first case names only the principal
+/// ([`not_authorized_to_perform_this_operation`]) and of the second names the action, the
+/// resource and the rule ([`not_authorized_by_identity_policy`]) tells them apart here.
+///
+/// The IDENTITY-document twin of [`grant_turns_on_condition_key`], which asks the same thing
+/// of a RESOURCE-based document and whose `Allow`-only rule it keeps: a `Deny` is attributable
+/// on its own. Three things are required of one statement, and the resource is not dropped
+/// from them — a grant of the action over ANOTHER resource withheld nothing on a condition,
+/// it simply does not cover this request:
+///
+/// 1. it is an `Allow` whose `Action` and `Resource` elements cover the request
+///    ([`covers`], read as an identity document's, where a statement names no `Principal`);
+/// 2. its `Condition` names `key` ([`names_condition_key`]);
+/// 3. that `Condition` is decidably FALSE for this request ([`conditions_hold`], the same
+///    clause reading the decision itself used — so a pattern, a set qualifier, a negated
+///    operator and an `IfExists` spelling are each decided the one way). A clause this
+///    evaluator could not decide is not what withheld the grant, so it answers `false`.
+#[must_use]
+pub fn identity_grant_withheld_by_condition_key(
+    documents: &[String],
+    request: &Request<'_>,
+    key: &str,
+) -> bool {
+    prepare_documents(documents).iter().any(|prepared| {
+        statements(prepared).into_iter().any(|statement| {
+            statement["Effect"]
+                .as_str()
+                .unwrap_or_default()
+                .eq_ignore_ascii_case("Allow")
+                && covers(statement, request, Flavor::Identity) == Some(true)
+                && names_condition_key(statement, key)
+                && conditions_hold(statement, request, &mut RequiredKeys::unreported())
+                    == Some(false)
+        })
+    })
 }
 
 /// Whether a request carrying `value` for condition key `key` satisfies the grants of
@@ -895,6 +1100,32 @@ pub fn not_authorized_to_perform_unpunctuated(
     format!("User: {principal} is not authorized to perform {action} on resource: {resource}")
 }
 
+/// The clause a refusal CLOSES with when the service that answered it publishes the
+/// authorization details of the decision: where to read those details in the console, and the
+/// API to read them from, naming `authorization_id` in both.
+///
+/// "Supported services include an authorization ID in the access denied error message. Pass
+/// that ID to this operation to retrieve the details"
+/// (`GetRequestAuthorizationDetails`) — so the id is how a caller gets from a refusal to the
+/// record of the decision, and this clause is how the refusal hands it over. Fixed text
+/// throughout except the console Region and that id; it is appended to a sentence
+/// ([`not_authorized_by_identity_policy`] and its siblings), which is why it opens with the
+/// full stop that ends it.
+///
+/// `console_region` is the Region whose console shows the detail: the Region of the endpoint
+/// that decided the call, which for a GLOBAL service is the one Region its partition answers
+/// in whatever Region the refused request named. Stated here, beside the sentences it closes,
+/// so every service that publishes an authorization id words the pointer at it the same way.
+#[must_use]
+pub fn authorization_details_pointer(console_region: &str, authorization_id: &str) -> String {
+    format!(
+        ". Go to https://{console_region}.console.aws.amazon.com/iam/home?region=\
+         {console_region}#/authorization-details/{authorization_id} for complete details, or \
+         call the GetRequestAuthorizationDetails API with the following authorization id: \
+         {authorization_id}"
+    )
+}
+
 /// The reason clause for a request an explicit `Deny` in one of the principal's own
 /// identity-based documents refuses: a fact about that document, so the sentence names it
 /// rather than the action.
@@ -913,10 +1144,41 @@ pub const RESOURCE_POLICY_EXPLICIT_DENY: &str = "with an explicit deny in a reso
 pub const PERMISSIONS_BOUNDARY_EXPLICIT_DENY: &str =
     "with an explicit deny in a permissions boundary";
 
+/// The same clause with the boundary that carried the deny NAMED: the ARN of the managed
+/// policy in force as the principal's permissions boundary, appended after a colon.
+///
+/// It is the one reason clause of this family that names the document the deciding statement
+/// came from, because in an account carrying several boundaries that ARN is the only part of
+/// the message identifying which ceiling refused the call. A gate that cannot name the
+/// boundary states [`PERMISSIONS_BOUNDARY_EXPLICIT_DENY`] alone.
+#[must_use]
+pub fn permissions_boundary_explicit_deny(boundary_arn: &str) -> String {
+    format!("{PERMISSIONS_BOUNDARY_EXPLICIT_DENY}: {boundary_arn}")
+}
+
 /// The reason clause for a request an explicit `Deny` in one of the SESSION POLICIES the
 /// caller's temporary credential was minted with refuses — a fact about that document, so the
 /// sentence names it rather than the action.
 pub const SESSION_POLICY_EXPLICIT_DENY: &str = "with an explicit deny in a session policy";
+
+/// The reason clause for a request an explicit `Deny` in the policy of the VPC ENDPOINT it
+/// travelled through refuses — a fact about that document, so the sentence names it rather than
+/// the caller's own.
+///
+/// A request that reaches a service through a VPC endpoint is subject to the endpoint's own
+/// policy beside the caller's ("you can … attach an endpoint policy to it that controls access
+/// to the service", `CreateVpcEndpointRequest$PolicyDocument`), so the refusal of such a request
+/// is worded like the refusals around it: which of the documents in force withheld the call.
+pub const VPC_ENDPOINT_POLICY_EXPLICIT_DENY: &str =
+    "with an explicit deny in a VPC endpoint policy";
+
+/// The reason clause for a request no policy of the VPC ENDPOINT it travelled through allows,
+/// which names the action nothing granted — the endpoint counterpart of
+/// [`no_identity_policy_allows`].
+#[must_use]
+pub fn no_vpc_endpoint_policy_allows(action: &str) -> String {
+    format!("because no VPC endpoint policy allows the {action} action")
+}
 
 /// The reason clause for a request no readable identity-based document allows — IAM's default
 /// deny, which names the action nothing granted.
@@ -960,6 +1222,22 @@ pub fn no_session_policy_allows(action: &str) -> String {
 #[must_use]
 pub fn not_authorized_to_access_resource(principal: &str) -> String {
     format!("User: {principal} is not authorized to access this resource")
+}
+
+/// The sentence a service refuses an unauthorized request with when it names the calling
+/// principal and the fact that the OPERATION was not permitted, and nothing further.
+///
+/// Stated beside [`not_authorized_to_perform`] and [`not_authorized_to_access_resource`] so
+/// the whole family of this refusal's wordings stays in one place. It is the form of a
+/// service whose recorded denial names neither the action nor the resource the request
+/// asked for — one sentence for an explicit `Deny` and for IAM's default deny alike, so a
+/// caller learns from it only that the call was not permitted. A gate reaches for it only
+/// where a recording of its OWN service's refusal shows this spelling; every other refusal
+/// takes [`not_authorized_by_identity_policy`] with the clause naming the rule that
+/// withheld the grant, or [`not_authorized_to_perform`] without one.
+#[must_use]
+pub fn not_authorized_to_perform_this_operation(principal: &str) -> String {
+    format!("User: {principal} is not authorized to perform this operation")
 }
 
 /// How many trailing digits of the account a refusal that masks it reports unmasked.
@@ -1138,6 +1416,35 @@ fn push_pattern(glyphs: &mut Vec<(char, bool)>, text: &str) {
         text.chars()
             .map(|glyph| (glyph, glyph == '*' || glyph == '?')),
     );
+}
+
+/// The condition keys the policy VARIABLES in `value` name, in the order they are written.
+///
+/// A variable `${<condition key>}` is a placeholder for the value the request carries for
+/// that key (see the module docs), so an element carrying one REFERENCES that key — which is
+/// what IAM reports beside the keys a `Condition` clause tests when a caller asks which keys
+/// a document references. IAM's three literal escapes ([`VARIABLE_ESCAPES`]) name characters
+/// rather than keys, so they are not among them, and a `${` that is never closed opens no
+/// variable at all: the name is read exactly as [`expand`] reads it, down to the spaces
+/// inside the braces being part of it, so what a reader reports as referenced is the key an
+/// evaluation would look for a value of.
+#[must_use]
+pub fn policy_variable_keys(value: &str) -> Vec<&str> {
+    let mut keys: Vec<&str> = Vec::new();
+    let mut rest = value;
+    while let Some(at) = rest.find(VARIABLE_OPEN) {
+        let opened = &rest[at + VARIABLE_OPEN.len()..];
+        let Some(end) = opened.find('}') else {
+            break;
+        };
+        let name = &opened[..end];
+        rest = &opened[end + 1..];
+        if VARIABLE_ESCAPES.contains(&name) || name.is_empty() {
+            continue;
+        }
+        keys.push(name);
+    }
+    keys
 }
 
 /// `value` with every policy variable it names substituted from the request's condition
@@ -1583,9 +1890,13 @@ fn conditions_hold(
             }
             if existence {
                 // `Null` asks about the key's PRESENCE, so a value is never compared: the
-                // clause holds when the request's answer agrees with what it asserts.
-                let asserted_absent = match (modelled, &expected[..]) {
-                    (true, [one]) => one.eq_ignore_ascii_case("true"),
+                // clause holds when the request's answer agrees with what it asserts —
+                // which is what an absent value satisfies it on ([`absent_key_satisfies`]).
+                let asserted_absent = match (
+                    modelled,
+                    absent_key_satisfies(qualifier, operator, absence_holds, &expected),
+                ) {
+                    (true, Some(satisfied)) => satisfied,
                     _ => {
                         required.note(key, &actual);
                         decidable = false;
@@ -1603,7 +1914,7 @@ fn conditions_hold(
             // context the way a `Resource` element's are. A value naming a variable the
             // request carries no value for cannot be compared at all, which leaves the
             // statement undecided.
-            let Some(expected) = expected
+            let Some(patterns) = expected
                 .iter()
                 .map(|value| expand(value, request))
                 .collect::<Option<Vec<Expanded>>>()
@@ -1612,40 +1923,42 @@ fn conditions_hold(
                 decidable = false;
                 continue;
             };
-            let decided = match qualifier {
-                // Unqualified: the key must carry exactly one value for the comparison
-                // to mean what IAM means by it.
-                None => match actual[..] {
-                    [one] => clause_holds(operator, &expected, one),
-                    // A key the request MODELS and carries no value for is one the request
-                    // really does not carry, which IAM compares nothing against: the
-                    // `IfExists` spelling holds on it, "if the key is not present … a
-                    // negated condition operator returns true", and a positive one without
-                    // the suffix does not hold.
-                    [] if modelled => absence_holds || is_negated(operator),
-                    _ => {
+            let decided = if actual.is_empty() {
+                // A key the request MODELS and carries no value for is one the request
+                // really does not carry, which IAM compares nothing against: what its
+                // absence settles is [`absent_key_satisfies`]. A key the request does NOT
+                // model is absent from this context because the emulator does not model it,
+                // which settles nothing.
+                match modelled
+                    .then(|| absent_key_satisfies(qualifier, operator, absence_holds, &expected))
+                    .flatten()
+                {
+                    Some(satisfied) => satisfied,
+                    None => {
                         required.note(key, &actual);
                         decidable = false;
                         continue;
                     }
-                },
-                // Under a qualifier, a key with no values is IAM's empty set — but only
-                // where the request DECLARES it models the key; otherwise its absence is
-                // this emulator not modelling it, which decides nothing.
-                Some(_) if actual.is_empty() && !modelled => {
-                    required.note(key, &actual);
-                    decidable = false;
-                    continue;
                 }
-                // The suffix answers absence before the set rule does, so a key the request
-                // carries no value for holds under either qualifier.
-                Some(_) if actual.is_empty() && absence_holds => true,
-                Some(SetQualifier::ForAllValues) => actual
-                    .iter()
-                    .all(|value| clause_holds(operator, &expected, value)),
-                Some(SetQualifier::ForAnyValue) => actual
-                    .iter()
-                    .any(|value| clause_holds(operator, &expected, value)),
+            } else {
+                match qualifier {
+                    // Unqualified: the key must carry exactly one value for the comparison
+                    // to mean what IAM means by it.
+                    None => match actual[..] {
+                        [one] => clause_holds(operator, &patterns, one),
+                        _ => {
+                            required.note(key, &actual);
+                            decidable = false;
+                            continue;
+                        }
+                    },
+                    Some(SetQualifier::ForAllValues) => actual
+                        .iter()
+                        .all(|value| clause_holds(operator, &patterns, value)),
+                    Some(SetQualifier::ForAnyValue) => actual
+                        .iter()
+                        .any(|value| clause_holds(operator, &patterns, value)),
+                }
             };
             if !decided {
                 required.note(key, &actual);
@@ -1746,6 +2059,61 @@ fn split_if_exists(operator: &str) -> (&str, bool) {
 /// request carries NO value for can still be decided on.
 fn is_negated(operator: &str) -> bool {
     operator.contains("Not")
+}
+
+/// Whether a request that carries NO value for a clause's key SATISFIES that clause —
+/// `None` when the absence decides it either way.
+///
+/// The ONE place the absence rule is stated, so the decision a clause is given and the
+/// report of which keys a caller should have supplied can never disagree about what an
+/// absent value settles. `operator` is the comparison the clause names with its set
+/// qualifier and its `IfExists` suffix already split off (`qualifier`, `absence_holds`), and
+/// `expected` are the values the clause states, which only the existence operator reads
+/// here.
+///
+/// IAM's rules for a key with no value, each of which the absence itself settles:
+///
+/// * "if the condition key is present in the request context, process the key as specified
+///   in the policy; if the key is not present, evaluate the condition element as true" —
+///   every `…IfExists` spelling holds ([`IF_EXISTS_SUFFIX`]);
+/// * "if the key is not present … a negated condition operator returns true" — the `…Not…`
+///   spellings hold, and their positive siblings do not ([`is_negated`]);
+/// * `ForAllValues:` "returns true if there are no request values" while `ForAnyValue:`
+///   returns false, which is IAM's rule for the empty set ([`SetQualifier`]);
+/// * `Null` asks about the key's PRESENCE rather than a value, so a clause asserting the key
+///   is absent holds and one asserting it is present does not ([`NULL_OPERATOR`]).
+///
+/// `None` is a clause the absence leaves UNDECIDED: an operator outside the catalogs, the
+/// `NullIfExists` spelling that names no operator at all, and a `Null` clause stating
+/// anything but one truth value.
+fn absent_key_satisfies(
+    qualifier: Option<SetQualifier>,
+    operator: &str,
+    absence_holds: bool,
+    expected: &[String],
+) -> Option<bool> {
+    if operator == NULL_OPERATOR {
+        // The suffix is defined for every operator BUT the existence one, so `NullIfExists`
+        // names no operator and decides nothing.
+        if absence_holds {
+            return None;
+        }
+        return match expected {
+            [one] => Some(one.eq_ignore_ascii_case("true")),
+            _ => None,
+        };
+    }
+    if !decides_comparison(operator) {
+        return None;
+    }
+    if absence_holds {
+        return Some(true);
+    }
+    Some(match qualifier {
+        None => is_negated(operator),
+        Some(SetQualifier::ForAllValues) => true,
+        Some(SetQualifier::ForAnyValue) => false,
+    })
 }
 
 /// Whether one decided clause holds: `expected` are the clause's values, with their policy
@@ -3003,6 +3371,213 @@ mod tests {
             assert_eq!(
                 could, expected,
                 "case {case:?}: expected identity_may_allow_action {expected}, got {could}"
+            );
+        }
+    }
+
+    /// RULE: documents SPELL an action exactly when one of them holds an `Allow` whose
+    /// `Action` element carries that action as one of its values, compared without regard to
+    /// case — a value that reaches it through a wildcard spells no action, a `NotAction`
+    /// element spells none, and a `Deny` spells none, whichever resource or condition the
+    /// statement carries.
+    #[test]
+    fn documents_spell_an_action_only_an_allow_names_value_for_value() {
+        // (case, the statements of the one document, whether they SPELL `rum:PutRumEvents`)
+        let rows: [(&str, &str, bool); 11] = [
+            ("no statement at all", "", false),
+            (
+                "an allow of the action over every resource",
+                "{\"Effect\":\"Allow\",\"Action\":\"rum:PutRumEvents\",\"Resource\":\"*\"}",
+                true,
+            ),
+            (
+                "an allow of the action in another case",
+                "{\"Effect\":\"Allow\",\"Action\":\"RUM:putrumevents\",\"Resource\":\"*\"}",
+                true,
+            ),
+            (
+                "an allow of the action scoped to one resource ARN",
+                "{\"Effect\":\"Allow\",\"Action\":\"rum:PutRumEvents\",\"Resource\":\"arn:aws:rum:us-east-1:000000000000:appmonitor/shop\"}",
+                true,
+            ),
+            (
+                "an allow of the action under a condition",
+                "{\"Effect\":\"Allow\",\"Action\":\"rum:PutRumEvents\",\"Resource\":\"*\",\
+                 \"Condition\":{\"StringEquals\":{\"rum:alias\":\"shop\"}}}",
+                true,
+            ),
+            (
+                "an allow listing the action among several",
+                "{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"rum:PutRumEvents\"],\
+                 \"Resource\":\"*\"}",
+                true,
+            ),
+            (
+                "an allow under a wildcard over the service",
+                "{\"Effect\":\"Allow\",\"Action\":\"rum:*\",\"Resource\":\"*\"}",
+                false,
+            ),
+            (
+                "an allow under a wildcard over every action there is",
+                "{\"Effect\":\"Allow\",\"Action\":\"*\",\"Resource\":\"*\"}",
+                false,
+            ),
+            (
+                "an allow under a prefix run covering the action",
+                "{\"Effect\":\"Allow\",\"Action\":\"rum:Put*\",\"Resource\":\"*\"}",
+                false,
+            ),
+            (
+                "an allow of everything but this action",
+                "{\"Effect\":\"Allow\",\"NotAction\":\"rum:PutRumEvents\",\"Resource\":\"*\"}",
+                false,
+            ),
+            (
+                "a DENY naming the action",
+                "{\"Effect\":\"Deny\",\"Action\":\"rum:PutRumEvents\",\"Resource\":\"*\"}",
+                false,
+            ),
+        ];
+        for (case, text, expected) in rows {
+            let documents = prepare_documents(&[identity(text)]);
+            let spelled = identity_names_action_exactly(&documents, "rum:PutRumEvents");
+            assert_eq!(
+                spelled, expected,
+                "case {case:?}: expected identity_names_action_exactly {expected}, got {spelled}"
+            );
+        }
+    }
+
+    /// RULE: documents could allow SOME action of a service exactly when one of them holds an
+    /// `Allow` whose action element is ABOUT that service — an `Action` value naming one of its
+    /// actions, or a `NotAction` element no value of which excludes the whole namespace —
+    /// whichever action and whichever resource that statement is scoped to, because an `Allow`
+    /// is the only thing that grants.
+    #[test]
+    fn documents_could_allow_an_action_of_a_service_an_allow_statement_names() {
+        // (case, the statements of the one document, whether SOME `sqs` action could be
+        // allowed by them)
+        let rows: [(&str, &str, bool); 14] = [
+            ("no statement at all", "", false),
+            (
+                "an allow of one action of that service",
+                "{\"Effect\":\"Allow\",\"Action\":\"sqs:CreateQueue\",\"Resource\":\"*\"}",
+                true,
+            ),
+            (
+                "an allow of another action of that service, scoped to one ARN",
+                "{\"Effect\":\"Allow\",\"Action\":\"sqs:DeleteQueue\",\"Resource\":\"arn:aws:sqs:us-east-1:000000000000:orders\"}",
+                true,
+            ),
+            (
+                "an allow written in another case",
+                "{\"Effect\":\"Allow\",\"Action\":\"SQS:SendMessage\",\"Resource\":\"*\"}",
+                true,
+            ),
+            (
+                "an allow under a wildcard over that service",
+                "{\"Effect\":\"Allow\",\"Action\":\"sqs:*\",\"Resource\":\"*\"}",
+                true,
+            ),
+            (
+                "an allow of every action of every service",
+                "{\"Effect\":\"Allow\",\"Action\":\"*\",\"Resource\":\"*\"}",
+                true,
+            ),
+            (
+                "an allow under a wildcard the namespace matches",
+                "{\"Effect\":\"Allow\",\"Action\":\"sq*:*\",\"Resource\":\"*\"}",
+                true,
+            ),
+            (
+                "an allow of another service whose name starts the same way",
+                "{\"Effect\":\"Allow\",\"Action\":\"sqsmessages:Send\",\"Resource\":\"*\"}",
+                false,
+            ),
+            (
+                "an allow of another service's actions only",
+                "{\"Effect\":\"Allow\",\"Action\":\"ssm:*\",\"Resource\":\"*\"}",
+                false,
+            ),
+            (
+                "a DENY of that service's actions and nothing else",
+                "{\"Effect\":\"Deny\",\"Action\":\"sqs:*\",\"Resource\":\"*\"}",
+                false,
+            ),
+            (
+                "an allow of everything but ONE action of that service",
+                "{\"Effect\":\"Allow\",\"NotAction\":\"sqs:DeleteQueue\",\"Resource\":\"*\"}",
+                true,
+            ),
+            (
+                "an allow of everything but another service's actions",
+                "{\"Effect\":\"Allow\",\"NotAction\":\"ssm:*\",\"Resource\":\"*\"}",
+                true,
+            ),
+            (
+                "an allow of everything but that service's actions",
+                "{\"Effect\":\"Allow\",\"NotAction\":\"sqs:*\",\"Resource\":\"*\"}",
+                false,
+            ),
+            (
+                "an allow of everything but every action there is",
+                "{\"Effect\":\"Allow\",\"NotAction\":\"*\",\"Resource\":\"*\"}",
+                false,
+            ),
+        ];
+        for (case, text, expected) in rows {
+            let documents = prepare_documents(&[identity(text)]);
+            let could = identity_may_allow_an_action_of(&documents, "sqs");
+            assert_eq!(
+                could, expected,
+                "case {case:?}: expected identity_may_allow_an_action_of {expected}, got {could}"
+            );
+        }
+    }
+
+    /// RULE: a refusal names an action case-folded exactly for the namespaces whose own
+    /// refusals are worded that way, and as it was spelled for every other.
+    ///
+    /// The rows span the namespaces on each side of that table, how the action is spelled on
+    /// the way in (as the model spells it, already folded, in another case) and a value that is
+    /// not a qualified action at all.
+    #[test]
+    fn an_action_is_reported_as_the_refusing_service_words_it() {
+        // (case, the action asked for, the action a refusal names)
+        let rows: [(&str, &str, &str); 7] = [
+            (
+                "a case-folding service's action as the model spells it",
+                "sqs:CreateQueue",
+                "sqs:createqueue",
+            ),
+            (
+                "the same action already folded",
+                "sqs:createqueue",
+                "sqs:createqueue",
+            ),
+            (
+                "the same namespace in another case",
+                "SQS:SendMessage",
+                "sqs:sendmessage",
+            ),
+            (
+                "another service's action, left as it was spelled",
+                "ssm:PutParameter",
+                "ssm:PutParameter",
+            ),
+            (
+                "another service whose name starts the same way",
+                "sqsmessages:Send",
+                "sqsmessages:Send",
+            ),
+            ("the whole-action wildcard", "*", "*"),
+            ("no namespace at all", "CreateQueue", "CreateQueue"),
+        ];
+        for (case, asked, expected) in rows {
+            let named = reported_action(asked);
+            assert_eq!(
+                named, expected,
+                "case {case:?}: expected {expected:?}, got {named:?}"
             );
         }
     }

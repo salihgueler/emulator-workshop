@@ -92,9 +92,13 @@ smithy_macros::smithy_model!("smithy-model/com-amazonaws-glue-awsglue.json");
 // here — hence the `GetPartitionError` alias below. An operation that models no errors
 // generates an UNINHABITED enum here, which is correct and expected: there is nothing
 // to construct until the model says otherwise.
-#[smithy_macros::operation_error("com.amazonaws.glue#GetPartition")]
+#[smithy_macros::operation_error(
+    "com.amazonaws.glue#GetPartition",
+    extra_errors = ["AccessDeniedException"]
+)]
 #[derive(Debug)]
 pub enum GetPartitionErrorModeled {
+    AccessDeniedException(AccessDeniedException),
     EntityNotFoundException(EntityNotFoundException),
     FederationSourceException(FederationSourceException),
     FederationSourceRetryableException(FederationSourceRetryableException),
@@ -174,8 +178,42 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             .into());
         };
 
+        // A partition's values are limited in aggregate, so a value list over that ceiling
+        // addresses no partition this catalog could hold and is refused as the invalid input
+        // it is — before the catalog is consulted, exactly as the create that would store
+        // such a partition refuses it ([`crate::state::partition_values_over_aggregate_limit`]).
+        if crate::state::partition_values_over_aggregate_limit(&input.partition_values) {
+            return Err(GetPartitionErrorModeled::InvalidInputException(
+                InvalidInputException {
+                    message: Some(crate::state::messages::partition_values_too_large()),
+                    from_federation_source: None,
+                },
+            )
+            .into());
+        }
         let catalog_id = crate::state::resolve_catalog_id(input.catalog_id.as_ref());
         let region = crate::state::request_region(ctx.parts());
+        // Whether IAM lets the CALLER read this table's partitions is decided here, on the
+        // table they belong to — which is the resource a Data Catalog partition call is taken
+        // on — before anything is looked up (`crate::state::identity_authorization`).
+        if let Some(message) = crate::state::identity_refusal(
+            &*self.engine,
+            ctx,
+            Self::NAME,
+            &crate::state::table_arn(
+                &region,
+                &catalog_id,
+                &input.database_name,
+                &input.table_name,
+            ),
+        ) {
+            return Err(GetPartitionErrorModeled::AccessDeniedException(
+                AccessDeniedException {
+                    message: Some(message),
+                },
+            )
+            .into());
+        }
         // The answer is built under the store's guard and the guard released before KMS
         // is asked anything: the key material travels out with the answer.
         let (partition, encryption) = {

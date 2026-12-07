@@ -867,6 +867,15 @@ pub const IMAGE_STATE_DISABLED: &str = "disabled";
 /// already holding its data.
 pub const IMAGE_STATE_PENDING: &str = "pending";
 
+/// An AMI that has been deregistered: the `ImageState` enum's `deregistered` member.
+///
+/// No image this store HOLDS carries it — "a deregistered AMI can't be used to launch new
+/// instances" (`DeregisterImage`), so a deregistration takes the image out of
+/// [`ComAmazonawsEc2Amazonec2State::images`] altogether — it is the state the AMI MOVED INTO,
+/// which is what the state change published for that move reports
+/// ([`super::ImageStateNotification`]).
+pub const IMAGE_STATE_DEREGISTERED: &str = "deregistered";
+
 /// "The type of image" (`Image$ImageType`) for an AMI, as opposed to a kernel or a RAM
 /// disk image: the `ImageTypeValues` enum's `machine` member.
 pub const IMAGE_TYPE_MACHINE: &str = "machine";
@@ -1003,6 +1012,11 @@ pub const BOOT_MODE_LEGACY_BIOS: &str = "legacy-bios";
 /// (`Image$ImdsSupport`).
 pub const IMDS_SUPPORT_V2: &str = "v2.0";
 
+/// "If the image is configured for NitroTPM support, the value is `v2.0`"
+/// (`Image$TpmSupport`), which is the one value `TpmSupportValues` publishes
+/// ([`crate::ops::types::TPM_SUPPORT_VALUES_VALUES`]).
+pub const IMAGE_TPM_SUPPORT_V2: &str = "v2.0";
+
 /// "This value is set to `windows` for Windows AMIs; otherwise, it is blank"
 /// (`Image$Platform`), whose modelled `PlatformValues` enum publishes the single value
 /// `Windows` — so that is the value a stored image carries.
@@ -1066,6 +1080,17 @@ pub(super) const ISO8601_SECONDS_WIDTH: usize = 19;
 /// asks [`ComAmazonawsEc2Amazonec2State::has_image_capacity`] first, the way a VPC create
 /// asks [`ComAmazonawsEc2Amazonec2State::has_vpc_capacity`].
 pub const MAX_IMAGES: usize = 4_096;
+
+/// How many of the identifiers it has spent on AMIs this store remembers, for the ids it can
+/// still READ as an AMI id once the image itself has gone
+/// ([`ComAmazonawsEc2Amazonec2State::image_id_identifies_another_resource`]).
+///
+/// One `u64` per image this store has ever held, which is why the figure is a multiple of the
+/// images it holds at all ([`MAX_IMAGES`]) rather than that number: an account that
+/// deregisters an image and creates another spends two identifiers while holding one image.
+/// CHOSEN, like every other ceiling of this store: it is far above the images one client's
+/// work creates and small enough that the set cannot grow this process without limit.
+pub const MAX_REMEMBERED_IMAGE_IDENTIFIERS: usize = 4 * MAX_IMAGES;
 
 /// The code EC2 answers for an AMI id the account can see no image for.
 pub const INVALID_AMI_ID_NOT_FOUND: &str = "InvalidAMIID.NotFound";
@@ -1298,6 +1323,57 @@ pub fn invalid_ami_id_malformed_expecting_ami<E>(image_id: &str) -> Scaffolded<E
     )
 }
 
+/// Resolve the AMI an operation that CHANGES an image names, refusing one this account may
+/// not change.
+///
+/// The OWNER rule every such operation follows, in the order EC2 answers its three causes: a
+/// value that is no AMI id at all is malformed ([`invalid_ami_id_malformed`]), a well-formed
+/// id the account can see no image for does not exist — the images it can see being the
+/// crate's one reading of that question ([`image_is_visible`]) — and an image the account can
+/// SEE but does not OWN, a public AMI of another account, is answered
+/// [`not_authorized_for_image`] rather than reported as missing, because it exists and the
+/// caller has simply no permission on it. The resolved image is handed back, so a caller that
+/// needs a fact of it reads it once rather than looking the same id up again.
+///
+/// `not_found` is the NOT-FOUND sentence the asking operation answers, because EC2's
+/// per-operation validators do not agree about how they word that code (see
+/// [`image_id_not_found_for_deprecation`] beside [`invalid_ami_id_not_found`]) — which is the
+/// only thing the operations sharing this rule differ in.
+pub fn require_own_image_by<'store, E>(
+    store: &'store ComAmazonawsEc2Amazonec2State,
+    image_id: &str,
+    not_found: fn(&str) -> Scaffolded<E>,
+) -> Result<&'store Image, Scaffolded<E>> {
+    if !image_id_is_well_formed(image_id) {
+        return Err(invalid_ami_id_malformed(image_id));
+    }
+    let account = ::engine::emulator_account_id();
+    let image = store
+        .images
+        .get(image_id)
+        .filter(|image| image_is_visible(image, account))
+        .ok_or_else(|| not_found(image_id))?;
+    if image.owner_id.as_deref() != Some(account) {
+        return Err(not_authorized_for_image(image_id));
+    }
+    Ok(image)
+}
+
+/// Resolve the AMI whose attributes a request asks to CHANGE, refusing one this account may not
+/// change.
+///
+/// "Modifies the specified attribute of the specified AMI" (`ModifyImageAttribute`) is the
+/// owner's to do, so this is the crate's one owner rule ([`require_own_image_by`], where its
+/// three causes and their order are worded), answered with the NOT-FOUND sentence this crate's
+/// readers of ONE image id share ([`invalid_ami_id_not_found`]) — no recorded refusal of that
+/// operation words it otherwise.
+pub fn require_own_modifiable_image<'store, E>(
+    store: &'store ComAmazonawsEc2Amazonec2State,
+    image_id: &str,
+) -> Result<&'store Image, Scaffolded<E>> {
+    require_own_image_by(store, image_id, invalid_ami_id_not_found)
+}
+
 /// Refuse an owner or executable-by term that names no account and no alias: HTTP 400
 /// `InvalidUserID.Malformed`.
 pub fn invalid_user_id_malformed<E>(user_id: &str) -> Scaffolded<E> {
@@ -1334,6 +1410,17 @@ pub struct ImageSpec {
     pub root_volume_size: i32,
     /// The EBS volume type that volume is created as.
     pub root_volume_type: String,
+    /// Whether the root volume the DERIVED root block device mapping restores is encrypted.
+    ///
+    /// Read only where this store derives the mapping itself, the `block_device_mappings`
+    /// field below carrying none: an AMI whose creation asked for an encrypted
+    /// destination — "specifies whether the destination AMI of the imported image should be
+    /// encrypted" (`ImportImageRequest$Encrypted`) — restores its root device from an
+    /// encrypted snapshot, so the mapping it reports carries that state. `false` is the
+    /// state of an image nothing asked to encrypt, which is every image Amazon publishes.
+    /// A spec that supplies its own mappings answers the question per device instead, from
+    /// the snapshot each one restores.
+    pub root_volume_encrypted: bool,
     /// One of `VIRTUALIZATION_TYPE_VALUES` ([`IMAGE_VIRTUALIZATION_TYPE_HVM`]).
     pub virtualization_type: String,
     /// Where the image's root file system lives ([`IMAGE_ROOT_DEVICE_TYPE_EBS`]). An
@@ -1405,6 +1492,10 @@ pub struct ImageSpec {
     /// named by [`Self::source_image_id`] lives in, which is the Region the copy named as its
     /// source rather than the one the copy itself is in.
     pub source_image_region: Option<String>,
+    /// "The ID of the instance that the AMI was created from if the AMI was created using
+    /// `CreateImage`" (`Image$SourceInstanceId`), and `None` for an image no instance was
+    /// imaged into — which is every image a register, a copy or an import produces.
+    pub source_instance_id: Option<String>,
 }
 
 /// An EBS-backed Linux machine image of the calling account, created now and available:
@@ -1424,6 +1515,7 @@ impl Default for ImageSpec {
             root_device_name: LINUX_ROOT_DEVICE_NAME.to_string(),
             root_volume_size: LINUX_ROOT_VOLUME_SIZE,
             root_volume_type: IMAGE_ROOT_VOLUME_TYPE.to_string(),
+            root_volume_encrypted: false,
             virtualization_type: IMAGE_VIRTUALIZATION_TYPE_HVM.to_string(),
             root_device_type: IMAGE_ROOT_DEVICE_TYPE_EBS.to_string(),
             state: IMAGE_STATE_AVAILABLE.to_string(),
@@ -1451,8 +1543,23 @@ impl Default for ImageSpec {
             // own ancestry chain.
             source_image_id: None,
             source_image_region: None,
+            // Set only "if the AMI was created using CreateImage" (`Image$SourceInstanceId`).
+            source_instance_id: None,
         }
     }
+}
+
+/// The bytes one remembered root device snapshot of an AMI the account cannot see retains:
+/// the AMI id it is keyed by, plus the fixed overhead every record of this store is charged
+/// ([`STORED_RECORD_OVERHEAD_BYTES`]). The snapshot id itself is this module's own and so
+/// fixed-size.
+///
+/// The ONE definition of that charge, on the contract of [`image_payload_bytes`]:
+/// [`ComAmazonawsEc2Amazonec2State::image_root_snapshot_id_for_restore`] asks
+/// [`ComAmazonawsEc2Amazonec2State::would_exceed_stored_bytes`] with this number and charges
+/// exactly it, so the map cannot hold bytes the store's budget never saw.
+pub fn unseen_image_root_snapshot_bytes(image_id: &str) -> usize {
+    image_id.len().saturating_add(STORED_RECORD_OVERHEAD_BYTES)
 }
 
 /// The caller-chosen bytes one stored AMI holds: its tags, and every string of the record
@@ -1677,9 +1784,11 @@ impl ComAmazonawsEc2Amazonec2State {
                         snapshot_id: Some(snapshot_id),
                         volume_size: Some(spec.root_volume_size),
                         volume_type: Some(spec.root_volume_type),
-                        // The snapshot was minted for this image by the line above and
-                        // nothing asked for it to be encrypted.
-                        encrypted: Some(false),
+                        // The snapshot was minted for this image by the line above, so the
+                        // device restores with the encryption state the image was created
+                        // with: what the creation asked for, and unencrypted where nothing
+                        // asked for encryption at all.
+                        encrypted: Some(spec.root_volume_encrypted),
                         iops: provisions_throughput.then_some(DEFAULT_GP3_IOPS),
                         kms_key_id: None,
                         throughput: provisions_throughput.then_some(DEFAULT_GP3_THROUGHPUT),
@@ -1728,8 +1837,10 @@ impl ComAmazonawsEc2Amazonec2State {
             tpm_support: spec.tpm_support,
             deprecation_time: spec.deprecation_time,
             imds_support: spec.imds_support,
-            // Set only "if the AMI was created using CreateImage" (`Image$SourceInstanceId`).
-            source_instance_id: None,
+            // Set only "if the AMI was created using CreateImage" (`Image$SourceInstanceId`):
+            // the instance the image was created FROM, which `CreateImage` is the one writer
+            // of.
+            source_instance_id: spec.source_instance_id,
             deregistration_protection: Some(
                 IMAGE_DEREGISTRATION_PROTECTION_DISABLED.to_string(),
             ),
@@ -1796,7 +1907,44 @@ impl ComAmazonawsEc2Amazonec2State {
             self.image_uefi_data.insert(image_id.clone(), uefi_data);
         }
         self.images.insert(image_id.clone(), image);
+        // The identifier this mint has now spent on an AMI, so the id still reads as an AMI
+        // id after the image itself has been deregistered and deleted.
+        self.remember_image_identifier(&image_id);
         image_id
+    }
+
+    /// Write `text` as the TEXT attribute of the AMI `image_id` names that `member` selects, and
+    /// answer the bytes it could NOT store.
+    ///
+    /// The one writer of a text member of a stored image after a register, so every such change
+    /// keeps the member in one place and is charged against the store's shared byte budget the
+    /// same way: as a NET change, the text that leaves refunded and the one that arrives charged,
+    /// so repeated changes cannot leak the budget — the same accounting
+    /// [`Self::set_image_deprecation_time`] does for the deprecation date.
+    ///
+    /// `Err(asked)` is a change the budget has no room for, which leaves the image exactly as it
+    /// was so the caller can refuse the request whole; the caller words that refusal, this being
+    /// the store rather than an operation. An id the store holds no image under is nothing to
+    /// write, and so is `Ok`.
+    pub fn set_image_text_attribute(
+        &mut self,
+        image_id: &str,
+        member: fn(&mut Image) -> &mut Option<String>,
+        text: &str,
+    ) -> Result<(), usize> {
+        let refund = match self.images.get_mut(image_id) {
+            Some(image) => member(image).as_deref().map_or(0, str::len),
+            None => return Ok(()),
+        };
+        if self.would_exceed_stored_bytes_after_refund(text.len(), refund) {
+            return Err(text.len());
+        }
+        if let Some(image) = self.images.get_mut(image_id) {
+            *member(image) = Some(text.to_string());
+        }
+        self.add_stored_bytes(text.len());
+        self.release_stored_bytes(refund);
+        Ok(())
     }
 
     /// The id of the AMI of the calling account that carries the name `name`, or `None` when
@@ -1852,6 +2000,84 @@ impl ComAmazonawsEc2Amazonec2State {
             })
             .and_then(|mapping| mapping.ebs.as_ref())
             .and_then(|ebs| ebs.snapshot_id.clone())
+    }
+
+    /// The snapshot a root volume RESTORED from `image_id` is created from, for a writer that
+    /// has to name it: the stored image's own root device snapshot
+    /// ([`Self::image_root_snapshot_id`]) whenever the account holds that image, and otherwise
+    /// the snapshot this store mints once for that AMI and keeps
+    /// ([`Self::unseen_image_root_snapshots`]).
+    ///
+    /// An AMI the account cannot see publishes no block device mapping to read, and this
+    /// emulator serves launches from one all the same — so an instance can be running from an
+    /// image this store never held the root device of. "When you launch an instance, the root
+    /// device volume […] contains the image used to boot the instance": that volume is
+    /// restored from the image's root device snapshot, so a root volume replacement restoring
+    /// from that image creates its replacement from a snapshot too, and
+    /// `ReplaceRootVolumeTask$SnapshotId` ("the ID of the snapshot used to create the
+    /// replacement root volume") reports which. Leaving it out would say the replacement came
+    /// from nowhere.
+    ///
+    /// `None` for an image the account DOES hold that has no root device snapshot of its
+    /// own — an instance-store AMI, which restores no volume at all: nothing is minted for it,
+    /// because the store already knows what its root device is. `None` too for a value that is
+    /// not an AMI id this service could have ISSUED, and for the id that arrives once the
+    /// store is already holding as many of these as it stores or as many caller-supplied bytes
+    /// as it holds: the record is bounded and charged exactly as every other record of this
+    /// store is ([`unseen_image_root_snapshot_bytes`]), so request traffic naming fresh ids
+    /// cannot grow it without end. The caller then reports no snapshot rather than a store
+    /// that outgrew its ceiling.
+    ///
+    /// Takes `&mut self` and must only be called from a path that WRITES: the mint is a
+    /// change to the store, so no read of a resource may reach it.
+    pub fn image_root_snapshot_id_for_restore(&mut self, image_id: &str) -> Option<String> {
+        if self.images.contains_key(image_id) {
+            return self.image_root_snapshot_id(image_id);
+        }
+        if let Some(minted) = self.unseen_image_root_snapshots.get(image_id) {
+            return Some(minted.clone());
+        }
+        // Only a value of the form this service ISSUES an AMI id in names an AMI at all, so
+        // nothing else can take a place in the store ([`issued_image_id_is_well_formed`], the
+        // one reading of that form, which a launch holds its own `ImageId` to).
+        if !issued_image_id_is_well_formed(image_id) {
+            return None;
+        }
+        // A count ceiling first, then the byte budget: the two gates every writer of this
+        // store passes, in the same order.
+        if self.unseen_image_root_snapshots.len() >= MAX_STORED_RECORDS_PER_STORE {
+            return None;
+        }
+        let retained_bytes = unseen_image_root_snapshot_bytes(image_id);
+        if self.would_exceed_stored_bytes(retained_bytes) {
+            return None;
+        }
+        self.add_stored_bytes(retained_bytes);
+        let snapshot_id = self.next_id(SNAPSHOT_ID_PREFIX);
+        self.unseen_image_root_snapshots
+            .insert(image_id.to_string(), snapshot_id.clone());
+        Some(snapshot_id)
+    }
+
+    /// Why Amazon EC2 would not carry out a launch of `instance_type` from the AMI
+    /// `image_id`: the image is built for a processor architecture that instance type does
+    /// not run, which is a launch the service refuses rather than one it makes
+    /// ([`architecture_mismatch_message`]).
+    ///
+    /// THE ONE place a launch's AMI and its instance type are weighed against each other, so
+    /// every consumer that launches from an image of this account — this service's own
+    /// launches and the launches another service makes into it — reaches the same verdict and
+    /// reports it in the same words.
+    ///
+    /// `None` when the two agree, when this store holds no image under that id, and when the
+    /// image it holds declares no architecture: a refusal is grounded in what the store holds.
+    pub fn launch_architecture_mismatch(
+        &self,
+        image_id: &str,
+        instance_type: &str,
+    ) -> Option<String> {
+        let image_architecture = self.images.get(image_id)?.architecture.as_deref()?;
+        architecture_mismatch_message(image_architecture, instance_type)
     }
 
     /// The id of a registered AMI of this account that restores one of its devices from
@@ -1966,19 +2192,54 @@ impl ComAmazonawsEc2Amazonec2State {
     /// against the record this store keeps of the AMI ids it issued rather than against a
     /// counter: every resource kind but the instance draws its identifiers from the ONE
     /// [`Self::next_id`] counter, so the identifiers spent on AMIs are the ones the
-    /// catalogue holds or the Recycle Bin still holds — "it can be restored before its
+    /// catalogue holds, the ones the Recycle Bin still holds — "it can be restored before its
     /// retention period expires" (`DeregisterImage`), so a recycled AMI's id is its own
-    /// however invisible the image is, and either is looked up and reported as an image the
-    /// account cannot see. A long-form value whose identifier the mint HAS reached while no
-    /// AMI ever carried it names another kind of resource, so it is no AMI id and is refused
-    /// before any lookup; one the mint has not reached is left to the lookup.
+    /// however invisible the image is — and the ones this store REMEMBERS having spent on an
+    /// AMI ([`Self::issued_image_identifiers`]), which is what an AMI that has been
+    /// deregistered and permanently deleted keeps: its id was an AMI's, so a question about
+    /// that id is still a question about an AMI and is answered as an image the account cannot
+    /// see. A long-form value whose identifier the mint HAS reached while no AMI ever carried
+    /// it names another kind of resource, so it is no AMI id and is refused before any lookup;
+    /// one the mint has not reached is left to the lookup.
     pub fn image_id_identifies_another_resource(&self, image_id: &str) -> bool {
         if self.images.contains_key(image_id) || self.images_in_recycle_bin.contains_key(image_id)
         {
             return false;
         }
-        long_form_identifier(image_id)
-            .is_some_and(|identifier| identifier <= u128::from(self.id_counter))
+        let Some(identifier) = long_form_identifier(image_id) else {
+            return false;
+        };
+        if u64::try_from(identifier)
+            .is_ok_and(|spent| self.issued_image_identifiers.contains(&spent))
+        {
+            return false;
+        }
+        identifier <= u128::from(self.id_counter)
+    }
+
+    /// Record that this store spent the identifier `image_id` carries on an AMI.
+    ///
+    /// Called by [`Self::insert_image`], the ONE writer of an image, so every id this service
+    /// ever answered with as an AMI's is one it can still READ as an AMI id after the image
+    /// itself has gone ([`Self::image_id_identifies_another_resource`]).
+    ///
+    /// BOUNDED by [`MAX_REMEMBERED_IMAGE_IDENTIFIERS`]: an id is remembered per image this
+    /// store has ever held rather than per image it holds, so a client that creates and
+    /// deregisters images without end would grow it without end. The oldest entry goes when a
+    /// new one would pass that figure, which leaves the id of an image deleted that long ago
+    /// read as another kind's again — the state this store was in before it remembered any.
+    fn remember_image_identifier(&mut self, image_id: &str) {
+        let Some(identifier) = long_form_identifier(image_id).and_then(|value| u64::try_from(value).ok())
+        else {
+            return;
+        };
+        while self.issued_image_identifiers.len() >= MAX_REMEMBERED_IMAGE_IDENTIFIERS {
+            let Some(oldest) = self.issued_image_identifiers.iter().next().copied() else {
+                break;
+            };
+            self.issued_image_identifiers.remove(&oldest);
+        }
+        self.issued_image_identifiers.insert(identifier);
     }
 
     /// Every public Systems Manager parameter name this account can resolve, and the id of
@@ -2013,33 +2274,6 @@ impl ComAmazonawsEc2Amazonec2State {
         }
         resolved
     }
-
-    /// The refusal an `ImageId` a launch template version would store earns when it names a
-    /// Systems Manager parameter this account resolves NO AMI for, or `None` when the value
-    /// names an AMI directly or names a parameter the catalog resolves.
-    ///
-    /// EC2 resolves such a value when the version is WRITTEN as well as when an instance is
-    /// launched from it, so a template cannot be stored naming a parameter that resolves to
-    /// nothing: the refusal is the one EC2 states about an ALIAS it could not resolve
-    /// ([`invalid_ssm_image_aliases`]), made against the same catalog
-    /// ([`Self::public_ssm_parameter_image_ids`]) the launch resolves the stored value against,
-    /// so the write and the launch cannot disagree about which values name an image — the write
-    /// refuses exactly the values a launch from it would find nothing behind.
-    pub fn rejected_ssm_image_alias<E>(
-        &self,
-        account: &str,
-        image_id: Option<&str>,
-    ) -> Option<Scaffolded<E>> {
-        let image_id = image_id?;
-        let parameter = ssm_image_alias_parameter(image_id)?;
-        if self
-            .public_ssm_parameter_image_ids(account)
-            .contains_key(parameter)
-        {
-            return None;
-        }
-        Some(invalid_ssm_image_aliases([parameter]))
-    }
 }
 
 /// The prefix an `ImageId` carries when it names a Systems Manager parameter instead of an
@@ -2051,20 +2285,18 @@ impl ComAmazonawsEc2Amazonec2State {
 /// (`RequestLaunchTemplateData$ImageId`).
 pub const SSM_IMAGE_ALIAS_PREFIX: &str = "resolve:ssm:";
 
-/// The Systems Manager parameter name `image_id` is an alias for, or `None` when it names an
+/// The Systems Manager parameter REFERENCE `image_id` carries, or `None` when it names an
 /// AMI directly.
 ///
 /// The ONE reading of that value in this crate: the launch that resolves a parameter to the
-/// AMI it names and the describe that reports what a stored one resolves to cannot read the
-/// same value two ways. The parameter the value carries is resolved against the image
-/// catalogue ([`ComAmazonawsEc2Amazonec2State::public_ssm_parameter_image_ids`]), which is
-/// the one place this emulator records which AMI a parameter names.
+/// AMI it names, the describe that reports what a stored one resolves to and the services that
+/// CONSUME a launch template cannot read the same value two ways.
 ///
-/// Whatever follows the prefix is the parameter name, so the documented `<name>:<version-number>`
-/// and `<name>:<label>` forms are read as names of their own and resolve to no AMI here: this
-/// emulator records one AMI per published parameter and no versions or labels of it, and a value
-/// that named a version would otherwise be answered with an image chosen for a version nothing
-/// published.
+/// Whatever follows the prefix is the reference, handed on as written: a name, a name with a
+/// `:<version-number>` or `:<label>` selector, or the parameter's ARN in any of those three
+/// shapes — every form the member documents. Which parameter and which version of it a
+/// reference names is the reading of the service that OWNS parameters, so nothing here
+/// enumerates the forms ([`resolved_image_alias`], where such a reference is resolved).
 pub fn ssm_image_alias_parameter(image_id: &str) -> Option<&str> {
     image_id
         .strip_prefix(SSM_IMAGE_ALIAS_PREFIX)
@@ -2275,6 +2507,34 @@ pub fn published_image_specs() -> Vec<ImageSpec> {
             ),
             ..published_amazon_image(
                 "Windows_Server-2022-English-Full-Base-2024.11.13",
+                "x86_64",
+                "2024-11-13T07:36:19.000Z",
+            )
+        },
+        // The NitroTPM-preconfigured build of that same Windows release: Amazon publishes
+        // one per Windows AMI family under the `TPM-` name prefix, "configured for NitroTPM
+        // support", which is the AMI a client launches to use the virtual trusted platform
+        // module ("NitroTPM", Amazon EC2 User Guide). Its `TpmSupport` is the one value
+        // `TpmSupportValues` publishes ([`IMAGE_TPM_SUPPORT_V2`]) and its boot mode is
+        // `uefi`, because NitroTPM is offered to a UEFI-booting AMI only — so the row
+        // carries what a launch of it has to satisfy rather than only the name.
+        ImageSpec {
+            description: "Microsoft Windows Server 2022 Full Locale English with NitroTPM \
+                          AMI provided by Amazon"
+                .to_string(),
+            platform: Some(IMAGE_PLATFORM_WINDOWS.to_string()),
+            platform_details: PLATFORM_DETAILS_WINDOWS.to_string(),
+            usage_operation: USAGE_OPERATION_WINDOWS.to_string(),
+            boot_mode: Some(BOOT_MODE_UEFI.to_string()),
+            tpm_support: Some(IMAGE_TPM_SUPPORT_V2.to_string()),
+            root_device_name: WINDOWS_ROOT_DEVICE_NAME.to_string(),
+            root_volume_size: WINDOWS_ROOT_VOLUME_SIZE,
+            public_ssm_parameter_name: Some(
+                "/aws/service/ami-windows-latest/TPM-Windows_Server-2022-English-Full-Base"
+                    .to_string(),
+            ),
+            ..published_amazon_image(
+                "TPM-Windows_Server-2022-English-Full-Base-2024.11.13",
                 "x86_64",
                 "2024-11-13T07:36:19.000Z",
             )

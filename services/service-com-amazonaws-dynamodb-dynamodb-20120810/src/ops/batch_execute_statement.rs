@@ -686,15 +686,19 @@ fn read_item(
     // An index is not keyed by the table's primary key, so no `WHERE` clause over it
     // addresses one item of the table — which is what a batch read must do.
     let source = store.active_table(region, name, now)?;
-    // A clause whose `OR` branches each ask for their own range of the source's keys asks
-    // for ranges that overlap, which no one range read answers: that is a defect of the
-    // CLAUSE, reported ahead of the rule about the key it pins
-    // ([`crate::state::overlapping_range_key_conditions`]).
+    // A clause whose `OR` branches ask for their own range of the source's keys asks for
+    // ranges that overlap, which no one range read answers: that is a defect of the CLAUSE,
+    // reported ahead of the rule about the key it pins
+    // ([`crate::state::overlapping_range_key_conditions`]). A batch read reports AT MOST ONE
+    // ITEM per statement, so it is served by one read and there is no union of per-partition
+    // reads for its branches to be served as — the exemption the single-statement surface
+    // makes for a disjunction whose every branch names a partition of its own does not hold
+    // here, which is why no partition key is named below.
     if let (Some(filter), Some(sort_key)) = (
         select.filter.as_ref(),
         crate::state::source_sort_key_name(source, select.index.as_deref()),
     ) {
-        if crate::state::overlapping_range_key_conditions(filter, &sort_key) {
+        if crate::state::overlapping_range_key_conditions(filter, &sort_key, None) {
             return Err(SlotFailure::validation(
                 crate::state::OVERLAPPING_RANGE_KEY_MESSAGE,
             ));
@@ -898,7 +902,9 @@ fn update_item(
     // What a clause DOES is decided against the value the stored item already holds — an
     // operand of the wrong type for it is the stored data's answer to the statement — so
     // from here every refusal is one the statement earned at its table ([`at_table`]).
-    let touched = clauses.apply(&mut item).map_err(at_table(name))?;
+    let touched = clauses
+        .apply(&mut item, crate::state::UpdateTarget::of(before.as_ref()))
+        .map_err(at_table(name))?;
     for attribute in touched.attributes() {
         if attribute.as_str() == partition_key.as_str()
             || Some(attribute.as_str()) == sort_key.as_deref()
@@ -920,11 +926,15 @@ fn update_item(
     }
     crate::state::canonicalize_item(&mut item).map_err(at_table(name))?;
     // A statement states its change without an expression, so nothing is charged on top of
-    // the item it leaves ([`crate::state::update_size_exceeded`]) beyond what its key portion
-    // is charged.
+    // the item it leaves ([`crate::state::update_size_exceeded`]): no clause frame and no
+    // floor under any part of it.
     {
         let table = store.active_table(region, name, now)?;
-        if crate::state::update_size_exceeded(table, &item, 0) {
+        if crate::state::update_size_exceeded(
+            table,
+            &item,
+            &crate::state::UpdateRequestShape::StatedWithoutAnExpression,
+        ) {
             return Err(SlotFailure::validation(
                 crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
             )

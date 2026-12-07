@@ -388,9 +388,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // A value a condition compares against, or a value the update writes, is held
         // to the same limits a stored value is: the documented nesting depth, and this
         // emulator's own ceiling on the members one set may carry. Both bound the work
-        // this request can ask for, and both come from the request. A value past the
-        // documented item ceiling is worded as the UPDATE path words that quota
-        // ([`crate::state::stated_for_an_update`]).
+        // this request can ask for, and both come from the request.
+        //
+        // BINDING a value stores nothing, so the documented item ceiling is not one of
+        // those limits here ([`crate::state::check_substituted_value`]): a value this
+        // request only compares, or one an action subtracts rather than stores, never
+        // becomes item bytes. The ceiling is stated over the values the update would
+        // STORE, where it is parsed, and over the item the change leaves behind, below.
+        // What bounds the substitution table as a whole is its own total cap
+        // ([`crate::state::check_substitution_total`]).
         //
         // Every value the request CARRIES is bounded BEFORE its expressions are held to
         // the substitution tables beside them: a value outside those limits is outside
@@ -399,16 +405,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // is told about the value rather than about an entry it would still have to fix
         // the value of.
         for (placeholder, value) in input.expression_attribute_values.iter().flatten() {
-            crate::state::check_attribute_value(placeholder, value)
+            crate::state::check_substituted_value(placeholder, value)
                 .map_err(crate::state::stated_for_an_update)
                 .map_err(lift)?;
         }
+        crate::state::check_substitution_total(input.expression_attribute_values.as_ref())
+            .map_err(lift)?;
         for (attribute, value) in &input.key {
             crate::state::check_attribute_value(attribute, value).map_err(lift)?;
         }
         for update in input.attribute_updates.iter().flatten() {
             if let Some(value) = update.1.value.as_ref() {
-                crate::state::check_attribute_value(update.0, value)
+                crate::state::check_substituted_value(update.0, value)
                     .map_err(crate::state::stated_for_an_update)
                     .map_err(lift)?;
             }
@@ -424,6 +432,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 ("ConditionExpression", input.condition_expression.as_deref()),
             ])
             .map_err(lift)?;
+
+        // Every fact of the REQUEST the condition carries is settled before the table is
+        // looked up ([`crate::state::check_write_condition`]) — and BEFORE the update this
+        // request states is read: a write states its gate and its change through two
+        // expression members, and the defect AWS reports when both carry one is the
+        // CONDITION's, so the caller is told about the member whose text decides whether
+        // the write runs at all rather than about the change it was gating.
+        crate::state::check_write_condition(
+            input.condition_expression.as_deref(),
+            input.expected.as_ref(),
+            input.conditional_operator.as_deref(),
+            substitutions,
+        )
+        .map_err(lift)?;
 
         // "This is a legacy parameter. Use UpdateExpression instead"
         // (`UpdateItem$AttributeUpdates`): a request states its update one way or the
@@ -451,20 +473,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
             (None, None) => crate::state::ParsedUpdate::nothing(),
         };
-
-        // Every fact of the REQUEST the condition carries is settled before the table is
-        // looked up ([`crate::state::check_write_condition`]).
-        crate::state::check_write_condition(
-            input.condition_expression.as_deref(),
-            input.expected.as_ref(),
-            input.conditional_operator.as_deref(),
-            substitutions,
-            // This request carries the update its condition guards, so a refusal about an
-            // `Expected` entry's shape is stated inside the validation envelope
-            // ([`crate::state::ExpectedShapeRefusals`]).
-            crate::state::ExpectedShapeRefusals::Enveloped,
-        )
-        .map_err(lift)?;
 
         // WHO this request speaks for, resolved before this service's store is locked
         // ([`crate::state::authorization`]).
@@ -523,7 +531,6 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             input.conditional_operator.as_deref(),
             substitutions,
             before.as_ref(),
-            crate::state::ExpectedShapeRefusals::Enveloped,
         )
         .map_err(lift)?;
         if !satisfied {
@@ -579,7 +586,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             update.stated_paths(),
         )
         .map_err(lift)?;
-        let touched = update.apply(&mut item).map_err(lift)?;
+        let touched = update
+            .apply(&mut item, crate::state::UpdateTarget::of(before.as_ref()))
+            .map_err(lift)?;
         // "Edits an existing item's attributes, OR ADDS A NEW ITEM to the table if it
         // does not already exist" (this operation's doc): an update that STATES clauses
         // adds the item at its key only where one of those clauses gave it a value, so an
@@ -616,13 +625,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         {
             let table = store.active_table(&region, &name, now).map_err(lift)?;
             // What the update ASKED FOR is sized, not only what it leaves behind: the
-            // stored item plus the frame each clause of the request costs
-            // ([`crate::state::ParsedUpdate::request_shape_charge`]), so the largest
-            // operand one write may carry moves with the clauses stated beside it. The item
-            // itself is charged its non-key bytes plus what its key portion is charged
-            // ([`crate::state::update_size_exceeded`]), whose floor is why the boundary
-            // does not move between two items keyed by different numbers of bytes.
-            if crate::state::update_size_exceeded(table, &item, update.request_shape_charge()) {
+            // stored item plus what the SHAPE of the request stating the change costs
+            // ([`crate::state::ParsedUpdate::request_shape`]), so the largest operand one
+            // write may carry moves with the clauses stated beside it — while a change
+            // stated through the legacy map states no clause and is charged the item
+            // alone. The item itself is charged the bytes of the attributes the change
+            // ADDRESSES plus what the part it leaves alone is charged
+            // ([`crate::state::update_size_exceeded`]), whose floor on the expression path is
+            // why that boundary does not move between two items that differ only in bytes the
+            // change never touched.
+            if crate::state::update_size_exceeded(
+                table,
+                &item,
+                &update.request_shape(before.as_ref()),
+            ) {
                 return Err(crate::scaffolded::Scaffolded::validation(
                     crate::state::ITEM_UPDATE_SIZE_EXCEEDED_MESSAGE,
                 ));

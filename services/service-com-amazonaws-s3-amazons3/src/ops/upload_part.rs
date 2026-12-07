@@ -364,11 +364,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // bucket, the request fails with the HTTP status code 403 Forbidden (access
         // denied)" — `UploadPartRequest$ExpectedBucketOwner`, judged the way every other
         // operation here judges it: this emulator serves one account.
-        if input
-            .expected_bucket_owner
-            .as_deref()
-            .is_some_and(|expected| expected != ::engine::emulator_account_id())
-        {
+        if crate::service::authorization::names_another_bucket_owner(
+            crate::service::holds_addressed_bucket(&*self.engine, &input.bucket),
+            input.expected_bucket_owner.as_deref(),
+        ) {
             return Err(crate::scaffolded::Scaffolded::unmodeled(
                 "AccessDenied",
                 403,
@@ -443,7 +442,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             store
                 .bucket(&input.bucket)
                 .and_then(|bucket| bucket.multipart_upload(&input.upload_id))
-                .map(|upload| (upload.encryption.clone(), upload.checksum_algorithm.clone()))
+                .map(|upload| {
+                    (
+                        upload.encryption.clone(),
+                        upload.checksum_algorithm.clone(),
+                        upload.version_id.clone(),
+                    )
+                })
         };
         // And the SAME-key half: a part of an upload initiated under a customer-provided key
         // must present that key, and a part of an upload initiated without one must present
@@ -453,14 +458,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // upload's own). Judged before the part is recorded, so a part under the wrong key
         // leaves the slot its number addresses exactly as it was. An upload this bucket does
         // not hold is answered by the record below, which reports that instead.
-        if let Some((recorded, _)) = &recorded_upload {
+        if let Some((recorded, _, _)) = &recorded_upload {
             if let Some(refusal) =
                 crate::state::sse_customer::part_refusal(recorded, presented_key.as_ref())
             {
                 return Err(crate::scaffolded::Scaffolded::customer_key_read(refusal));
             }
         }
-        let (encryption, initiated_algorithm) = recorded_upload.unwrap_or_default();
+        let (encryption, initiated_algorithm, reserved_version) = recorded_upload.unwrap_or_default();
         // The algorithm this part's digest is computed under: the one an individual
         // `Checksum*` member named — "if you provide an individual checksum, Amazon S3
         // ignores any provided ChecksumAlgorithm parameter"
@@ -517,26 +522,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             crate::state::PartUpload::NoSuchUpload => {
                 return Err(UploadPartErrorModeled::NoSuchUpload(NoSuchUpload {}).into());
             }
-            // The emulator's own ceilings, not AWS quotas (S3 bounds neither the number of
-            // objects nor their total size), so no AWS error code describes them: they go
-            // out through the framework's 400 `ValidationException` channel, the same
-            // channel `PutObject` answers its own byte budgets through.
-            crate::state::PartUpload::ByteBudgetReached { would_hold } => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "recording part {} would leave the bucket {:?} holding {would_hold} \
-                     bytes, past the {} bytes this emulator keeps per bucket",
-                    input.part_number,
-                    input.bucket,
-                    crate::state::MAX_OBJECT_BYTES_PER_BUCKET
-                )));
-            }
-            crate::state::PartUpload::TotalByteBudgetReached { would_hold } => {
-                return Err(crate::scaffolded::Scaffolded::validation(format!(
-                    "recording part {} would leave this emulator holding {would_hold} \
-                     bytes across every bucket, past the {} bytes it keeps in total",
-                    input.part_number,
-                    crate::state::MAX_OBJECT_BYTES_TOTAL
-                )));
+            // The store's own memory guard, which is no quota of the API: "Part size: 5 MiB
+            // to 5 GiB" is the only size rule S3 publishes about a part, this operation
+            // models no error at all, and S3 bounds what a bucket holds not at all — so the
+            // answer is the code it publishes for a request it cannot handle, worded where
+            // every write of this service words it
+            // ([`crate::service::object_write::store_full`]).
+            crate::state::PartUpload::TotalByteBudgetReached { .. } => {
+                return Err(crate::service::object_write::store_full());
             }
         }
 
@@ -576,6 +569,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             checksum_xxhash64: reported.xxhash64,
             checksum_xxhash3: reported.xxhash3,
             checksum_xxhash128: reported.xxhash128,
+            // "Version ID of the object. Returns the version ID of the object for the
+            // multipart upload, if bucket versioning is enabled"
+            // (`UploadPartOutput$VersionId`) — the id the INITIATION reserved for the object
+            // this upload completes into, read off the recorded upload so a part write
+            // reports the same id the initiation answered.
+            version_id: reserved_version,
             // Everything else this output can carry describes something no recorded part
             // has: `RequestCharged` reports a Requester Pays charge nothing here makes.
             ..UploadPartOutput::default()

@@ -16,10 +16,12 @@
 //! A FRESH engine per call, so nothing of one evaluation is reachable from the next: no
 //! global, no module instance and no value outlives the call that made it. Inside that
 //! engine the code reaches the language and the host functions of this module's own (the
-//! log, the appended error, the id mint, the DynamoDB marshalling, the relational-database
-//! statement helpers and the record of the `extensions` calls it made), and a module resolver
-//! that answers with the TWO specifiers AppSync's own resolvers import
-//! ([`crate::service::event_api::handlers::UTILS_MODULE`] and [`RDS_UTILS_MODULE`]) — so an
+//! log, the appended error, the id mint, the DynamoDB marshalling, the DynamoDB request
+//! builders, the relational-database statement helpers and the record of the `extensions`
+//! calls it made), and a module resolver
+//! that answers with the specifiers AppSync's own resolvers import
+//! ([`crate::service::event_api::handlers::UTILS_MODULE`], [`RDS_UTILS_MODULE`] and
+//! [`DYNAMODB_UTILS_MODULE`]) — so an
 //! `import` of anything
 //! else fails to resolve rather than reaching a host path. Plain QuickJS registers no
 //! filesystem, process, environment, network, host-library or thread API, and this module
@@ -82,6 +84,15 @@ use crate::state::{now_nanos, offset_of, splitmix64};
 #[path = "appsync_js/rds_module.rs"]
 mod rds_module;
 use rds_module::{RDS_HOST_FUNCTION, RDS_UTILS_MODULE, RDS_UTILS_MODULE_SOURCE};
+
+/// The `@aws-appsync/utils/dynamodb` module: the request builders a resolver over an
+/// `AMAZON_DYNAMODB` data source writes its request with, declared beside this file for the
+/// same reason.
+#[path = "appsync_js/dynamodb_module.rs"]
+mod dynamodb_module;
+use dynamodb_module::{
+    DDB_HOST_FUNCTION, DYNAMODB_UTILS_MODULE, DYNAMODB_UTILS_MODULE_SOURCE,
+};
 
 /// How long one evaluation may run before it is stopped.
 ///
@@ -146,6 +157,25 @@ pub const SET_SUBSCRIPTION_INVALIDATION_FILTER: &str = "setSubscriptionInvalidat
 /// See [`SET_SUBSCRIPTION_FILTER`].
 pub const INVALIDATE_SUBSCRIPTIONS: &str = "invalidateSubscriptions";
 
+/// The `extensions` call that "evicts an item from the AppSync server-side cache", stated by
+/// a resolver's response handler and carrying THREE arguments — the type, the field and the
+/// key-value pair the entry to remove was keyed on
+/// (`extensions.evictFromApiCache(typeName, fieldName, keyValuePair)`), recorded as the JSON
+/// list of the three. What the host does with it is the plane's own
+/// (`crate::service::graphql_api::api_cache`).
+pub const EVICT_FROM_API_CACHE: &str = "evictFromApiCache";
+
+/// The `extensions.*` calls this runtime PUBLISHES, which is what a recorded call may name:
+/// an allow-list, so a name the evaluated code invents is dropped where the record is made
+/// ([`Collected::extension`]) rather than kept on the host and handed to the plane that reads
+/// these records.
+const PUBLISHED_EXTENSION_CALLS: &[&str] = &[
+    SET_SUBSCRIPTION_FILTER,
+    SET_SUBSCRIPTION_INVALIDATION_FILTER,
+    INVALIDATE_SUBSCRIPTIONS,
+    EVICT_FROM_API_CACHE,
+];
+
 /// The `function` names a request may ask for: "The function within the code to be
 /// evaluated. If provided, the valid values are request and response"
 /// (`EvaluateCodeRequest$function`).
@@ -188,18 +218,20 @@ pub const ARGUMENTS_MEMBER: &str = "arguments";
 /// See [`ARGUMENTS_MEMBER`].
 pub const ARGUMENTS_SHORT_MEMBER: &str = "args";
 
-/// One `extensions.*` call the evaluated code made: which function it called, and the
-/// argument it called it with as the JSON text the engine rendered.
+/// One `extensions.*` call the evaluated code made: which function it called, and what it
+/// called it with as the JSON text the engine rendered.
 ///
 /// The call is RECORDED rather than acted on inside the engine: what it asks for belongs to
-/// the real-time plane, which reads the record after the run.
+/// the host that owns it — the real-time plane, or the API's own cache — which reads the
+/// record after the run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionCall {
     /// The name the module exports the called function under: one of
-    /// [`SET_SUBSCRIPTION_FILTER`], [`SET_SUBSCRIPTION_INVALIDATION_FILTER`] or
-    /// [`INVALIDATE_SUBSCRIPTIONS`].
+    /// [`SET_SUBSCRIPTION_FILTER`], [`SET_SUBSCRIPTION_INVALIDATION_FILTER`],
+    /// [`INVALIDATE_SUBSCRIPTIONS`] or [`EVICT_FROM_API_CACHE`].
     pub name: String,
-    /// The argument the call carried, as JSON text.
+    /// What the call carried, as JSON text: the one argument it took, or the LIST of them
+    /// for a call that takes several ([`EVICT_FROM_API_CACHE`]).
     pub argument: String,
 }
 
@@ -267,10 +299,35 @@ pub enum Outcome {
     /// resolved rather than reporting an error the code worded: the caller that resolves a
     /// field words that refusal itself. An error of the code's own carries `false`, whatever
     /// class it names.
+    ///
+    /// `error_class`, `thrown_at` and `reported_by_the_code` are what an UNCAUGHT exception is
+    /// rendered as a located, classified diagnostic from ([`raised_diagnostic`]).
     Raised {
         message: String,
         error_type: Option<String>,
         refused_the_field: bool,
+        /// The class the raised error carries (its `name`): the engine's own for a failure
+        /// the ENGINE raised (`TypeError`, `ReferenceError`, `RangeError`, …), `Error` for
+        /// one the code threw itself, and the `errorType` a `util.error` named. `None` for a
+        /// raised value that carries no class at all.
+        error_class: Option<String>,
+        /// Where in the SUBMITTED code the raise happened — the unit the code is compiled
+        /// under, the line and the column, as the engine named the innermost frame of the
+        /// caller's own code by ([`thrown_at`]) — or `None` where the engine named no frame
+        /// in that code.
+        thrown_at: Option<String>,
+        /// Whether the error is one the code REPORTED through the runtime's own error
+        /// helpers (`util.error`, `util.unauthorized`), which is a different thing from an
+        /// exception escaping the evaluated function: a reported error is worded by the code,
+        /// so it is reported as the code worded it.
+        reported_by_the_code: bool,
+        /// Whether the error is a HELPER of the runtime refusing the call the code made to it
+        /// — a statement builder handed an argument it does not act on
+        /// (`crate::service::graphql_api::relational_database::utilities`). The HELPER worded
+        /// that sentence, so it is neither the code's own wording nor an exception the code
+        /// failed to catch: it is reported as that sentence, stated where the code CALLED the
+        /// helper ([`refused_at`]).
+        refused_by_a_helper: bool,
     },
     /// A bound of this module stopped the run. The text says which.
     Stopped(String),
@@ -704,14 +761,7 @@ fn evaluate_in(
     // had loaded.
     if let Err(caught) = settled.finish::<()>().catch(ctx) {
         if !pending(&caught) {
-            return (
-                Outcome::Raised {
-                    message: raised_message(&caught),
-                    error_type: None,
-                    refused_the_field: false,
-                },
-                None,
-            );
+            return (raised_outcome(&caught), None);
         }
     }
     // "For APPSYNC_JS runtimes, the code defines the request and response functions"
@@ -748,16 +798,7 @@ fn evaluate_in(
         Ok(answered) => answered,
         // The invoker reports the code's own raise itself, so reaching here means the run
         // was interrupted out of it — which the latch has already recorded.
-        Err(caught) => {
-            return (
-                Outcome::Raised {
-                    message: raised_message(&caught),
-                    error_type: None,
-                    refused_the_field: false,
-                },
-                None,
-            )
-        }
+        Err(caught) => return (raised_outcome(&caught), None),
     };
     read_answer(&answered)
 }
@@ -797,6 +838,20 @@ fn read_answer(answered: &str) -> (Outcome, Option<String>) {
         }
         Some("raised" | "unreadable") => Outcome::Raised {
             message: member("message"),
+            // The class the error carries and the stack the engine built where it was
+            // raised, which is what places the raise in the code the caller submitted.
+            error_class: document
+                .get("errorClass")
+                .and_then(Json::as_str)
+                .filter(|class| !class.is_empty())
+                .map(str::to_string),
+            thrown_at: thrown_at(&member("stack")),
+            // Whether the code REPORTED this error through one of the runtime's own error
+            // helpers rather than letting an exception escape the evaluated function.
+            reported_by_the_code: document
+                .get("reportedByTheCode")
+                .and_then(Json::as_bool)
+                .unwrap_or(false),
             // The `errorType` the raise named, which the invoker reports as the error's own
             // name; a raise that named none carries no type.
             error_type: document
@@ -804,6 +859,12 @@ fn read_answer(answered: &str) -> (Outcome, Option<String>) {
                 .and_then(Json::as_str)
                 .filter(|named| !named.is_empty())
                 .map(str::to_string),
+            // Whether a HELPER of the runtime refused the call the code made to it, from the
+            // marker that refusal is raised with.
+            refused_by_a_helper: document
+                .get("helperRefusal")
+                .and_then(Json::as_bool)
+                .unwrap_or(false),
             // Whether the raise is `util.unauthorized`'s refusal of the field being resolved,
             // which the invoker reports from the marker that call raises with.
             refused_the_field: document
@@ -829,6 +890,176 @@ fn raised_message(caught: &::rquickjs::CaughtError<'_>) -> String {
             .unwrap_or_else(|| exception.to_string()),
         other => other.to_string(),
     }
+}
+
+/// What a raise the HOST caught — the module's own body raising, or the run being interrupted
+/// out of the invoker — is reported as: everything [`Outcome::Raised`] carries, read off the
+/// error object the engine handed back.
+///
+/// The invoker reads the same things off an error it catches itself ([`INVOKER_SOURCE`]), so
+/// an exception is described one way wherever it was caught.
+fn raised_outcome(caught: &::rquickjs::CaughtError<'_>) -> Outcome {
+    let property = |name: &str| match caught {
+        ::rquickjs::CaughtError::Exception(exception) => {
+            exception.get::<_, Option<String>>(name).ok().flatten()
+        }
+        _ => None,
+    };
+    let marked = |name: &str| match caught {
+        ::rquickjs::CaughtError::Exception(exception) => exception
+            .get::<_, Option<bool>>(name)
+            .ok()
+            .flatten()
+            .unwrap_or(false),
+        _ => false,
+    };
+    Outcome::Raised {
+        message: raised_message(caught),
+        error_type: None,
+        refused_the_field: marked(UNAUTHORIZED_MARKER),
+        error_class: property("name").filter(|class| !class.is_empty()),
+        thrown_at: property("stack").as_deref().and_then(thrown_at),
+        reported_by_the_code: marked(REPORTED_ERROR_MARKER) || marked(UNAUTHORIZED_MARKER),
+        refused_by_a_helper: marked(HELPER_REFUSAL_MARKER),
+    }
+}
+
+/// The marker `util.error` puts on the error it raises ([`UTILS_MODULE_SOURCE`]), which tells
+/// an error the code REPORTED through the runtime's own helper apart from an exception that
+/// escaped the evaluated function.
+const REPORTED_ERROR_MARKER: &str = "__appsyncReportedError";
+/// The marker `util.unauthorized` puts on the error it raises, which is reported the same way
+/// (it is the other helper the code reports an error through) and which also tells that
+/// REFUSAL of the field apart from an error the code worded under the same class.
+const UNAUTHORIZED_MARKER: &str = "__appsyncUnauthorized";
+/// And the marker a HELPER of the runtime puts on the refusal of a call the code made to it
+/// (`crate::ops::evaluate_code::appsync_js::rds_module`), which tells that refusal — worded by
+/// the helper, about the argument the code handed it — apart from both of the above.
+const HELPER_REFUSAL_MARKER: &str = "__appsyncHelperRefusal";
+
+/// Where in the submitted code a raise happened, for the `stack` the engine built at it:
+/// the unit the code is compiled under with the line and the column of the innermost frame
+/// that sits IN that code, or `None` for a stack naming no frame of it.
+fn thrown_at(stack: &str) -> Option<String> {
+    let (line, column) = innermost_frame(stack)?;
+    Some(format!("{CODE_UNIT}:{line}:{column}"))
+}
+
+/// Where a refusal a HELPER of the runtime answered is reported: the call the CODE made,
+/// stated the way [`thrown_at`] states a position.
+///
+/// The frame the engine named is the one the caller's own code was running, and the call IT
+/// made is the OUTERMOST call of that code containing the named position: every call written
+/// inside that one has already returned, so the refusal unwound out of the outer one.
+/// `thrown_at` is the position as this module stated it and `sites` where each call of the
+/// code sits, as the compile read them ([`CallSite`]); a position no call of the code contains
+/// is reported as it stands.
+#[must_use]
+pub fn refused_at(thrown_at: &str, code: &str, sites: &[CallSite]) -> String {
+    let Some((line, column)) = innermost_frame(thrown_at) else {
+        return thrown_at.to_string();
+    };
+    let (line, column) = offset_of(code, line, column)
+        .and_then(|named| {
+            sites
+                .iter()
+                .filter(|site| site.stretch.contains(&named))
+                .max_by_key(|site| site.stretch.len())
+        })
+        .map_or((line, column), |site| (site.line, site.column));
+    format!("{CODE_UNIT}:{line}:{column}")
+}
+
+/// How an exception that ended a run READS as one diagnostic.
+///
+/// An exception that ESCAPED the evaluated function is reported the way the runtime renders an
+/// uncaught one: where it was raised in the submitted code, the literal [`UNCAUGHT`], the class
+/// the error carries, and then the error's own message — so a caller is told WHERE in its code
+/// the run stopped and WHICH kind of failure stopped it, neither of which the message alone
+/// says. A part the engine did not name is left out: an error carrying no class contributes no
+/// class, and a stack naming no frame of the caller's code no position.
+///
+/// An error the code REPORTED through the runtime's own helpers (`util.error`,
+/// `util.unauthorized`) is not an uncaught exception: the code worded that error itself, so it
+/// is reported as worded.
+pub fn raised_diagnostic(
+    message: &str,
+    error_class: Option<&str>,
+    thrown_at: Option<&str>,
+    reported_by_the_code: bool,
+    code: &str,
+) -> String {
+    if reported_by_the_code {
+        return message.to_string();
+    }
+    let worded = runtime_worded(message, code, error_class);
+    let classified = match (
+        error_class.map(str::trim).filter(|class| !class.is_empty()),
+        worded.is_empty(),
+    ) {
+        (Some(class), false) => format!("{UNCAUGHT} {class}: {worded}"),
+        (Some(class), true) => format!("{UNCAUGHT} {class}"),
+        (None, false) => format!("{UNCAUGHT} {worded}"),
+        (None, true) => UNCAUGHT.to_string(),
+    };
+    match thrown_at {
+        Some(at) => format!("{at}: {classified}"),
+        None => classified,
+    }
+}
+
+/// The literal an uncaught exception is classified by, which is how a JavaScript runtime
+/// renders one that no `catch` of the evaluated code took.
+const UNCAUGHT: &str = "Uncaught";
+
+/// The class the base `Error` constructor carries, which is the class a throw of the CODE's own
+/// carries unless it named another: the engine words none of its own diagnostics under it.
+const CODE_THROWN_CLASS: &str = "Error";
+
+/// One diagnostic, in the wording the runtime reports it in.
+///
+/// Only text the ENGINE worded is re-worded, and only where it is the engine's own word. A
+/// message the CODE worded is reported exactly as the code worded it, which two things tell it
+/// apart: it travels under the base class a throw of the code's own carries
+/// ([`CODE_THROWN_CLASS`]) or under no class at all, the engine wording each of its own
+/// diagnostics under one of its own classes; and a diagnostic that opens with a NAME the
+/// submitted code spells (the identifier a `ReferenceError` names) opens with a value of the
+/// diagnostic rather than with its wording. What is left is the engine's own sentence, which
+/// the engine embedded in this process opens in lower case where a runtime words it as a
+/// sentence: that one is raised to its opening capital.
+fn runtime_worded(message: &str, code: &str, error_class: Option<&str>) -> String {
+    if error_class.is_none_or(|class| class.trim() == CODE_THROWN_CLASS) {
+        return message.to_string();
+    }
+    let opening: String = message.chars().take_while(|read| in_name(*read)).collect();
+    if opening.is_empty() || names(code, &opening) {
+        return message.to_string();
+    }
+    let mut read = message.chars();
+    match read.next() {
+        Some(first) if first.is_lowercase() => {
+            first.to_uppercase().collect::<String>() + read.as_str()
+        }
+        _ => message.to_string(),
+    }
+}
+
+/// Whether `code` spells `name` as a name of its own rather than as part of a longer one.
+fn names(code: &str, name: &str) -> bool {
+    code.match_indices(name).any(|(at, _)| {
+        let before = code[..at].chars().next_back().is_none_or(|read| !in_name(read));
+        let after = code[at + name.len()..]
+            .chars()
+            .next()
+            .is_none_or(|read| !in_name(read));
+        before && after
+    })
+}
+
+/// Whether `read` is a character a JavaScript name is spelled with, which is what tells one
+/// name apart from the text around it.
+fn in_name(read: char) -> bool {
+    read.is_alphanumeric() || read == '_' || read == '$'
 }
 
 /// Whether `caught` is the engine saying the promise has not settled, which is not a
@@ -912,14 +1143,28 @@ impl Collected {
         };
         if line.len() > MAX_LOG_ENTRY_BYTES {
             line.truncate(boundary_at_or_below(&line, MAX_LOG_ENTRY_BYTES));
+            // Shortening a line does not give back what the over-long one ALLOCATED, so a
+            // kept line would still occupy the whole of what the run wrote. The ceiling is a
+            // bound on the host's memory, not only on what a line reads as, so the capacity
+            // is released here: the run holds the bounded line and nothing more.
+            line.shrink_to_fit();
         }
         self.logs.push(line);
     }
 
-    /// Record one `extensions.*` call, under the count and length ceilings. A call whose
-    /// argument is not a JSON document is dropped rather than recorded as one.
+    /// Record one `extensions.*` call, under the count and length ceilings. A call naming a
+    /// function this runtime publishes none of, and one whose argument is not a JSON document,
+    /// is dropped rather than recorded as one.
+    ///
+    /// The NAME is held to an allow-list ([`PUBLISHED_EXTENSION_CALLS`]) rather than to a
+    /// length: the host function behind `extensions` is a global the evaluated code can reach
+    /// itself, so a name is as long as that code chooses and means nothing to the planes that
+    /// read these records (`crate::service::graphql_api`). One this runtime publishes no
+    /// function under is therefore not kept at all — which bounds the host's memory the way
+    /// the ceilings beside it do, and keeps an invented name from reaching those planes.
     fn extension(&mut self, name: &str, argument: &str) {
         if self.extensions.len() >= MAX_EXTENSION_CALLS
+            || !PUBLISHED_EXTENSION_CALLS.contains(&name)
             || argument.len() > MAX_ANSWER_BYTES
             || ::serde_json::from_str::<Json>(argument).is_err()
         {
@@ -1018,7 +1263,11 @@ fn read_position(stated: &str) -> Option<i32> {
 }
 
 /// The largest byte index at or below `limit` that `text` can be cut at.
-fn boundary_at_or_below(text: &str, limit: usize) -> usize {
+///
+/// Reached by the VELOCITY half of this sandbox too
+/// (`crate::service::graphql_api::mapping_template`), which holds a log line to the same
+/// ceiling: one service cuts one over-long line one way.
+pub(crate) fn boundary_at_or_below(text: &str, limit: usize) -> usize {
     text.char_indices()
         .map(|(index, _)| index)
         .take_while(|index| *index <= limit)
@@ -1088,8 +1337,37 @@ fn install_host(
         .set(RDS_HOST_FUNCTION, Func::from(rds_helper))
         .map_err(|error| {
             format!("the sandbox relational database helpers could not be installed: {error}")
+        })?;
+    globals
+        .set(DDB_HOST_FUNCTION, Func::from(ddb_helper))
+        .map_err(|error| {
+            format!("the sandbox DynamoDB request builders could not be installed: {error}")
         })
 }
+
+/// What one call of a `@aws-appsync/utils/dynamodb` helper came to, as the JSON document the
+/// sandbox reads back: `value` for the request object it built, or `error` for the fault it
+/// states.
+///
+/// The builders themselves are the service's ONE reading of them
+/// (`crate::service::graphql_api::dynamodb::helpers`), so the request a resolver has built for
+/// it and the request another writes out by hand are read by one place. Nothing of the host is
+/// reachable through it: it is a pure transformation of the payload the call was made with.
+fn ddb_helper(helper: String, arguments: String) -> String {
+    use crate::service::graphql_api::dynamodb::helpers;
+
+    let args: Vec<::serde_json::Value> =
+        ::serde_json::from_str(&arguments).unwrap_or_default();
+    let answered = match helpers::call(&helper, &args) {
+        Ok(Some(value)) => ::serde_json::json!({"value": value}),
+        Ok(None) => ::serde_json::json!({"error": format!("{NO_SUCH_DDB_HELPER}{helper}")}),
+        Err(fault) => ::serde_json::json!({"error": fault}),
+    };
+    answered.to_string()
+}
+
+/// How a call naming a DynamoDB request builder this runtime does not publish is stated.
+const NO_SUCH_DDB_HELPER: &str = "No such helper: ";
 
 /// What one call of a `@aws-appsync/utils/rds` helper came to, as the JSON document the
 /// sandbox reads back: `value` for what the helper answered, or `error` for the fault it
@@ -1259,6 +1537,60 @@ const INVOKER_SOURCE: &str = r#"
             return false;
         }
     };
+    // The class the error carries, which is what CLASSIFIES a failure: the engine's own name
+    // for one it raised itself, `Error` for one the code threw, and the `errorType` a
+    // `util.error` named. Reported whatever it is, `Error` included, because an uncaught
+    // exception is rendered under its class (`raised_diagnostic`).
+    const classOf = function (error) {
+        try {
+            if (error === null || typeof error !== "object") {
+                return null;
+            }
+            const name = error.name;
+            if (name === undefined || name === null) {
+                return null;
+            }
+            const text = toText(name);
+            return text.length === 0 ? null : text;
+        } catch (ignored) {
+            return null;
+        }
+    };
+    // The stack the engine built WHERE the error was raised, which is what places the raise
+    // in the code the caller submitted.
+    const raisedAt = function (error) {
+        try {
+            if (error === null || typeof error !== "object") {
+                return "";
+            }
+            const stack = error.stack;
+            return stack === undefined || stack === null ? "" : toText(stack);
+        } catch (ignored) {
+            return "";
+        }
+    };
+    // The markers the runtime's own error helpers raise with, which tell an error the code
+    // REPORTED through one of them apart from an exception that escaped the evaluated
+    // function.
+    const reportedByTheCode = function (error) {
+        try {
+            return error !== null && typeof error === "object"
+                && (error.__appsyncReportedError === true
+                    || error.__appsyncUnauthorized === true);
+        } catch (ignored) {
+            return false;
+        }
+    };
+    // And the marker a HELPER of the runtime refuses the call the code made to it with, which
+    // is neither of those: the helper worded that sentence about the argument it was handed.
+    const helperRefusal = function (error) {
+        try {
+            return error !== null && typeof error === "object"
+                && error.__appsyncHelperRefusal === true;
+        } catch (ignored) {
+            return false;
+        }
+    };
     const stashed = function (context) {
         try {
             if (context === null || typeof context !== "object") {
@@ -1289,6 +1621,10 @@ const INVOKER_SOURCE: &str = r#"
                 outcome: "raised",
                 message: described(error),
                 errorType: typed(error),
+                errorClass: classOf(error),
+                stack: raisedAt(error),
+                reportedByTheCode: reportedByTheCode(error),
+                helperRefusal: helperRefusal(error),
                 refusedTheField: refusedTheField(error),
                 stash: stashed(context),
             });
@@ -1304,6 +1640,10 @@ const INVOKER_SOURCE: &str = r#"
                 outcome: "unreadable",
                 message: described(error),
                 errorType: typed(error),
+                errorClass: classOf(error),
+                stack: raisedAt(error),
+                reportedByTheCode: reportedByTheCode(error),
+                helperRefusal: helperRefusal(error),
                 refusedTheField: refusedTheField(error),
                 stash: stashed(context),
             });
@@ -1379,6 +1719,10 @@ const raise = function (message, errorType, data, errorInfo) {
     }
     error.data = described.data;
     error.errorInfo = described.errorInfo;
+    // The marker that tells an error the code REPORTED through this helper apart from an
+    // exception that escaped the evaluated function: this one is worded by the code, so it is
+    // reported as worded rather than as an uncaught failure of the run.
+    error.__appsyncReportedError = true;
     throw error;
 };
 // Each `util.dynamodb` helper is the host's own marshalling of the value it is handed, so
@@ -1463,10 +1807,20 @@ const extensionCall = function (name) {
         hostExtension(name, JSON.stringify(argument === undefined ? null : argument));
     };
 };
+// The eviction a response handler raises over the API's server-side cache names the entry to
+// remove with three arguments rather than one, so the whole list is what the host is handed.
+const evictFromApiCache = function (typeName, fieldName, keyValuePair) {
+    hostExtension("evictFromApiCache", JSON.stringify([
+        typeName === undefined ? null : typeName,
+        fieldName === undefined ? null : fieldName,
+        keyValuePair === undefined ? null : keyValuePair,
+    ]));
+};
 export const extensions = {
     setSubscriptionFilter: extensionCall("setSubscriptionFilter"),
     setSubscriptionInvalidationFilter: extensionCall("setSubscriptionInvalidationFilter"),
     invalidateSubscriptions: extensionCall("invalidateSubscriptions"),
+    evictFromApiCache: evictFromApiCache,
 };
 export default { util, runtime, extensions };
 "#;
@@ -1606,7 +1960,7 @@ impl Resolver for UtilsResolver {
 
 /// The modules this runtime provides, each by the specifier an `import` names it with, and
 /// the source each is declared from ([`UtilsLoader`]).
-const PROVIDED_MODULES: &[&str] = &[UTILS_MODULE, RDS_UTILS_MODULE];
+const PROVIDED_MODULES: &[&str] = &[UTILS_MODULE, RDS_UTILS_MODULE, DYNAMODB_UTILS_MODULE];
 
 /// How a provided module is loaded: from the source this crate carries for it. No path is
 /// opened for either.
@@ -1624,6 +1978,8 @@ impl Loader for UtilsLoader {
             UTILS_MODULE_SOURCE
         } else if path == RDS_UTILS_MODULE {
             RDS_UTILS_MODULE_SOURCE
+        } else if path == DYNAMODB_UTILS_MODULE {
+            DYNAMODB_UTILS_MODULE_SOURCE
         } else {
             return Err(::rquickjs::Error::new_loading(path.to_string()));
         };

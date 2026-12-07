@@ -23,12 +23,22 @@ pub const WORKFLOW_RUN_STATUS_COMPLETED: &str = "COMPLETED";
 /// which is a completed run with failed actions. See [`WORKFLOW_RUN_STATUS_RUNNING`].
 pub const WORKFLOW_RUN_STATUS_ERROR: &str = "ERROR";
 
+/// The `WorkflowRunStatus` of a run a stop has been asked for and whose execution is being
+/// brought to an end: the run is no longer running and has not finished either, so it still
+/// owes the status it comes to rest in ([`WORKFLOW_RUN_STATUS_STOPPED`]). See
+/// [`WORKFLOW_RUN_STATUS_RUNNING`].
+pub const WORKFLOW_RUN_STATUS_STOPPING: &str = "STOPPING";
+
+/// The `WorkflowRunStatus` a run whose execution a stop ended comes to rest in. See
+/// [`WORKFLOW_RUN_STATUS_RUNNING`].
+pub const WORKFLOW_RUN_STATUS_STOPPED: &str = "STOPPED";
+
 /// The `WorkflowRunStatus` values a run never moves out of again: of the modelled enum
 /// quoted on [`WORKFLOW_RUN_STATUS_RUNNING`], the ones that name a finished run. The other
 /// two (`RUNNING`, `STOPPING`) each still owe a further status.
 pub const TERMINAL_WORKFLOW_RUN_STATUSES: [&str; 3] = [
     WORKFLOW_RUN_STATUS_COMPLETED,
-    "STOPPED",
+    WORKFLOW_RUN_STATUS_STOPPED,
     WORKFLOW_RUN_STATUS_ERROR,
 ];
 
@@ -236,6 +246,42 @@ impl WorkflowRunEntry {
     /// Whether this run has finished, by [`TERMINAL_WORKFLOW_RUN_STATUSES`].
     pub fn is_terminal(&self) -> bool {
         TERMINAL_WORKFLOW_RUN_STATUSES.contains(&self.status.as_str())
+    }
+
+    /// Whether this run is EXECUTING: the one status in which there is an execution of the
+    /// workflow left to stop ([`WORKFLOW_RUN_STATUS_RUNNING`]).
+    pub fn is_running(&self) -> bool {
+        self.status == WORKFLOW_RUN_STATUS_RUNNING
+    }
+
+    /// Whether a stop has already been asked for this run and it has not come to rest yet
+    /// ([`WORKFLOW_RUN_STATUS_STOPPING`]).
+    pub fn is_stopping(&self) -> bool {
+        self.status == WORKFLOW_RUN_STATUS_STOPPING
+    }
+
+    /// Whether a stop ALREADY ended this run's execution, or is ending it: the two statuses a
+    /// stop puts a run in ([`WORKFLOW_RUN_STATUS_STOPPING`],
+    /// [`WORKFLOW_RUN_STATUS_STOPPED`]) — which is how a run whose execution a stop ended is
+    /// told from one that finished on its own.
+    pub fn was_stopped(&self) -> bool {
+        self.is_stopping() || self.status == WORKFLOW_RUN_STATUS_STOPPED
+    }
+
+    /// End this run's execution: it enters [`WORKFLOW_RUN_STATUS_STOPPING`] and the clock owes
+    /// it its way to [`WORKFLOW_RUN_STATUS_STOPPED`] one span on
+    /// ([`WORKFLOW_RUN_SETTLES_AFTER`]), so a caller reading straight after the stop still
+    /// observes the run being brought to an end.
+    ///
+    /// The run is a COMPOSITE of the work it initiated, so the stop it comes to rest from is
+    /// held until the runs its actions began have come to rest too — the same rule every other
+    /// status of a run follows
+    /// ([`ComAmazonawsGlueAwsglueState::settle_due_workflow_runs`]). Nothing of what the run
+    /// already did is rewritten: its actions and their outcomes are what they were.
+    pub fn stop(&mut self, now: SystemTime) {
+        self.status = WORKFLOW_RUN_STATUS_STOPPING.to_string();
+        self.settles_at = Some(now.checked_add(WORKFLOW_RUN_SETTLES_AFTER).unwrap_or(now));
+        self.settles_to = WORKFLOW_RUN_STATUS_STOPPED.to_string();
     }
 
     /// How many properties this run would hold once `incoming` had been written over what
@@ -520,7 +566,9 @@ pub fn new_data_quality_rule_recommendation_run_id() -> String {
     )
 }
 
-/// What every data quality rule recommendation run id begins with.
+/// What every data quality run id begins with — a rule recommendation run's
+/// ([`new_data_quality_rule_recommendation_run_id`]) and a ruleset evaluation run's
+/// ([`new_data_quality_ruleset_evaluation_run_id`]) alike.
 ///
 /// RECORDED grammar: the service states the requirement itself
 /// ([`crate::state::messages::invalid_data_quality_run_id`]), so the ids this store MINTS
@@ -528,7 +576,7 @@ pub fn new_data_quality_rule_recommendation_run_id() -> String {
 /// halves, so a minted id can never be one the reads reject.
 pub const DATA_QUALITY_RUN_ID_PREFIX: &str = "dqrun-";
 
-/// Whether `run_id` has the grammar a data quality rule recommendation run id has
+/// Whether `run_id` has the grammar a data quality run id has — either kind of run
 /// ([`DATA_QUALITY_RUN_ID_PREFIX`]).
 ///
 /// The one question the reads ask before they look anything up: an id outside the grammar
@@ -888,23 +936,25 @@ pub(super) static MINTED_DATA_QUALITY_RULESET_EVALUATION_RUN_IDS: AtomicU64 = At
 /// A fresh `RunId`: the id the service assigns a data quality ruleset evaluation run when it
 /// starts.
 ///
-/// 32 lowercase hexadecimal characters, i.e. 128 bits, which is inside `HashString`'s
-/// `length 1..255`, drawn from the same [`mint_hex_id`] source a recommendation run's id is
-/// ([`new_data_quality_rule_recommendation_run_id`]). It carries no
-/// [`DATA_QUALITY_RUN_ID_PREFIX`]: the grammar is stated by the operations that address a
-/// RECOMMENDATION run, which are the ones a recording shows stating it, so nothing refuses
-/// an evaluation run id for the want of it. An evaluation-run recording that shows the same
-/// grammar is what would move this id onto that prefix and put the check on the operations
-/// that read one.
+/// [`DATA_QUALITY_RUN_ID_PREFIX`] followed by 32 lowercase hexadecimal characters, i.e. 128
+/// bits, which is inside `HashString`'s `length 1..255`, drawn from the same [`mint_hex_id`]
+/// source a recommendation run's id is
+/// ([`new_data_quality_rule_recommendation_run_id`]). An evaluation run is one of this
+/// service's DATA QUALITY RUNS, so it is addressed by an id of that one grammar
+/// ([`is_data_quality_run_id`]) — one prefix, read by both mints and by every read, so a
+/// minted id can never be one the reads reject.
 ///
 /// It is stored on the run, so every later read of that run reports the same id.
 ///
 /// This names a RESOURCE, not a credential: a credential would come from the credential
 /// store, never from here.
 pub fn new_data_quality_ruleset_evaluation_run_id() -> String {
-    mint_hex_id(
-        &MINTED_DATA_QUALITY_RULESET_EVALUATION_RUN_IDS,
-        DATA_QUALITY_RUN_ID_WORDS,
+    format!(
+        "{DATA_QUALITY_RUN_ID_PREFIX}{}",
+        mint_hex_id(
+            &MINTED_DATA_QUALITY_RULESET_EVALUATION_RUN_IDS,
+            DATA_QUALITY_RUN_ID_WORDS,
+        )
     )
 }
 
@@ -1069,10 +1119,66 @@ impl DataQualityRulesetEvaluationRunEntry {
         self.settles_at.is_some_and(|due| due <= now)
     }
 
+    /// Whether this run has finished, by [`TERMINAL_DATA_QUALITY_RUN_STATES`].
+    pub fn is_terminal(&self) -> bool {
+        TERMINAL_DATA_QUALITY_RUN_STATES.contains(&self.status.as_str())
+    }
+
+    /// Whether a cancel has asked this run to stop, so what it settles into is that stop
+    /// rather than anything its data sources hold.
+    pub fn is_stopping(&self) -> bool {
+        self.status == DATA_QUALITY_RUN_STATE_STOPPING
+    }
+
     /// How long the run consumed resources, in whole seconds: `ExecutionTime`, "the amount
     /// of time (in seconds) that the run consumed resources".
     pub fn execution_time_seconds(&self) -> i32 {
         data_quality_run_execution_time_seconds(self.started_on, self.completed_on)
+    }
+
+    /// Ask this run to stop, as `CancelDataQualityRulesetEvaluationRun` does, and answer
+    /// whether it was still in flight.
+    ///
+    /// A run in flight moves into [`DATA_QUALITY_RUN_STATE_STOPPING`] and the clock owes it
+    /// [`DATA_QUALITY_RUN_STATE_STOPPED`] one span later
+    /// ([`DATA_QUALITY_RULESET_EVALUATION_RUN_SETTLES_AFTER`]), so the stop is observable
+    /// while it drains — exactly as a rule recommendation run's cancel moves that run
+    /// ([`DataQualityRuleRecommendationRunEntry::cancel`]). A run that has already reached a
+    /// terminal status is left exactly as it is.
+    pub fn cancel(&mut self, now: SystemTime) -> bool {
+        if self.is_terminal() {
+            return false;
+        }
+        self.status = DATA_QUALITY_RUN_STATE_STOPPING.to_string();
+        self.last_modified_on = now;
+        self.settles_at = Some(
+            now.checked_add(DATA_QUALITY_RULESET_EVALUATION_RUN_SETTLES_AFTER)
+                .unwrap_or(now),
+        );
+        true
+    }
+
+    /// Settle a run a cancel asked to stop, once the stop the clock owed it is due: it
+    /// finishes [`DATA_QUALITY_RUN_STATE_STOPPED`], having evaluated nothing further, so its
+    /// data sources are never consulted and it publishes no result at all.
+    pub fn settle_stop_if_due(&mut self, now: SystemTime) {
+        if !self.is_due(now) || self.close_at_due_instant().is_none() {
+            return;
+        }
+        self.status = DATA_QUALITY_RUN_STATE_STOPPED.to_string();
+    }
+
+    /// Close this run at the DUE instant the clock set for it, and answer that instant;
+    /// `None` when the clock owed it nothing, in which case nothing is written.
+    ///
+    /// The instants recorded are that DUE instant rather than the instant somebody read the
+    /// run, so two reads of a settled run report the same run.
+    fn close_at_due_instant(&mut self) -> Option<SystemTime> {
+        let due = self.settles_at?;
+        self.settles_at = None;
+        self.completed_on = Some(due);
+        self.last_modified_on = due;
+        Some(due)
     }
 
     /// Whether this run satisfies every criterion `filter` names.
@@ -1192,15 +1298,14 @@ impl DataQualityRulesetEvaluationRunEntry {
     /// evaluated nothing ([`DataQualityEvaluationOutcome::Failed`]), carrying that reason.
     ///
     /// The instants recorded are the DUE instant rather than the instant somebody read the
-    /// run, so two reads of a settled run report the same run.
+    /// run, so two reads of a settled run report the same run. A run a cancel asked to stop
+    /// settles through [`Self::settle_stop_if_due`] instead, which consults no data source
+    /// and publishes no result.
     #[must_use]
     pub fn settle(&mut self, miss: Option<String>) -> Vec<DataQualityResultEntry> {
-        let Some(due) = self.settles_at else {
+        let Some(due) = self.close_at_due_instant() else {
             return Vec::new();
         };
-        self.settles_at = None;
-        self.completed_on = Some(due);
-        self.last_modified_on = due;
         // A data source the catalog no longer holds is reported ahead of what the evaluation
         // answered: the run covers a table that is not there any more.
         let failure = miss.or_else(|| match &self.evaluation {

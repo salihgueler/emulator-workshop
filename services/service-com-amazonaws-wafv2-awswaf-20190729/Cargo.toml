@@ -29,6 +29,12 @@ hex = { workspace = true }
 # crate rather than a hand-written matcher: its automaton does not backtrack, so a
 # caller-stored pattern cannot blow up the time one request's evaluation takes.
 regex = "1.13"
+# The AST of a caller-supplied expression, for the ONE construct that has to be read
+# off the written form rather than off whether the matcher compiles it: a possessive
+# quantifier, which the matcher above reads as an ordinary nested repetition
+# (`state::patterns`). The parser the matcher itself parses with, so one expression has
+# one reading.
+regex-syntax = "0.8"
 # CIDR containment for an `IPSet`'s `Addresses`, the same version the sibling
 # elasticloadbalancingv2/ses services declare it at: one parse of a CIDR range and one
 # definition of which addresses it holds.
@@ -46,6 +52,11 @@ base64 = "0.22"
 # and the allocating interface, so the crate pulls in no random-number backend of its
 # own — the key and the nonce come from this crate's own entropy source.
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+# Which names are PUBLIC SUFFIXES, for the token domains a key and a web ACL accept
+# ("public suffixes aren't allowed", `CreateAPIKey$TokenDomains`): the maintained
+# Public Suffix List, the same crate the sibling route53domains service reads a
+# registrable name with, rather than a hand-written table of suffixes.
+psl = "2"
 # The `HTML_ENTITY_DECODE` text transformation: the maintained decoder for HTML character
 # references, so a named, decimal or hexadecimal reference is decoded the way a browser
 # decodes it rather than by a hand-written table.
@@ -85,6 +96,31 @@ aws-sdk-s3 = { version = "1", default-features = false }
 # record is handed to when the destination names a delivery stream, pinned at the version
 # every other service that delivers into a stream (cognito-idp, logs, cloudwatch) declares.
 aws-sdk-firehose = { version = "=1.126.0", default-features = false }
+# `service::protected_resources`: WAF puts a web ACL in front of a resource it can
+# RETRIEVE, and each kind of protected resource is retrieved from the service that owns
+# it ("WAF couldn't retrieve a resource that you specified for this operation",
+# `WAFUnavailableEntityException`) — over the emulator's own in-process transport, so
+# these are the generated CLIENTS of those services and not their emulated crates,
+# which is also why no dependency cycle is formed with the services that ask this one
+# for a decision. One per resource form `AssociateWebACLRequest$ResourceArn` documents.
+# Only the generated client is needed: the emulator supplies the transport, so the SDK's
+# own HTTPS stack is left out.
+aws-sdk-elasticloadbalancingv2 = { version = "1", default-features = false }
+aws-sdk-apigateway = { version = "1", default-features = false }
+aws-sdk-appsync = { version = "1", default-features = false }
+aws-sdk-cognitoidentityprovider = { version = "1", default-features = false }
+aws-sdk-apprunner = { version = "1", default-features = false }
+aws-sdk-ec2 = { version = "1", default-features = false }
+aws-sdk-amplify = { version = "1", default-features = false }
+aws-sdk-bedrockagentcorecontrol = { version = "1", default-features = false }
+# `service::cloudfront_distributions`: a CloudFront distribution names the web ACL in front
+# of it in its OWN configuration, not through `AssociateWebACL` ("for Amazon CloudFront
+# distributions, use the CloudFront call ListDistributionsByWebACLId" — `DeleteWebACL`'s own
+# documentation), so the distributions a web ACL still protects are read with that call, over
+# the same in-process transport the protected-resource reads above take. The generated
+# CLIENT, not CloudFront's emulated crate, which is also why no dependency cycle is formed
+# with the service that asks this one for a decision.
+aws-sdk-cloudfront = { version = "1", default-features = false }
 
 [build-dependencies]
 emulator-core-build-support = { workspace = true }

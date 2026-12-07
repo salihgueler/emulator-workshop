@@ -106,12 +106,16 @@
 #[allow(unused_imports)]
 use super::types::*;
 
+use crate::state::geo_location::{self, Location};
+use crate::state::vpc_association_authority::caller_arn;
 use crate::state::{
-    alias_target_zone_problem, canonical_dns_name, dns_name_fault, dns_name_fault_clause,
+    alias_target_not_found, alias_target_served_by, alias_target_zone_problem, canonical_dns_name,
+    change_history,
+    change_ledger, dns_name_address, dns_name_fault, dns_name_fault_clause, dns_name_fault_subject,
     dns_sort_key, name_is_in_zone, name_not_permitted_in_zone_message, no_such_health_check,
     no_such_hosted_zone, normalize_zone_id, record_set_already_exists_message, record_set_label,
-    reported_target_dns_name, zone_record_set_limit_message, DnsNameKey, RecordKey,
-    MAX_CHANGES_PER_BATCH, MAX_RECORD_SETS_PER_ZONE, MAX_REPORTED_CHANGE_PROBLEMS,
+    record_set_protection, reported_target_dns_name, zone_record_set_limit_message, DnsNameKey,
+    RecordKey, MAX_CHANGES_PER_BATCH, MAX_RECORD_SETS_PER_ZONE, MAX_REPORTED_CHANGE_PROBLEMS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -126,6 +130,78 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 const CHANGE_ACTION_CREATE: &str = "CREATE";
 const CHANGE_ACTION_DELETE: &str = "DELETE";
 const CHANGE_ACTION_UPSERT: &str = "UPSERT";
+
+/// The most `ResourceRecord` elements one change batch may carry.
+///
+/// Route 53's documented limit on this request: "A request cannot contain more
+/// than 1,000 `ResourceRecord` elements. When the value of the `Action` element
+/// is `UPSERT`, each `ResourceRecord` element is counted twice." The budget is
+/// therefore spent by the record DATA a batch carries rather than by its number
+/// of changes ([`MAX_CHANGES_PER_BATCH`]), and an `UPSERT` spends twice as much
+/// of it as the same elements under another action
+/// ([`UPSERT_ELEMENT_WEIGHT`]).
+const MAX_RECORD_ELEMENTS_PER_BATCH: usize = 1_000;
+
+/// What one `ResourceRecord` element of an `UPSERT` counts for against
+/// [`MAX_RECORD_ELEMENTS_PER_BATCH`], from the same documented sentence: an
+/// `UPSERT` both removes what is there and writes what the change carries, so
+/// each of its elements is counted twice.
+const UPSERT_ELEMENT_WEIGHT: usize = 2;
+
+/// The most record data values one record set may carry.
+///
+/// Route 53's documented per-record-set maximum ("Records: 400 per record set"):
+/// one name and type are answered from one record set, so the data that record
+/// set carries is what this bounds.
+const MAX_RECORDS_PER_RRSET: usize = 400;
+
+/// The most octets one character string may carry.
+///
+/// A `TXT` (and the `SPF` type it replaced) carries DNS character strings, and a
+/// character string is a length octet followed by at most 255 octets of data —
+/// the wire format cannot carry a longer one, which is why Route 53 refuses it
+/// rather than storing a value it could not serve.
+const MAX_CHARACTER_STRING_OCTETS: usize = 255;
+
+/// The widest value a 16-bit record data field may carry.
+///
+/// The preference of an `MX` record is a 16-bit unsigned field of the DNS wire
+/// format, so a value above this names no preference the record could be served
+/// with.
+const MAX_SIXTEEN_BIT_FIELD: u32 = 65_535;
+
+/// The record types whose data is a COMPOUND of fixed fields, with how many
+/// fields the type's syntax carries and the fault a value with another number
+/// of them is reported as.
+///
+/// Every record type fixes the syntax of the data it carries (`Type`'s own
+/// documentation points at *Supported DNS Resource Record Types* for it), and
+/// for these two that syntax is a fixed number of whitespace-separated fields:
+/// an `MX` is a preference and a mail exchange, an `SRV` is a priority, a
+/// weight, a port and a target. A value with another number of fields is no
+/// record data of its type at all, and the service names that fault by the
+/// field count the type expects.
+const COMPOUND_RECORD_FIELDS: &[(&str, usize, &str)] = &[
+    (
+        "MX",
+        2,
+        "MXRRDATANotTwoFields (MX record doesn't have 2 fields)",
+    ),
+    (
+        "SRV",
+        4,
+        "SRVRRDATANotFourFields (SRV record doesn't have 4 fields)",
+    ),
+];
+
+/// The record types one name is answered from exactly ONE record of.
+///
+/// A `CNAME` says that its name IS another name, and a name has one canonical
+/// name, so a `CNAME` record set carries one record; a zone has one authority,
+/// so its `SOA` record set carries one as well. Either type with several
+/// records could not be answered: there would be no rule to choose between
+/// them.
+const SINGLE_RECORD_TYPES: &[&str] = &["CNAME", "SOA"];
 
 /// An `InvalidChangeBatch` naming one problem per refused change.
 ///
@@ -254,21 +330,20 @@ fn group_members<'a, V>(
         .take_while(move |(key, _)| key.name_sort_key == name_sort_key && key.rr_type == rr_type)
 }
 
-/// The record sets at one (name, type) in the state the batch would LEAVE:
-/// those `stored` ones the overlay does not touch, plus those the overlay
-/// WRITES. Bounded by the group, since both walks are [`group_members`] ranges.
+/// The record sets at one (name, type) in the state the batch would LEAVE, as
+/// `(key, record set)` pairs: those `stored` ones the overlay does not touch,
+/// plus those the overlay WRITES. Bounded by the group, since both walks are
+/// [`group_members`] ranges.
 fn surviving_group<'a>(
     stored: &'a BTreeMap<RecordKey, ResourceRecordSet>,
     staged: &'a BTreeMap<RecordKey, Option<ResourceRecordSet>>,
     of: &RecordKey,
-) -> impl Iterator<Item = &'a RecordKey> + 'a {
+) -> impl Iterator<Item = (&'a RecordKey, &'a ResourceRecordSet)> + 'a {
     group_members(stored, of)
         .filter(move |(member, _)| !staged.contains_key(*member))
-        .map(|(member, _)| member)
         .chain(
             group_members(staged, of)
-                .filter(|(_, pending)| pending.is_some())
-                .map(|(member, _)| member),
+                .filter_map(|(member, pending)| pending.as_ref().map(|record| (member, record))),
         )
 }
 
@@ -385,7 +460,7 @@ fn routing_conflict(
 ) -> Option<String> {
     let mut simple = false;
     let mut grouped = false;
-    for member in surviving_group(stored, staged, key) {
+    for (member, _) in surviving_group(stored, staged, key) {
         if member.set_identifier.is_none() {
             simple = true;
         } else {
@@ -409,33 +484,378 @@ fn routing_conflict(
     ))
 }
 
-/// The member that gives a record set a routing policy other than simple, if it
-/// carries one.
+/// How many members give a record set a routing policy other than simple.
 ///
 /// `SetIdentifier`'s own documentation is about exactly this split: it belongs
 /// to "resource record sets that have a routing policy other than simple" and
 /// "differentiates among multiple resource record sets that have the same
 /// combination of name and type". Each member below selects one such policy —
-/// weighted, latency, geolocation, failover, multivalue answer, geoproximity
-/// and IP-based routing — so a record set carrying any of them is one member of
-/// a group, while a record set carrying none of them is the single simple
-/// record set at its name and type. Reported in the modelled member order, so
-/// the refusal does not depend on the order a request wrote them in.
-fn routing_policy_member(record: &ResourceRecordSet) -> Option<&'static str> {
+/// weighted, latency, geolocation, failover, multivalue answer, geoproximity,
+/// IP-based and availability-zone affinity routing, which is every member
+/// `ResourceRecordSet` declares for one — so a record set carrying ONE of them
+/// is one member of a group, a record set carrying none of them is the single
+/// simple record set at its name and type, and a record set carrying several
+/// names no one policy to answer by at all.
+fn routing_policy_members(record: &ResourceRecordSet) -> usize {
     [
-        ("Weight", record.weight.is_some()),
-        ("Region", record.region.is_some()),
-        ("GeoLocation", record.geo_location.is_some()),
-        ("Failover", record.failover.is_some()),
-        ("MultiValueAnswer", record.multi_value_answer.is_some()),
-        ("CidrRoutingConfig", record.cidr_routing_config.is_some()),
-        (
-            "GeoProximityLocation",
-            record.geo_proximity_location.is_some(),
-        ),
+        record.weight.is_some(),
+        record.region.is_some(),
+        record.geo_location.is_some(),
+        record.failover.is_some(),
+        record.multi_value_answer.is_some(),
+        record.cidr_routing_config.is_some(),
+        record.geo_proximity_location.is_some(),
+        record.az_affinity.is_some(),
     ]
     .into_iter()
-    .find_map(|(member, given)| given.then_some(member))
+    .filter(|given| *given)
+    .count()
+}
+
+/// The members a change's routing policy is stated against, as the service
+/// states them.
+///
+/// Fixed text rather than a rendering of what the request carried: the clause
+/// names every member that could have selected a policy — the eight
+/// [`routing_policy_members`] counts — in the service's own order, whatever the
+/// change wrote, so the sentence a client matches on does not depend on its own
+/// request.
+const ROUTING_POLICY_MEMBERS: &str = "[Weight, Region, Failover, GeoLocation, MultiValueAnswer, \
+                                      GeoProximityLocation, CidrRoutingConfig, or AZAffinity]";
+
+/// Why a record set is not ONE routing policy's record set, if it is not.
+///
+/// A record set is answered by exactly one routing policy, and `SetIdentifier`
+/// is what tells one member of such a policy's group from its siblings — so the
+/// identifier and a single policy member stand or fall together: a record set
+/// with no policy and no identifier is the simple record set at its name and
+/// type, one with a policy and an identifier is a member of a group, and every
+/// other combination names either no policy to answer by or several.
+fn routing_policy_problem(action: &str, record: &ResourceRecordSet) -> Option<String> {
+    let found = match (
+        routing_policy_members(record),
+        set_identifier_of(record).is_some(),
+    ) {
+        // The simple record set at its name and type, and one member of a
+        // routing group: the two well-formed record sets.
+        (0, false) | (1, true) => return None,
+        // One policy with nothing to tell it from its siblings, which is about
+        // the MISSING member rather than about the policy count.
+        (1, false) => {
+            return Some(format!(
+                "Invalid request: Missing field 'SetIdentifier' in Change with {}",
+                change_descriptor(action, record)
+            ))
+        }
+        (0, true) => "none",
+        _ => "more than one",
+    };
+    Some(format!(
+        "Invalid request: Expected exactly one of {ROUTING_POLICY_MEMBERS}, but found {found} in \
+         Change with {}",
+        change_descriptor(action, record)
+    ))
+}
+
+/// Where a geoproximity record set's resource is: the ONE place its location
+/// names.
+///
+/// "Only one of `LocalZoneGroup`, `Coordinates`, or `Amazon Web
+/// ServicesRegion` is allowed per request at a time"
+/// (`GeoProximityLocation`'s own documentation), so exactly one of those three
+/// members names the place. `Bias` is no part of it: it "increases or decreases
+/// the size of the geographic region from which Route 53 routes traffic to a
+/// resource" around the place, so two locations differing only in their bias are
+/// two routings from the SAME place.
+#[derive(Debug, PartialEq, Eq)]
+enum GeoProximityPlace {
+    /// An Amazon Web Services Region, by its code.
+    Region(String),
+    /// An Amazon Web Services Local Zone group, by its code.
+    LocalZoneGroup(String),
+    /// A point on the Earth, by its latitude and longitude.
+    Coordinates(String, String),
+}
+
+/// One coordinate in the ONE form every spelling of that position maps onto.
+///
+/// A coordinate is a POSITION on the Earth rather than the characters it was
+/// written with — `Latitude`'s documented syntax admits a sign and trailing
+/// decimals, so `5`, `+5` and `5.00` are one position, and so are `0` and `-0`,
+/// the sign of a zero being no part of where it is — and a value outside that
+/// syntax keeps its own spelling, since nothing else can be said about it.
+fn coordinate(value: &str) -> String {
+    match value.trim().parse::<f64>() {
+        // A position, so a finite number of degrees: a value that parses to an
+        // infinity or to a NaN names no position and keeps its own spelling,
+        // like one that does not parse at all.
+        Ok(degrees) if degrees.is_finite() => match degrees.to_string() {
+            spelled if spelled == "-0" => "0".to_string(),
+            spelled => spelled,
+        },
+        _ => value.to_string(),
+    }
+}
+
+/// The place a geoproximity location names, or how many places it named instead
+/// of one.
+///
+/// A code is an identifier rather than a label — the same Region is the same
+/// place however a client spells it — so the codes are folded for comparison,
+/// and a member the request sent empty names nothing, `AWSRegion`'s modelled
+/// `@length` starting at 1.
+fn geo_proximity_place(
+    location: &GeoProximityLocation,
+) -> Result<GeoProximityPlace, &'static str> {
+    let named = |value: &Option<String>| {
+        value
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_ascii_lowercase())
+    };
+    let region = named(&location.aws_region);
+    let local_zone_group = named(&location.local_zone_group);
+    let coordinates = location.coordinates.as_ref();
+    match (region, local_zone_group, coordinates) {
+        (Some(region), None, None) => Ok(GeoProximityPlace::Region(region)),
+        (None, Some(group), None) => Ok(GeoProximityPlace::LocalZoneGroup(group)),
+        (None, None, Some(point)) => Ok(GeoProximityPlace::Coordinates(
+            coordinate(&point.latitude),
+            coordinate(&point.longitude),
+        )),
+        (None, None, None) => Err("none"),
+        _ => Err("more than one"),
+    }
+}
+
+/// The members a geoproximity location's place is stated against, as the
+/// service states them: fixed text, which spells the coordinates member out as
+/// the pair of coordinates that makes it up.
+const GEO_PROXIMITY_PLACE_MEMBERS: &str =
+    "[AWSRegion, LocalZoneGroup, or at least one of [Coordinates, or all of [Latitude, and \
+     Longitude]]]";
+
+/// Why a geoproximity location does not name one place, if it does not.
+fn geo_proximity_problem(action: &str, record: &ResourceRecordSet) -> Option<String> {
+    let found = geo_proximity_place(record.geo_proximity_location.as_ref()?).err()?;
+    Some(format!(
+        "Invalid request: Expected exactly one of {GEO_PROXIMITY_PLACE_MEMBERS}, but found \
+         {found} in Change with {}",
+        change_descriptor(action, record)
+    ))
+}
+
+/// The record types a MULTIVALUE ANSWER record set may carry.
+///
+/// Source: `ResourceRecordSet$Type`'s own documentation, which publishes one
+/// value set per routing policy — "Valid values for multivalue answer resource
+/// record sets" — and this is that set.
+const MULTIVALUE_ANSWER_RR_TYPES: &[&str] = &[
+    "A", "AAAA", "MX", "NAPTR", "PTR", "SPF", "SRV", "TXT", "CAA", "TLSA", "SSHFP", "SVCB",
+    "HTTPS",
+];
+
+/// The record types a WEIGHTED, LATENCY, GEOLOCATION or FAILOVER record set may
+/// carry.
+///
+/// Source: the same documentation's other published set — "Values for weighted,
+/// latency, geolocation, and failover resource record sets" — which is one set
+/// for those four policies together.
+const GROUPED_ROUTING_RR_TYPES: &[&str] = &[
+    "A", "AAAA", "CAA", "CNAME", "MX", "NAPTR", "PTR", "SPF", "SRV", "TXT", "TLSA", "SSHFP",
+    "SVCB", "HTTPS",
+];
+
+/// What an alias record set marked as a multivalue answer is refused with.
+///
+/// "You can't create multivalue answer alias records"
+/// (`ResourceRecordSet$MultiValueAnswer`'s own documentation): a multivalue
+/// answer record set answers with its own record data, which is what the policy
+/// hands out "approximately randomly to multiple resources", while an alias
+/// takes its answer from the target it routes to. The refusal is about the
+/// COMBINATION rather than about one record set's identity, so it names no
+/// record set.
+const MULTIVALUE_ANSWER_ALIAS: &str =
+    "Multivalue answer rrset should not be an alias rrset. No changes made.";
+
+/// Why a routing policy does not admit the record set it was written on, if it
+/// does not.
+///
+/// A routing policy publishes the record types it supports
+/// ([`MULTIVALUE_ANSWER_RR_TYPES`], [`GROUPED_ROUTING_RR_TYPES`]), so a record
+/// set whose type that policy does not support is not a record set the policy
+/// can answer with. The policies with no published value set — geoproximity,
+/// IP-based and availability-zone affinity routing — constrain no type here: the
+/// service publishes none for them, so there is nothing to hold a record set to.
+fn unsupported_rr_type_problem(record: &ResourceRecordSet) -> Option<String> {
+    let supported = if record.multi_value_answer.is_some() {
+        MULTIVALUE_ANSWER_RR_TYPES
+    } else if record.weight.is_some()
+        || record.region.is_some()
+        || record.geo_location.is_some()
+        || record.failover.is_some()
+    {
+        GROUPED_ROUTING_RR_TYPES
+    } else {
+        return None;
+    };
+    if supported.contains(&record.r#type.as_str()) {
+        return None;
+    }
+    Some(format!(
+        "RRSet with DNS name {}, type {}, SetIdentifier {} cannot be created because this type of \
+         RRSet is not supported.",
+        record.name,
+        record.r#type,
+        set_identifier_of(record).unwrap_or("null")
+    ))
+}
+
+/// Which location a `GeoLocation` names, in the one form the published catalog
+/// resolves — or `None` when the members it carries name no location at all.
+///
+/// A location is a continent, a country, or a subdivision of a country, which is
+/// the split `GetGeoLocation`'s own documentation describes asking for, and the
+/// members that name each are exclusive: "Specifying `ContinentCode` with either
+/// `CountryCode` or `SubdivisionCode`" names no location, and "If you specify
+/// `subdivisioncode`, you must also specify `US` for `CountryCode`" — a
+/// subdivision is named inside its country, never on its own.
+fn named_location(location: &GeoLocation) -> Option<Location<'_>> {
+    fn given(value: &Option<String>) -> Option<&str> {
+        value.as_deref().filter(|code| !code.is_empty())
+    }
+    match (
+        given(&location.continent_code),
+        given(&location.country_code),
+        given(&location.subdivision_code),
+    ) {
+        (Some(continent_code), None, None) => Some(Location::Continent(continent_code)),
+        (None, Some(country_code), None) => Some(Location::Country(country_code)),
+        (None, Some(country_code), Some(subdivision_code)) => Some(Location::Subdivision {
+            country_code,
+            subdivision_code,
+        }),
+        _ => None,
+    }
+}
+
+/// How the service spells the location a change asked to route from: one clause
+/// per code the request carried, each with its own fixed opening, in the order
+/// `GeoLocation` declares its members.
+fn location_asked_for(location: &GeoLocation) -> String {
+    [
+        (" continent = ", location.continent_code.as_deref()),
+        ("country = ", location.country_code.as_deref()),
+        ("subdivision = ", location.subdivision_code.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(clause, code)| {
+        code.filter(|code| !code.is_empty())
+            .map(|code| format!("{clause}{code}"))
+    })
+    .collect()
+}
+
+/// Why a geolocation record set routes from no location the service knows, if
+/// it does not.
+///
+/// A geolocation record set routes queries "based on the geographic origin of
+/// the query", so the location it names has to be one the service places a query
+/// in: one of the published locations `ListGeoLocations` reports and
+/// `GetGeoLocation` resolves. A combination of members that names no location
+/// ([`named_location`]) and a code the catalog holds no location for are the same
+/// failure — the location was not found — and the refusal quotes the location as
+/// it was asked for.
+fn geo_location_problem(
+    catalog: &[GeoLocationDetails],
+    location: &GeoLocation,
+) -> Option<String> {
+    if named_location(location)
+        .is_some_and(|wanted| geo_location::find(catalog, wanted).is_some())
+    {
+        return None;
+    }
+    Some(format!(
+        "Cannot find location: '{}'.  No changes made.",
+        location_asked_for(location)
+    ))
+}
+
+/// Why the routing policy of a record set the batch WRITES cannot be applied to
+/// the zone, if it cannot.
+///
+/// Each rule here is about what the policy itself admits — the place it routes
+/// from, the source of record data it answers with, the record type it supports
+/// — so they are decided per change and reported as change-batch problems.
+fn routing_policy_batch_problem(
+    catalog: &[GeoLocationDetails],
+    record: &ResourceRecordSet,
+) -> Option<String> {
+    if let Some(problem) = record
+        .geo_location
+        .as_ref()
+        .and_then(|location| geo_location_problem(catalog, location))
+    {
+        return Some(problem);
+    }
+    if record.multi_value_answer.is_some() && record.alias_target.is_some() {
+        return Some(MULTIVALUE_ANSWER_ALIAS.to_string());
+    }
+    unsupported_rr_type_problem(record)
+}
+
+/// Why one geoproximity record set may not stand beside its siblings, if it may
+/// not.
+///
+/// The members of one routing group route by proximity to the place each of them
+/// names, so two of them naming the SAME place leave the nearest-place choice
+/// undefined: a group holds at most one record set per place. Judged against the
+/// state the batch would LEAVE, over the group the change wrote into, so the
+/// outcome does not depend on the order the changes were written in; and
+/// reported once per colliding pair, over the record set that JOINS the place —
+/// the one the batch writes beside a sibling that is already there, or the later
+/// of two the batch writes at once.
+///
+/// What makes two places ONE place is identity of the place itself, whatever
+/// spelling it was written with ([`geo_proximity_place`]): a Region or a Local
+/// Zone group by its code, a point by the position its coordinates name. The
+/// distance between two DIFFERENT places is not computed here — the service
+/// publishes no geometry to compute it from — so two nearby but distinct places
+/// stand beside each other.
+///
+/// The refusal names the record set the group ALREADY holds at the place, which
+/// is the one the caller has to look at, by the three members that identify it:
+/// the name and the type, which every member of one group shares, and the
+/// `SetIdentifier` that tells it from its siblings. It is read off that sibling
+/// rather than off the change, so the three members name one record set.
+fn geo_proximity_collision(
+    stored: &BTreeMap<RecordKey, ResourceRecordSet>,
+    staged: &BTreeMap<RecordKey, Option<ResourceRecordSet>>,
+    key: &RecordKey,
+    record: &ResourceRecordSet,
+) -> Option<String> {
+    let place = record
+        .geo_proximity_location
+        .as_ref()
+        .and_then(|location| geo_proximity_place(location).ok())?;
+    let (held_by, held) = surviving_group(stored, staged, key).find(|(member, other)| {
+        *member != key
+            && (!staged.contains_key(*member) || *member < key)
+            && other
+                .geo_proximity_location
+                .as_ref()
+                .and_then(|location| geo_proximity_place(location).ok())
+                .as_ref()
+                == Some(&place)
+    })?;
+    Some(format!(
+        "RRSet with DNS name {}, type {}, SetIdentifier {} cannot be created because a \
+         GEO_PROXIMITY RRSet with the same name, type and routing to the same or overlapping \
+         coordinates already exists.",
+        held.name,
+        held.r#type,
+        held_by.set_identifier.as_deref().unwrap_or("null")
+    ))
 }
 
 /// Why one change is not a well-formed change at all, if it is not.
@@ -443,11 +863,14 @@ fn routing_policy_member(record: &ResourceRecordSet) -> Option<&'static str> {
 /// A fault in the REQUEST's shape, not in what the batch would do to a zone: it
 /// is decided from the change alone, without reading the zone, so it is raised
 /// as `InvalidInput` on the first change that carries one rather than collected
-/// per change. Two rules, both read off the model:
+/// per change. Three rules, all read off the model:
 ///
-/// * a record set whose routing policy is not simple is one of several at its
-///   name and type, so it must carry the `SetIdentifier` that tells it from its
-///   siblings ([`routing_policy_member`]);
+/// * a record set is answered by EXACTLY ONE routing policy, and `SetIdentifier`
+///   is what tells one member of that policy's group from its siblings, so the
+///   identifier and a single policy member stand or fall together
+///   ([`routing_policy_problem`]);
+/// * a geoproximity location names EXACTLY ONE place
+///   ([`geo_proximity_problem`]);
 /// * a record set answers a query from EXACTLY ONE source of record data — its
 ///   own `ResourceRecords` with the `TTL` they are cached for, the `AliasTarget`
 ///   it routes to ("If you're creating an alias resource record set, omit
@@ -456,13 +879,12 @@ fn routing_policy_member(record: &ResourceRecordSet) -> Option<&'static str> {
 ///   — so naming more than one source, or naming none, or naming only half of
 ///   the `TTL`-and-`ResourceRecords` pair, all leave it with no one source.
 fn shape_problem(action: &str, record: &ResourceRecordSet) -> Option<String> {
-    if routing_policy_member(record).is_some() && set_identifier_of(record).is_none() {
-        return Some(format!(
-            "Invalid request: Missing field 'SetIdentifier' in Change with {}",
-            change_descriptor(action, record)
-        ));
+    if let Some(problem) = routing_policy_problem(action, record) {
+        return Some(problem);
     }
-
+    if let Some(problem) = geo_proximity_problem(action, record) {
+        return Some(problem);
+    }
     let has_records = record.resource_records.iter().flatten().next().is_some();
     let own_data = record.ttl.is_some() || has_records;
     let sources = usize::from(record.alias_target.is_some())
@@ -495,14 +917,35 @@ fn shape_problem(action: &str, record: &ResourceRecordSet) -> Option<String> {
 /// DNS Resource Record Types", `Type`'s own documentation), so a submitted
 /// value is parsed against the syntax of ITS type and the batch is refused when
 /// it does not parse. The refusal names the syntax rule that was broken and
-/// quotes the value that broke it, so it is built wholly from the request.
-///
-/// Judged here are the types whose record data is ONE literal of a documented
-/// syntax: an address (`A`, `AAAA`), a character string (`TXT`, `SPF`) or a
-/// domain name (`CNAME`, `NS`, `PTR`). A type whose data is a compound of
-/// several fields is left to the record-set rules above it, which do not depend
-/// on its internal syntax.
+/// quotes what broke it, so it is built wholly from the request.
 fn record_value_problem(rr_type: &str, value: &str) -> Option<String> {
+    let (fault, subject) = record_value_fault(rr_type, value)?;
+    Some(format!(
+        "Invalid Resource Record: 'FATAL problem: {fault} encountered with '{subject}''"
+    ))
+}
+
+/// The syntax rule `value` breaks when read as record data of `rr_type`, with
+/// the part of the value the rule was ENCOUNTERED WITH — the whole value, or
+/// the one character string of it a per-string rule is about.
+///
+/// Judged here are the types whose syntax is decidable from the value alone:
+/// one literal of a documented form — an address (`A`, `AAAA`), a character
+/// string (`TXT`, `SPF`) or a domain name (`CNAME`, `NS`, `PTR`) — or a compound
+/// of fixed fields ([`COMPOUND_RECORD_FIELDS`]). A type whose data this service
+/// publishes no fault code for is left to the record-set rules above it, which
+/// do not depend on its internal syntax.
+fn record_value_fault<'a>(rr_type: &str, value: &'a str) -> Option<(&'static str, &'a str)> {
+    if let Some(&(_, fields, not_n_fields)) = COMPOUND_RECORD_FIELDS
+        .iter()
+        .find(|(compound, _, _)| *compound == rr_type)
+    {
+        return compound_value_fault(rr_type, fields, not_n_fields, value)
+            .map(|fault| (fault, value));
+    }
+    if matches!(rr_type, "TXT" | "SPF") {
+        return character_strings_fault(value);
+    }
     let fault = match rr_type {
         "A" => value
             .parse::<Ipv4Addr>()
@@ -512,20 +955,56 @@ fn record_value_problem(rr_type: &str, value: &str) -> Option<String> {
             .parse::<Ipv6Addr>()
             .is_err()
             .then_some("AAAARRDATAIllegalIPv6Address (Value is not a valid IPv6 address)"),
-        "TXT" | "SPF" => (!is_quoted_character_strings(value))
-            .then_some("InvalidCharacterString (Value should be enclosed in quotation marks)"),
         // A domain name's own rules are the service's, stated in the one
         // vocabulary every path that judges a submitted name uses
         // (`dns_name_fault_clause`).
         "CNAME" | "NS" | "PTR" => dns_name_fault(value).map(dns_name_fault_clause),
         _ => None,
     }?;
-    Some(format!(
-        "Invalid Resource Record: 'FATAL problem: {fault} encountered with '{value}''"
-    ))
+    Some((fault, value))
 }
 
-/// Whether a value is a sequence of quoted character strings.
+/// Which rule of a COMPOUND type's syntax `value` breaks, if it breaks one.
+///
+/// Two rules, both read off the wire format the type's data is encoded in: the
+/// value carries the `fields` whitespace-separated fields the type's syntax has,
+/// and a field the format encodes as a 16-bit unsigned integer carries a value
+/// that fits in one. The preference of an `MX` is such a field, and a value
+/// that is not a number in that range names no preference at all, so it is out
+/// of the bounds the field has either way.
+///
+/// The numeric fields of an `SRV` are 16-bit fields of the same wire format,
+/// but this service states each record-data fault by a fault CODE of its own
+/// ([`COMPOUND_RECORD_FIELDS`]), and the vocabulary it publishes names the
+/// field-count rule for `SRV` and the range rule only for the `MX` preference —
+/// so an `SRV` value with its four fields passes this stage rather than being
+/// refused under a code the service does not publish.
+fn compound_value_fault(
+    rr_type: &str,
+    fields: usize,
+    not_n_fields: &'static str,
+    value: &str,
+) -> Option<&'static str> {
+    let written: Vec<&str> = value.split_whitespace().collect();
+    if written.len() != fields {
+        return Some(not_n_fields);
+    }
+    let sixteen_bit_field = |field: Option<&&str>| {
+        field.is_some_and(|written| {
+            written
+                .parse::<u32>()
+                .is_ok_and(|value| value <= MAX_SIXTEEN_BIT_FIELD)
+        })
+    };
+    if rr_type == "MX" && !sixteen_bit_field(written.first()) {
+        return Some("MXRRDATAPriorityOutOfBounds (MX record priority value is out of bounds)");
+    }
+    None
+}
+
+/// Each quoted character string `value` carries, as the span it was written
+/// with (its quotation marks included), or `None` when the value is not a
+/// sequence of quoted character strings.
 ///
 /// The record data of a `TXT` (and of the `SPF` type it replaced) is one or
 /// more character strings, and Route 53's API takes each of them enclosed in
@@ -534,37 +1013,124 @@ fn record_value_problem(rr_type: &str, value: &str) -> Option<String> {
 /// mark inside a string is escaped with a backslash, so the string ends at the
 /// first UNESCAPED one. A value that carries no string at all is no character
 /// string either.
-fn is_quoted_character_strings(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    let mut at = 0;
-    let mut strings = 0;
-    while at < bytes.len() {
-        if bytes[at].is_ascii_whitespace() {
-            at += 1;
+fn quoted_character_strings(value: &str) -> Option<Vec<&str>> {
+    let mut strings: Vec<&str> = Vec::new();
+    let mut characters = value.char_indices().peekable();
+    while let Some(&(opened, character)) = characters.peek() {
+        if character.is_whitespace() {
+            characters.next();
             continue;
         }
-        if bytes[at] != b'"' {
-            return false;
+        if character != '"' {
+            return None;
         }
-        at += 1;
-        let mut closed = false;
-        while at < bytes.len() {
-            match bytes[at] {
-                b'\\' => at += 2,
-                b'"' => {
-                    at += 1;
-                    closed = true;
+        characters.next();
+        let mut closed = None;
+        let mut escaped = false;
+        for (at, character) in characters.by_ref() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match character {
+                '\\' => escaped = true,
+                // A quotation mark is one octet, so the string ends after it.
+                '"' => {
+                    closed = Some(at + 1);
                     break;
                 }
-                _ => at += 1,
+                _ => {}
             }
         }
-        if !closed {
-            return false;
-        }
-        strings += 1;
+        strings.push(&value[opened..closed?]);
     }
-    strings > 0
+    (!strings.is_empty()).then_some(strings)
+}
+
+/// Which rule of the character-string form `value` breaks, with the string it
+/// was encountered with, if it breaks one.
+///
+/// The value is a sequence of quoted character strings, and EACH of those
+/// strings is one DNS character string, so each is held to the length one can
+/// carry ([`MAX_CHARACTER_STRING_OCTETS`]) on its own: that is what a caller
+/// splitting a long payload over several strings relies on, and the offending
+/// string is the one the refusal quotes.
+fn character_strings_fault(value: &str) -> Option<(&'static str, &str)> {
+    let Some(strings) = quoted_character_strings(value) else {
+        return Some((
+            "InvalidCharacterString (Value should be enclosed in quotation marks)",
+            value,
+        ));
+    };
+    strings
+        .into_iter()
+        .find(|quoted| character_string_octets(quoted) > MAX_CHARACTER_STRING_OCTETS)
+        .map(|quoted| ("CharacterStringTooLong (Value is too long)", quoted))
+}
+
+/// How many octets a quoted character string carries.
+///
+/// The enclosing quotation marks are the API's own delimiters rather than data,
+/// and a backslash spells the character after it, so an escaped quotation mark
+/// or backslash is the one octet it stands for — which is what the length limit
+/// counts, since that is what the wire format would carry.
+fn character_string_octets(quoted: &str) -> usize {
+    let content = quoted
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(quoted);
+    let mut octets = 0;
+    let mut escaped = false;
+    for character in content.chars() {
+        if !escaped && character == '\\' {
+            escaped = true;
+            continue;
+        }
+        escaped = false;
+        octets += character.len_utf8();
+    }
+    octets
+}
+
+/// Why the NUMBER of record data values a record set carries is not one its
+/// type can be answered from, if it is not.
+///
+/// Two rules over the same count, both about the record set rather than about
+/// one value. A record set is the data one name and type are answered from, so
+/// it carries at most [`MAX_RECORDS_PER_RRSET`] values; and a type a name is
+/// answered from exactly one record of ([`SINGLE_RECORD_TYPES`]) carries exactly
+/// one. A record set with no record data of its own — an alias, or one a traffic
+/// policy instance generated — is answered from what it REFERENCES rather than
+/// from values it carries, so neither rule is about it.
+fn record_count_problem(record: &ResourceRecordSet) -> Option<String> {
+    let count = record.resource_records.iter().flatten().count();
+    if count == 0 {
+        return None;
+    }
+    if count > MAX_RECORDS_PER_RRSET {
+        return Some(format!(
+            "Cannot have more than {MAX_RECORDS_PER_RRSET} records in a RRSet."
+        ));
+    }
+    (count != 1 && SINGLE_RECORD_TYPES.contains(&record.r#type.as_str())).then(|| {
+        format!(
+            "RRSet of type {} with DNS name {} does not contain exactly one resource record.",
+            record.r#type, record.name
+        )
+    })
+}
+
+/// How much of the batch's element budget one change spends.
+///
+/// The budget is spent by the `ResourceRecord` elements a change carries, with
+/// an `UPSERT`'s counted [`UPSERT_ELEMENT_WEIGHT`] times
+/// ([`MAX_RECORD_ELEMENTS_PER_BATCH`]).
+fn record_elements_of(action: &str, record: &ResourceRecordSet) -> usize {
+    let elements = record.resource_records.iter().flatten().count();
+    match action {
+        CHANGE_ACTION_UPSERT => elements * UPSERT_ELEMENT_WEIGHT,
+        _ => elements,
+    }
 }
 
 /// What a DELETE that does not restate the stored record set's values is
@@ -677,7 +1243,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
     async fn handle(
         &self,
         input: Self::Input,
-        _ctx: &smithy_server_runtime::OperationContext<'_>,
+        ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
         let state = crate::state::service_state(&*self.engine).ok_or_else(|| {
             // Unreachable under the router, which always mounts this service on
@@ -706,6 +1272,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         let zone_id = normalize_zone_id(&input.hosted_zone_id).to_string();
 
+        // THE BATCH'S ELEMENT BUDGET, which the record DATA the batch carries
+        // spends rather than its number of changes: a batch carries at most
+        // `MAX_RECORD_ELEMENTS_PER_BATCH` `ResourceRecord` elements, and an
+        // `UPSERT`'s count twice. Decided from the request alone, so it is
+        // settled with the batch length above, and a batch over the budget
+        // changes nothing.
+        let record_elements: usize = input
+            .change_batch
+            .changes
+            .iter()
+            .map(|change| record_elements_of(&change.action, &change.resource_record_set))
+            .sum();
+        if record_elements > MAX_RECORD_ELEMENTS_PER_BATCH {
+            return Err(ChangeResourceRecordSetsErrorModeled::InvalidChangeBatch(
+                invalid_change_batch(vec![format!(
+                    "Number of records limit of {MAX_RECORD_ELEMENTS_PER_BATCH} exceeded."
+                )]),
+            )
+            .into());
+        }
+
         // THE REQUEST'S OWN SHAPE FIRST, before any zone is read: a change that
         // is not a well-formed change at all is a fault in the request, so it
         // answers `InvalidInput` and names the FIRST change that carries one,
@@ -725,6 +1312,60 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )
             .into());
         }
+
+        // THE NAME A RECORD SET STANDS AT must be a usable domain name: the
+        // format `Name`'s own documentation points at fixes what a name may be
+        // made of, and a name that breaks it names nothing the DNS wire format
+        // could carry. It is read off the change alone, so it is settled here,
+        // and it is reported as the ONE rule that was broken and the part of the
+        // name that broke it — not as one problem among the ones a batch
+        // evaluation collects, because no zone was consulted to find it.
+        if let Some((name, fault)) = input
+            .change_batch
+            .changes
+            .iter()
+            .find_map(|change| {
+                let name = change.resource_record_set.name.as_str();
+                dns_name_fault(name).map(|fault| (name, fault))
+            })
+        {
+            return Err(ChangeResourceRecordSetsErrorModeled::InvalidChangeBatch(
+                InvalidChangeBatch {
+                    message: Some(format!(
+                        "FATAL problem: {} encountered with '{}'",
+                        dns_name_fault_clause(fault),
+                        dns_name_fault_subject(name, fault)
+                    )),
+                    messages: None,
+                },
+            )
+            .into());
+        }
+
+        // WHO submitted this batch, for the zone's change history: the principal the
+        // request speaks for, as the token service reports it. Resolved BEFORE this
+        // service's store is locked, because no handler holds two services' locks at once.
+        let submitted_by = Some(caller_arn(&*self.engine, ctx));
+
+        // WHICH SERVICE'S RESOURCE answers at the ADDRESS an alias target names,
+        // for every target in the batch that names one: a resource of this
+        // emulator publishes the `host:port` its data plane is reached at rather
+        // than a name in its service's zone, so that is what the target carries
+        // and the service answering there is what the target zone it was declared
+        // under is held against ([`alias_target_served_by`]). Keyed by the target
+        // in the form the record set carries it, resolved once before the batch is
+        // walked, and — like the principal above — read with no store of this
+        // service locked.
+        let target_services: BTreeMap<String, String> = input
+            .change_batch
+            .changes
+            .iter()
+            .filter_map(|change| change.resource_record_set.alias_target.as_ref())
+            .filter_map(|alias| {
+                let served_by = alias_target_served_by(&*self.engine, &alias.dns_name)?;
+                Some((reported_target_dns_name(&alias.dns_name), served_by))
+            })
+            .collect();
 
         let mut store = state.lock();
         let zone = store.zones.get(&zone_id).ok_or_else(|| {
@@ -782,8 +1423,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // a zone cannot be stripped of them through a change batch.
         let apex = dns_sort_key(&zone_name);
         let mut staged: BTreeMap<RecordKey, Option<ResourceRecordSet>> = BTreeMap::new();
+        // The changes that were APPLIED, in the order the batch carried them — what the
+        // zone's change history retains for this batch, and what
+        // `ListResourceRecordSetChanges` reports change by change. Recorded only once the
+        // whole batch has validated, with the overlay below, because a refused batch
+        // changed nothing and so is no part of the zone's history.
+        let mut recorded: Vec<change_history::RecordedChange> = Vec::new();
         let mut problems = Problems::default();
         let mut record_count = zone.records.len();
+
+        // The locations the service places a query in, which a geolocation
+        // record set's own location is resolved against: the SAME published
+        // catalog `ListGeoLocations` reports and `GetGeoLocation` resolves, so a
+        // location a client can read is a location it can route from.
+        let geo_catalog = store.geo_locations();
 
         // The NAMES of the hosted zones THIS ACCOUNT holds that the batch's
         // alias targets name, so an alias naming one of them is held against
@@ -823,6 +1476,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 continue;
             }
 
+            // A PROTECTED record set is one the zone holds a protection for: "While the
+            // protection exists, Route 53 rejects ChangeResourceRecordSets requests that
+            // create, update, or delete those resource record sets"
+            // (`ResourceRecordSetProtection`), so the change is refused whatever its
+            // action is — all three write the record sets with that name and type.
+            if let Some(problem) =
+                record_set_protection::change_problem(zone, &record.name, &record.r#type)
+            {
+                problems.push(problem);
+                continue;
+            }
+
             // WHERE AN ALIAS ROUTES TO: the target names a resource by the
             // hosted zone it lives in and its name inside that zone, so a change
             // that WRITES an alias whose target lies outside the zone it names
@@ -841,8 +1506,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     aliased_zone_names
                         .get(normalize_zone_id(&alias.hosted_zone_id))
                         .map(String::as_str),
+                    target_services.get(&alias.dns_name).map(String::as_str),
                 )
             }) {
+                problems.push(problem);
+                continue;
+            }
+
+            // HOW MANY VALUES the record set carries, before any one of them is
+            // read: the count is a property of the record set rather than of a
+            // value, so a record set carrying more data than its name and type
+            // can be answered from is refused whatever that data is.
+            if let Some(problem) = record_count_problem(&record) {
                 problems.push(problem);
                 continue;
             }
@@ -880,6 +1555,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 continue;
             }
 
+            // WHAT THE ROUTING POLICY ADMITS, for a change that WRITES the
+            // record set: the place it routes from has to be one the service
+            // knows, and the policy has to admit the record set's type and the
+            // source its answer comes from. A `DELETE` restates the values of a
+            // record set that already exists in order to remove it, so it names
+            // no new policy to hold to those rules — and a record set is
+            // deletable whatever the catalog holds today.
+            if action != CHANGE_ACTION_DELETE {
+                if let Some(problem) = routing_policy_batch_problem(geo_catalog, &record) {
+                    problems.push(problem);
+                    continue;
+                }
+            }
+
             // What this key holds right now: the staged value if the batch has
             // already touched it, else the stored one. At most one record set is
             // cloned per change, so this is bounded by the batch length.
@@ -898,6 +1587,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                         ));
                     } else {
                         record_count += 1;
+                        recorded.push(change_history::RecordedChange {
+                            action: action.to_string(),
+                            record: record.clone(),
+                        });
                         staged.insert(key, Some(record));
                     }
                 }
@@ -905,6 +1598,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     if current.is_none() {
                         record_count += 1;
                     }
+                    recorded.push(change_history::RecordedChange {
+                        action: action.to_string(),
+                        record: record.clone(),
+                    });
                     staged.insert(key, Some(record));
                 }
                 CHANGE_ACTION_DELETE => match &current {
@@ -919,6 +1616,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     Some(stored) => {
                         if delete_names_stored(stored, &record) {
                             record_count -= 1;
+                            recorded.push(change_history::RecordedChange {
+                                action: action.to_string(),
+                                record: record.clone(),
+                            });
                             staged.insert(key, None);
                         } else {
                             problems.push(format!(
@@ -975,6 +1676,73 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             if let Some(problem) =
                 routing_conflict(&zone.records, &staged, key, record, &zone_name)
             {
+                problems.push(problem);
+            }
+        }
+
+        // WHAT AN ALIAS ROUTES TO HAS TO BE THERE: an alias into a hosted zone
+        // this store holds routes to a record set IN that zone, of the alias's
+        // own type ("the value of the `Name` element for a resource record set
+        // in the current hosted zone"), so a target naming no such record set
+        // routes nowhere and the batch is refused. Judged over the state the
+        // batch would LEAVE, so an alias and the record set it targets may be
+        // written in one batch whatever order their changes are in, and checked
+        // per record set rather than per group, because each member of a routing
+        // group names its own target.
+        //
+        // Only a zone THIS STORE holds can be asked what names it holds: a
+        // target under a zone AWS publishes the id of names a resource of
+        // another service, which the alias-target rule above holds against that
+        // zone's domain and which nothing here can resolve to a record set.
+        for record in staged.values().flatten() {
+            let Some(alias) = record.alias_target.as_ref() else {
+                continue;
+            };
+            // An endpoint this emulator serves is published as the ADDRESS a
+            // client dials rather than as a name in the owning service's zone,
+            // so a target that names one names no record set of that zone.
+            if dns_name_address(&alias.dns_name).is_some() {
+                continue;
+            }
+            let target_zone_id = normalize_zone_id(&alias.hosted_zone_id);
+            let Some(target_zone) = store.zones.get(target_zone_id) else {
+                continue;
+            };
+            let target_key = RecordKey {
+                name_sort_key: dns_sort_key(&alias.dns_name),
+                rr_type: record.r#type.clone(),
+                set_identifier: None,
+            };
+            // The overlay belongs to the zone the batch is CHANGING, so only
+            // that zone's state is read through it; another zone of the account
+            // is read as it stands.
+            let found = if target_zone_id == zone_id {
+                surviving_group(&zone.records, &staged, &target_key)
+                    .next()
+                    .is_some()
+            } else {
+                group_members(&target_zone.records, &target_key)
+                    .next()
+                    .is_some()
+            };
+            if !found {
+                problems.push(alias_target_not_found(
+                    &alias.dns_name,
+                    &record.r#type,
+                    target_zone_id,
+                ));
+            }
+        }
+
+        // WHERE EACH GEOPROXIMITY SIBLING ROUTES FROM: a group holds at most one
+        // record set per place, so this is per RECORD SET the batch wrote rather
+        // than once per group — each one is held against the siblings it would
+        // stand beside.
+        for (key, record) in staged
+            .iter()
+            .filter_map(|(key, pending)| pending.as_ref().map(|record| (key, record)))
+        {
+            if let Some(problem) = geo_proximity_collision(&zone.records, &staged, key, record) {
                 problems.push(problem);
             }
         }
@@ -1037,7 +1805,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 }
             }
         }
-        let change = store.submit_change(input.change_batch.comment.clone());
+        // The batch is persisted as the zone's own change record: `GetChange` reports it,
+        // and the zone's change history retains it.
+        //
+        // BOUNDED STORE GROWTH. The batch appended here is at most
+        // `MAX_CHANGES_PER_BATCH` changes long (clamped above, before any work), and a
+        // zone retains at most `change_ledger::MAX_RETAINED_CHANGE_BATCHES` batches:
+        // `change_ledger::record`, which `submit_zone_change` appends through, pops the
+        // oldest past the retention this call passes it. So the history one caller can grow
+        // is bounded by (batches x changes per batch) per zone, however many requests it
+        // sends, and the zones themselves are bounded by `MAX_HOSTED_ZONES`.
+        let change = store.submit_zone_change(
+            &zone_id,
+            change_history::OPERATION_CHANGE_RESOURCE_RECORD_SETS,
+            input.change_batch.comment.clone(),
+            submitted_by,
+            recorded,
+            // The retention that bounds the growth: past this many batches the append drops
+            // the zone's oldest (`state::change_ledger`).
+            change_ledger::MAX_RETAINED_CHANGE_BATCHES,
+        );
 
         Ok(ChangeResourceRecordSetsOutput {
             change_info: change.to_change_info(),

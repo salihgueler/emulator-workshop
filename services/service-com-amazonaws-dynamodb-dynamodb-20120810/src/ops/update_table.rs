@@ -51,6 +51,21 @@
 //! table that already has a stream, or ... disable a stream on a table that doesn't
 //! have a stream") are `ResourceInUseException`.
 //!
+//! A `GlobalSecondaryIndexUpdates` entry addresses one of the table's GLOBAL secondary
+//! indexes. A `Create` adds the index it describes, `CREATING` until its build is done
+//! ([`crate::state::IndexBackfill`]); a `Delete` puts the index on its way out — the
+//! description the call answers still carries it, reported `DELETING`
+//! ([`crate::state::GlobalSecondaryIndex::begin_deletion`]), and the index disappears when
+//! the clock makes the removal due, taking with it every attribute definition no remaining
+//! key schema uses. A `Delete` is served even for an index that is still being BUILT:
+//! cancelling a build is how a caller undoes an index it mis-specified, so that entry stops
+//! the build rather than asking for a second one, while any OTHER index change asked of a
+//! table that is still building one is past the one-online-index limit
+//! ([`index_build_refusal`]). An `Update` moves one index's provisioned throughput, and
+//! its on-demand ceilings where the table's capacity mode is the on-demand one
+//! ([`crate::state::OnDemandCeilings`], which is what a `Create` stores for the index it
+//! adds).
+//!
 //! A `VectorIndexUpdates` entry addresses one of the table's VECTOR indexes as the
 //! resource it changes. A `Delete` removes the index it names, so a name the table
 //! carries no vector index for is refused with `ResourceNotFoundException` — the modelled
@@ -64,7 +79,11 @@
 //! already holds to read, so its description reports `Backfilling` for that span
 //! ([`crate::state::IndexBackfill`]) — true while those items are being indexed, false
 //! once they have been, which is also what an index added to an empty table reports from
-//! the start. Either way the change is index lifecycle work, so
+//! the start. A `Delete` of an index that is still being BUILT is held to the phase the
+//! build is in: while its resources are being allocated there is nothing allocated to take
+//! away, so the delete is refused `ResourceInUseException` naming the phase to retry in and
+//! the index keeps building ([`index_build_refusal`]); from the backfill on it is served,
+//! cancelling the build. Either way the change is index lifecycle work, so
 //! the table is left `UPDATING` for the span below like any other — and a call asking for
 //! more than one create or one delete of a vector index exceeds what one `UpdateTable`
 //! carries, which is the control plane's `LimitExceededException`.
@@ -87,8 +106,16 @@
 //! table's on-demand capacity ceilings, each through the same member
 //! ([`crate::state::OnDemandCeilings`]).
 //!
-//! Members this slice does not store (witnesses, a PER-INDEX on-demand or warm
-//! throughput, multi-region consistency, the settings replication mode and disassociation
+//! `MultiRegionConsistency` and `GlobalTableWitnessUpdates` configure the replication GROUP
+//! the request's `Create` actions establish: the mode and the witness Regions are recorded
+//! on every regional table of the group, which is what each one's description then reports
+//! under `MultiRegionConsistency` and `GlobalTableWitnesses`. A configuration multi-Region
+//! strong consistency is not offered for — a group that would not span three Regions, a
+//! witness in a replica's Region, or a table carrying a local secondary index — is refused
+//! with the 400 `ValidationException` it is, before anything is provisioned
+//! ([`crate::state::unsupported_consistency_configuration`]).
+//!
+//! Members this slice does not store (the settings replication mode and disassociation
 //! protection) are refused with the scaffold's 501 and are their own gap issues.
 //!
 //! ## Shape of an operation
@@ -401,14 +428,33 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the whole update, the way the same identifier on an `SSESpecification` does.
         crate::state::resolve_replica_keys(&*self.engine, &mut replica_actions)
             .map_err(sse_unresolved)?;
-        // Each on-demand ceiling the request names is held to the values that member takes:
-        // 1 or more SETS a maximum, -1 removes one.
-        crate::state::check_on_demand_ceiling_values(input.on_demand_throughput.as_ref())
-            .map_err(lift)?;
+        // What the request's `GlobalTableWitnessUpdates` ask for, read here for the same
+        // reason: the entry count and the form of each entry are rules about the REQUEST, so
+        // they are decided before the store lock is taken and no loop whose length the
+        // request chooses runs inside the critical section
+        // ([`crate::state::validated_witness_updates`]).
+        let witness_actions =
+            crate::state::validated_witness_updates(input.global_table_witness_updates.as_ref())
+                .map_err(lift)?;
+        // EVERY on-demand ceiling the request names — the table's own and the one each index
+        // create or index update carries — is held to the values that member takes: 1 or more
+        // SETS a maximum, -1 removes one, and an index's capacity mode is the table's, so
+        // every one of them follows the same rule.
+        for ceiling in requested_on_demand_ceilings(&input) {
+            crate::state::check_on_demand_ceiling_values(Some(ceiling)).map_err(lift)?;
+        }
         // Every other caller-sized list is clamped here too, BEFORE the store lock is
         // taken, so no loop whose length the request chooses runs inside the critical
         // section.
         let declared_definitions = clamped_definitions(&input).map_err(lift)?;
+        // An index this call CREATES must have the attributes of its key schema declared in
+        // the request's OWN `AttributeDefinitions` — "AttributeDefinitions must include the
+        // key element(s) of the new index" (`UpdateTable$AttributeDefinitions`). Nothing the
+        // store holds decides that, so it is answered here, ahead of resolving the table the
+        // request names: the request is invalid as sent whatever the store holds, and a
+        // client handed the not-found class for it would retry a call that can never succeed
+        // ([`check_requested_index_definitions`]).
+        check_requested_index_definitions(&index_updates, &declared_definitions).map_err(lift)?;
 
         // WHO this request speaks for, resolved before this service's store is locked: a
         // control-plane call on a table is authorized exactly as a read or a write of its
@@ -497,12 +543,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
         // What `MultiRegionConsistency` and `GlobalTableWitnessUpdates` ask for, held to
         // the configurations multi-Region strong consistency is offered for: a combination
-        // AWS does not serve is a bad REQUEST and is refused as one, ahead of the
-        // scaffold's 501 for the members this slice does not store
-        // ([`crate::state::unsupported_consistency_configuration`]).
+        // AWS does not serve is a bad REQUEST and is refused as one, with AWS's own sentence
+        // for that refusal ([`crate::state::unsupported_consistency_configuration`]).
         if let Some(refusal) = crate::state::unsupported_consistency_configuration(
             input.multi_region_consistency.as_deref(),
-            input.global_table_witness_updates.as_ref(),
+            &witness_actions,
             &replica_actions,
             stored,
         ) {
@@ -616,15 +661,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             now,
         )
         .map_err(lift)?;
-        let indexes = resolve_indexes(
-            table,
-            &billing_mode,
-            &declared,
-            &declared_definitions,
-            &index_updates,
-            now,
-        )
-        .map_err(lift)?;
+        let indexes = resolve_indexes(table, &billing_mode, &declared, &index_updates, now)
+            .map_err(lift)?;
         // The capacity the table would be provisioned for after this update is held to the
         // per-table throughput quota, exactly as a declaration of a NEW table's capacity is:
         // the quota bounds the sum of the table's own capacity and its indexes', whichever
@@ -634,6 +672,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             table_throughput.iter().chain(
                 indexes
                     .iter()
+                    .filter(|index| !index.being_deleted())
                     .filter_map(|index| index.provisioned_throughput.as_ref()),
             ),
         ) {
@@ -653,6 +692,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         crate::state::check_projection_budget(
             indexes
                 .iter()
+                .filter(|index| !index.being_deleted())
                 .map(|index| crate::state::projected_non_key_attributes(&index.projection))
                 .chain(table.local_secondary_indexes.iter().map(|index| {
                     crate::state::projected_non_key_attributes(&index.projection)
@@ -660,6 +700,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .chain(
                     vector_indexes
                         .iter()
+                        .filter(|index| !index.being_deleted())
                         .map(crate::state::vector_projected_non_key_attributes),
                 ),
         )
@@ -763,6 +804,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             now
         };
         table.updated_at = settles_later.then_some(settles_at);
+        // Whether the work still running is a CAPACITY MOVE, which is what the refusal a
+        // second change earns while it runs states ([`moves_provisioned_capacity`]).
+        table.capacity_moving_until =
+            (settles_later && moves_provisioned_capacity(&input)).then_some(settles_at);
         // "The time when PAY_PER_REQUEST was last set as the read/write capacity mode"
         // (`BillingModeSummary$LastUpdateToPayPerRequestDateTime`) is the instant of the
         // CALL that set it, which is this one, so a description taken while the capacity
@@ -804,6 +849,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // Region, and every regional table of the group records it
         // ([`crate::state::ComAmazonawsDynamodbDynamodb20120810State::apply_replica_actions`]).
         store.apply_replica_actions(&region, &name, &replica_actions, &replica_streams, now);
+        // ...and the multi-Region consistency configuration beside them, which is a
+        // configuration of the whole GROUP: it is recorded on the local table and on every
+        // replica of the group, the ones this request just created included
+        // ([`crate::state::ComAmazonawsDynamodbDynamodb20120810State::apply_consistency_configuration`]).
+        store.apply_consistency_configuration(
+            &region,
+            &name,
+            input.multi_region_consistency.as_deref(),
+            &witness_actions,
+            now,
+        );
 
         // The description answers from the stored table, read back after every write this
         // update made — including the ones the replica actions made to it.
@@ -826,6 +882,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         } else {
             capacity_in_force.restate(&mut description);
         }
+        // Every regional table of this group and the encryption each HOLDS after the writes
+        // above: the local table and, where the request moved a replication group, each
+        // replica's own table ([`crate::state::encryption_grant::group_settlements`]). Read
+        // here and acted on below with this store released, because the permission each
+        // table's items need on their own KMS key lives in the KMS service's store.
+        let settlements = crate::state::encryption_grant::group_settlements(&store, &region, &name);
+        drop(store);
+        // Each of those tables holds its grant on the key its own items are encrypted under,
+        // constrained to its own ARN: an update that moved a table onto another key, or off a
+        // key altogether, moves the permission with it.
+        crate::state::encryption_grant::settle_table_grants(&*self.engine, &settlements, &name);
         // The audit record for a state-changing call: who asked, what the table carries
         // after the change and that it succeeded. Never a credential — only the access
         // key id the caller presented.
@@ -1130,7 +1197,9 @@ const EMPTY_UPDATE_MESSAGE: &str = "At least one of ProvisionedThroughput, Billi
 /// a table in ANOTHER Region — "this request invokes the `CreateTableReplica` action in
 /// the destination Region" — whose own `CREATING`/`DELETING` span is the replica's; and an
 /// `SSESpecification` re-encrypts the table, which is why `SSEDescription` has an
-/// `UPDATING` status of its own.
+/// `UPDATING` status of its own. A `GlobalTableWitnessUpdates` entry is the same kind of
+/// work in a Region of its own, which is why a witness has a `CREATING`/`DELETING` span too
+/// (`WitnessStatus`).
 ///
 /// Deletion protection and the on-demand ceilings are settings with nothing behind them:
 /// the service applies each with the call and answers with the table still `ACTIVE`, so
@@ -1146,6 +1215,38 @@ fn asks_for_asynchronous_work(input: &UpdateTableInput) -> bool {
         || list_named(input.global_secondary_index_updates.as_ref())
         || list_named(input.vector_index_updates.as_ref())
         || list_named(input.replica_updates.as_ref())
+        || list_named(input.global_table_witness_updates.as_ref())
+}
+
+/// Whether this request moves PROVISIONED CAPACITY — the read and write units the table
+/// or one of its indexes serves — rather than only changing some other setting of the
+/// table.
+///
+/// "UpdateTable is an asynchronous operation" and the capacity it moves is what the
+/// service is still working on while the table reports `UPDATING`, so this is the fact a
+/// refusal of a second change to that table states
+/// ([`crate::state::Table::throughput_update_in_flight`]).
+///
+/// Three members ask for such a move: the table's own `ProvisionedThroughput`, the pair an
+/// index `Update` carries, and a change of the capacity MODE — a switch to
+/// `PAY_PER_REQUEST` withdraws the provisioned pair and a switch back sets one, which is
+/// the same move read the other way. A warm-throughput change, a table class, a stream, an
+/// SSE specification, an index create or delete and a replica update are all asynchronous
+/// work on the table that moves no capacity figure, so none of them is one.
+fn moves_provisioned_capacity(input: &UpdateTableInput) -> bool {
+    input.provisioned_throughput.is_some()
+        || input.billing_mode.is_some()
+        || input.table_throughput_mode.is_some()
+        || input
+            .global_secondary_index_updates
+            .iter()
+            .flatten()
+            .any(|update| {
+                update
+                    .update
+                    .as_ref()
+                    .is_some_and(|change| change.provisioned_throughput.is_some())
+            })
 }
 
 /// Every on-demand capacity ceiling this request names: the table's own, and the one
@@ -1204,39 +1305,11 @@ fn requested_capacities(input: &UpdateTableInput) -> impl Iterator<Item = &Provi
 
 /// The first input member present that this slice does not store, if any.
 fn unsupported_member(input: &UpdateTableInput) -> Option<&'static str> {
-    if input
-        .global_table_witness_updates
-        .as_ref()
-        .is_some_and(|updates| !updates.is_empty())
-    {
-        return Some("GlobalTableWitnessUpdates");
-    }
-    if input.multi_region_consistency.is_some() {
-        return Some("MultiRegionConsistency");
-    }
     if input.global_table_settings_replication_mode.is_some() {
         return Some("GlobalTableSettingsReplicationMode");
     }
     if input.disassociation_protection_enabled.is_some() {
         return Some("DisassociationProtectionEnabled");
-    }
-    // An index's ON-DEMAND throughput is the one member this slice does not store, so an
-    // on-demand ceiling asked for per index is "not written yet" rather than accepted and
-    // dropped. Checked here so it answers the scaffold's 501, like the table-level members
-    // above, instead of a bad-request refusal. An index's WARM throughput is stored and
-    // reported, by the same rule the table's own is.
-    for update in input.global_secondary_index_updates.iter().flatten() {
-        let on_demand = update
-            .create
-            .as_ref()
-            .is_some_and(|create| create.on_demand_throughput.is_some())
-            || update
-                .update
-                .as_ref()
-                .is_some_and(|change| change.on_demand_throughput.is_some());
-        if on_demand {
-            return Some("GlobalSecondaryIndexUpdates carrying OnDemandThroughput");
-        }
     }
     None
 }
@@ -1309,15 +1382,31 @@ fn validated_index_updates(
         };
         if !named.insert(index_name) {
             // An UPDATE list naming one index twice asks for two changes to one resource,
-            // which is a defect of the list rather than of a declaration: it keeps this
-            // member's own sentence, not the one a request DECLARING two indexes of a name
-            // earns ([`crate::state::duplicate_index_name`]).
-            return Err(crate::state::RequestError::Validation(format!(
-                "Invalid GlobalSecondaryIndexUpdates: index {index_name} is named more than once"
-            )));
+            // which is a defect of the list rather than of a declaration: AWS states the
+            // rule the list broke — one update per index at a time — and names the index
+            // it was broken over, which is not the sentence a request DECLARING two
+            // indexes of a name earns ([`crate::state::duplicate_index_name`]).
+            return Err(crate::state::RequestError::Validation(
+                one_update_per_index_message(index_name),
+            ));
         }
     }
     Ok(updates)
+}
+
+/// AWS's text for a `GlobalSecondaryIndexUpdates` list that names one index in more than
+/// one entry: the rule the list broke, with the index it was broken over as its one
+/// variable part.
+///
+/// Fixed text around that name: the sentence states how many updates of ONE index a single
+/// call carries and nothing of how many entries named it or which actions they asked for,
+/// so it reads the same for two deletes of a name, two creates of it, and an update beside
+/// either.
+fn one_update_per_index_message(index_name: &str) -> String {
+    format!(
+        "One or more parameter values were invalid: Only one global secondary index update per \
+         index is allowed simultaneously. Index: {index_name}"
+    )
 }
 
 /// Why one request asks for more index lifecycle work than a single `UpdateTable` may
@@ -1371,28 +1460,10 @@ fn online_index_limit_message(per_call: usize) -> String {
 /// can be created or deleted simultaneously per table"
 /// ([`online_index_limit_message`]) — the limit each call is held to
 /// ([`index_lifecycle_actions_over_limit`], [`vector_index_actions_over_limit`]) and the
-/// limit the TABLE is held to across calls ([`refusal_while_updating`]), which is one
+/// limit the TABLE is held to across calls ([`index_build_refusal`]), which is one
 /// figure: a second index change cannot be started while the first is still being built,
 /// whether both were asked for in one request or in two.
 const ONLINE_INDEX_ACTIONS_AT_ONCE: usize = 1;
-
-/// How an index DELETE is refused while that index is still having the storage its entries
-/// need allocated: the phase the index is in, the phases a delete of it is served in, and
-/// the table and index the caller asked about.
-///
-/// A newly created index has that storage laid down before it starts reading the items the
-/// table already held ([`crate::state::IndexBackfill`]), and only once that reading is
-/// under way — or over — can the build be cancelled; a delete that arrives first is refused
-/// as the in-use resource it addresses, and the sentence tells the caller which phase to
-/// retry in. One sentence for both kinds of index, because the phases are the build's
-/// rather than the kind's.
-fn index_allocating_message(table: &str, index: &str) -> String {
-    format!(
-        "Attempt to change a resource which is still in use: Index creation is in resource \
-         allocation phase. Retry deletion during backfilling phase or when the index is active. \
-         Table: {table} Index: {index}"
-    )
-}
 
 /// The refusal an `UpdateTable` earns from the index BUILDS already running on the table
 /// it addresses, and from the table's own unsettled update, or `None` when the request is
@@ -1408,10 +1479,13 @@ fn index_allocating_message(table: &str, index: &str) -> String {
 ///   many of a table's indexes may be built at once ([`ONLINE_INDEX_ACTIONS_AT_ONCE`]), so
 ///   it is answered the control plane's `LimitExceededException` — the code a client backs
 ///   off and retries one index at a time on, rather than the in-use code it would abort on;
-/// * a DELETE of the very index that is being built cancels that build rather than asking
-///   for a second one, so it is served — unless the index is still having the storage its
-///   entries need allocated, which cannot be released yet
-///   ([`index_allocating_message`]);
+/// * a DELETE of the very index that is being built CANCELS that build rather than asking
+///   for a second one, so it is served — cancelling a build is the escape hatch a caller
+///   that mis-specified an index has, and the index moves to `DELETING` from there;
+/// * except while a VECTOR index is still having its resources allocated, the phase every
+///   build starts in ([`crate::state::VectorIndex::in_resource_allocation`]): there is
+///   nothing allocated to take away yet, so that delete is the in-use refusal naming the
+///   phase to retry in, and the index keeps building;
 /// * everything else asked of a table that is still UPDATING is the plain in-use refusal,
 ///   over the table this request addressed.
 ///
@@ -1431,27 +1505,48 @@ fn index_build_refusal(
         })
         .into()
     };
-    // Every index of this table the clock still owes its build, whichever KIND it is: each
-    // as the name it answers to and the backfill its build is made of
-    // ([`crate::state::IndexBackfill`]). One list, because both the per-table limit and the
+    // A vector index whose build is still having its RESOURCES ALLOCATED is not yet a
+    // resource a delete can take away ([`crate::state::VectorIndex::in_resource_allocation`]),
+    // so the delete is refused with the in-use class — "you tried to update a resource that
+    // was already being updated" — and the phase the caller must wait for, before anything
+    // is staged, leaving the index exactly as it was. Once the build is reading the items
+    // the table already held, or has settled, the same delete is served below.
+    for delete in vector_index_updates
+        .iter()
+        .filter_map(|update| update.delete.as_ref())
+    {
+        if stored
+            .vector_indexes
+            .iter()
+            .any(|index| index.name == delete.index_name && index.in_resource_allocation(now))
+        {
+            return Some(in_use(format!(
+                "Attempt to change a resource which is still in use: Index creation is in \
+                 resource allocation phase. Retry deletion during backfilling phase or when \
+                 the index is active. Table: {name} Index: {}",
+                delete.index_name
+            )));
+        }
+    }
+    // Every index of this table the clock still owes its build, whichever KIND it is, as
+    // the name it answers to. One list, because both the per-table limit and the
     // cancellation below are about an index being BUILT and neither is about its kind.
-    let building: Vec<(&str, crate::state::IndexBackfill)> = stored
+    let building: Vec<&str> = stored
         .vector_indexes
         .iter()
         .filter(|index| index.status(now) == crate::state::IndexStatus::Creating)
-        .map(|index| (index.name.as_str(), index.backfill))
+        .map(|index| index.name.as_str())
         .chain(
             stored
                 .global_secondary_indexes
                 .iter()
                 .filter(|index| index.status(now) == crate::state::IndexStatus::Creating)
-                .map(|index| (index.name.as_str(), index.backfill)),
+                .map(|index| index.name.as_str()),
         )
         .collect();
     // How many of the lifecycle actions this request asks for CANCEL a build that is still
     // running, which is work on the build already in flight rather than a second one — a
     // delete naming an index of either kind that is being built.
-    let mut cancels: usize = 0;
     let deleted = index_updates
         .iter()
         .filter_map(|update| update.delete.as_ref())
@@ -1462,18 +1557,9 @@ fn index_build_refusal(
                 .filter_map(|update| update.delete.as_ref())
                 .map(|delete| delete.index_name.as_str()),
         );
-    for index_name in deleted {
-        let Some((index_name, backfill)) = building
-            .iter()
-            .find(|(building, _)| *building == index_name)
-        else {
-            continue;
-        };
-        if backfill.allocating(now) {
-            return Some(in_use(index_allocating_message(name, index_name)));
-        }
-        cancels += 1;
-    }
+    let cancels = deleted
+        .filter(|index_name| building.contains(index_name))
+        .count();
     let lifecycle = index_updates
         .iter()
         .filter(|update| update.create.is_some() || update.delete.is_some())
@@ -1497,8 +1583,17 @@ fn index_build_refusal(
         return None;
     }
     table_updating.then(|| {
+        // WHAT is still running is what the refusal states: a capacity move is reported
+        // as the table's IOPS being updated, naming the table after the fact, and every
+        // other unsettled update as the table being updated
+        // ([`crate::state::Table::throughput_update_in_flight`]).
+        let detail = if stored.throughput_update_in_flight(now) {
+            format!("Table IOPS are currently being updated. Table: {name}")
+        } else {
+            format!("Table is being updated: {name}")
+        };
         in_use(format!(
-            "Attempt to change a resource which is still in use: Table is being updated: {name}"
+            "Attempt to change a resource which is still in use: {detail}"
         ))
     })
 }
@@ -1664,10 +1759,25 @@ fn resolve_table_throughput(
             Ok(Some(throughput))
         }
         None => Err(crate::state::RequestError::Validation(
-            super::create_table::THROUGHPUT_WITHOUT_PROVISIONED_MESSAGE.to_string(),
+            THROUGHPUT_WITHOUT_PROVISIONED_ON_UPDATE_MESSAGE.to_string(),
         )),
     }
 }
+
+/// AWS's fixed text for an UPDATE that puts a table on `PROVISIONED` without stating a
+/// `ProvisionedThroughput` — and whose table carries none either, since a table already
+/// provisioned keeps its own pair.
+///
+/// "When switching from pay-per-request to provisioned capacity, initial provisioned
+/// capacity values must be set" (`UpdateTable$BillingMode`): the sentence names the BLOCK
+/// those values travel in rather than the two capacity members inside it, which is where it
+/// differs from the create's sentence for the same rule
+/// ([`super::create_table::THROUGHPUT_WITHOUT_PROVISIONED_MESSAGE`]) — a create has no
+/// stored pair to fall back on, so it complains about the members it needed, while an update
+/// complains about the member the request had to carry. It interpolates nothing.
+pub(crate) const THROUGHPUT_WITHOUT_PROVISIONED_ON_UPDATE_MESSAGE: &str =
+    "One or more parameter values were invalid: ProvisionedThroughput must be specified when \
+     BillingMode is PROVISIONED";
 
 /// The attribute definitions this request declares, refused when the list is longer
 /// than any table could keep.
@@ -1743,7 +1853,11 @@ fn merged_definitions(
 /// the new index" (`UpdateTable$AttributeDefinitions`) — a declaration beyond that asks
 /// for nothing, so the update carries on and the stored list tracks the live keys. A
 /// definition that was stored and whose index this same request deleted is dropped by
-/// the same rule, since removing an index removes its keys.
+/// the same rule, since removing an index removes its keys — and that holds from the
+/// instant the delete is ACCEPTED, so an index on its way out
+/// ([`crate::state::GlobalSecondaryIndex::being_deleted`],
+/// [`crate::state::VectorIndex::being_deleted`]) keeps no definition alive even while the
+/// table still reports it `DELETING`.
 ///
 /// The used attributes are collected ONCE into a set, so the filter costs one hash per
 /// definition rather than a walk over every schema.
@@ -1756,7 +1870,12 @@ fn retained_definitions(
     let used: ::std::collections::HashSet<&str> = table
         .key_schema
         .iter()
-        .chain(indexes.iter().flat_map(|index| index.key_schema.iter()))
+        .chain(
+            indexes
+                .iter()
+                .filter(|index| !index.being_deleted())
+                .flat_map(|index| index.key_schema.iter()),
+        )
         .chain(
             table
                 .local_secondary_indexes
@@ -1767,6 +1886,7 @@ fn retained_definitions(
         .chain(
             vector_indexes
                 .iter()
+                .filter(|index| !index.being_deleted())
                 .flat_map(crate::state::VectorIndex::consumed_attributes),
         )
         .collect();
@@ -1797,6 +1917,29 @@ fn retained_definitions(
 /// chosen by the same count ([`super::create_table::undefined_key_refusal`]): both lists
 /// where the request declared at least as many definitions as the index's key has
 /// elements, and the element left without a definition where it declared fewer.
+///
+/// Both lists are the REQUEST's own, so this is answered before the table the request
+/// names is resolved: an undeclared key attribute makes the call permanently invalid
+/// whether or not that table exists, and the not-found class would have a client retry
+/// it.
+fn check_requested_index_definitions(
+    updates: &[GlobalSecondaryIndexUpdate],
+    requested_definitions: &[AttributeDefinition],
+) -> Result<(), crate::state::RequestError> {
+    for update in updates {
+        if let Some(create) = &update.create {
+            check_index_definitions(
+                &create.index_name,
+                &create.key_schema,
+                requested_definitions,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Hold ONE index a request creates to having its key attributes declared in the
+/// `AttributeDefinitions` that request carried.
 fn check_index_definitions(
     index_name: &str,
     key_schema: &[KeySchemaElement],
@@ -1835,22 +1978,37 @@ fn definitions_required_message(index_name: &str) -> String {
     )
 }
 
+/// AWS's fixed text for a `Create` naming an index the table already carries: the whole
+/// sentence states the work that cannot be done and interpolates nothing — neither the
+/// index nor the table — so it reads the same whichever index of whichever table a request
+/// asks to create twice.
+const INDEX_ALREADY_EXISTS_MESSAGE: &str = "Attempting to create an index which already exists";
+
 /// The table's global secondary indexes after the update.
 ///
 /// A `Create` adds one (reported `CREATING` until the clock makes it `ACTIVE`), a
-/// `Delete` removes one, and an `Update` moves one's provisioned throughput and leaves
+/// `Delete` puts one on its way out — the index is KEPT in the list and reported
+/// `DELETING` ([`crate::state::GlobalSecondaryIndex::begin_deletion`]) until the clock
+/// makes the removal due ([`crate::state::Table::apply_due_index_removals`]) — and an
+/// `Update` moves one's provisioned throughput and leaves
 /// it `UPDATING` for the same span. A switch of the table's billing mode carries its
 /// indexes with it, because an index's capacity mode is the table's.
 ///
+/// Which is also why the rules about what the TABLE may carry are asked of the indexes this
+/// update leaves it KEEPING rather than of the whole list: an index on its way out takes no
+/// slot of the per-table quota, keeps no attribute definition alive and needs no capacity
+/// of its own — the same rule a VECTOR index on its way out is held by
+/// ([`resolve_vector_indexes`]).
+///
 /// `definitions` are the ones in force for the updated table — the stored ones plus the
-/// ones this request declares ([`merged_definitions`]) — and `requested_definitions` are
-/// the ones the REQUEST carried, which is the list an index this call CREATES must have
-/// its key attributes declared in ([`check_index_definitions`]).
+/// ones this request declares ([`merged_definitions`]). What the REQUEST itself declared
+/// is not read here: an index this call creates is held to having its key attributes in
+/// that list before the table is resolved at all
+/// ([`check_requested_index_definitions`]).
 fn resolve_indexes(
     table: &crate::state::Table,
     billing_mode: &str,
     definitions: &[AttributeDefinition],
-    requested_definitions: &[AttributeDefinition],
     updates: &[GlobalSecondaryIndexUpdate],
     now: ::std::time::SystemTime,
 ) -> Result<Vec<crate::state::GlobalSecondaryIndex>, crate::state::RequestError> {
@@ -1873,12 +2031,19 @@ fn resolve_indexes(
     for update in updates {
         if let Some(create) = &update.create {
             if indexes.iter().any(|index| index.name == create.index_name) {
-                return Err(crate::state::RequestError::Validation(format!(
-                    "Invalid GlobalSecondaryIndexUpdates: index {} already exists on table {}",
-                    create.index_name, table.name
-                )));
+                // AWS states the fact about the work asked for and names neither the
+                // index nor the table: the create cannot be served because that index is
+                // already there, which reads the same for every index of every table.
+                return Err(crate::state::RequestError::Validation(
+                    INDEX_ALREADY_EXISTS_MESSAGE.to_string(),
+                ));
             }
-            if indexes.len() >= crate::state::MAX_GLOBAL_SECONDARY_INDEXES {
+            if indexes
+                .iter()
+                .filter(|index| !index.being_deleted())
+                .count()
+                >= crate::state::MAX_GLOBAL_SECONDARY_INDEXES
+            {
                 return Err(crate::state::RequestError::Validation(format!(
                     "Invalid GlobalSecondaryIndexUpdates: table {} already carries the maximum \
                      of {} global secondary indexes",
@@ -1886,11 +2051,6 @@ fn resolve_indexes(
                     crate::state::MAX_GLOBAL_SECONDARY_INDEXES
                 )));
             }
-            check_index_definitions(
-                &create.index_name,
-                &create.key_schema,
-                requested_definitions,
-            )?;
             super::create_table::validated_index_key_schema(
                 &create.index_name,
                 &create.key_schema,
@@ -1900,12 +2060,19 @@ fn resolve_indexes(
                 // that kind's shape.
                 &super::create_table::IndexKeyShape::GLOBAL,
             )?;
-            super::create_table::validated_projection(&create.index_name, &create.projection)?;
+            super::create_table::validated_projection(&create.projection)?;
             let throughput = super::create_table::validated_index_throughput(
                 &create.index_name,
                 billing_mode,
                 create.provisioned_throughput.clone(),
             )?;
+            // The on-demand half of an index's capacity members, which an index of an
+            // on-demand table carries where a provisioned table's index carries the pair
+            // above. Its values and the capacity mode that admits it at all were settled
+            // with the table's own ceiling, over every ceiling this request names
+            // ([`crate::state::check_on_demand_ceilings`]).
+            let on_demand_throughput =
+                crate::state::OnDemandCeilings::default().apply(create.on_demand_throughput.as_ref());
             // An index the request names no warm throughput for keeps warm the capacity
             // it is provisioned for; one that names it is held to the same rule the
             // table-level member is ([`crate::state::resolved_warm_throughput`]).
@@ -1920,6 +2087,7 @@ fn resolve_indexes(
                 key_schema: create.key_schema.clone(),
                 projection: create.projection.clone(),
                 provisioned_throughput: throughput,
+                on_demand_throughput,
                 transient_status: crate::state::IndexStatus::Creating,
                 // An index is built when it has read what it was given to read and the
                 // table's own update has settled, so one added to a table that already
@@ -1955,43 +2123,40 @@ fn resolve_indexes(
                     &delete.index_name,
                 ));
             }
-            let before = indexes.len();
-            indexes.retain(|index| index.name != delete.index_name);
-            if indexes.len() == before {
-                // An entry naming an index the table does not carry is a lookup miss on
-                // that index ([`crate::state::lifecycle_index_not_found`]). The stored
-                // indexes are left exactly as they were, because `handle` writes nothing
-                // until this whole list resolves.
+            let Some(index) = indexes
+                .iter_mut()
+                .find(|index| index.name == delete.index_name && !index.being_deleted())
+            else {
+                // An entry naming an index the table does not carry — or one whose delete
+                // has already been accepted — is a lookup miss on that index
+                // ([`crate::state::lifecycle_index_not_found`]). The stored indexes are left
+                // exactly as they were, because `handle` writes nothing until this whole
+                // list resolves.
                 return Err(crate::state::lifecycle_index_not_found(
                     &table.name,
                     &delete.index_name,
                 ));
-            }
+            };
+            // The removal falls due when the table's own update settles, which is the span
+            // this very call reports the table `UPDATING` for: a caller that waits for the
+            // table and then describes it sees the index gone, and one that acts straight
+            // after the call sees it `DELETING`
+            // ([`crate::state::GlobalSecondaryIndex::begin_deletion`]).
+            index.begin_deletion(now + crate::state::STATUS_TRANSITION);
         }
         if let Some(change) = &update.update {
             let Some(index) = indexes
                 .iter_mut()
-                .find(|index| index.name == change.index_name)
+                .find(|index| index.name == change.index_name && !index.being_deleted())
             else {
                 // An `Update` names the index the same way a `Delete` does, so an index
-                // the table does not carry is reported with the same sentence: one
-                // index-lifecycle surface, one wording.
+                // the table does not carry — or one already on its way out — is reported
+                // with the same sentence: one index-lifecycle surface, one wording.
                 return Err(crate::state::lifecycle_index_not_found(
                     &table.name,
                     &change.index_name,
                 ));
             };
-            if change.on_demand_throughput.is_some() {
-                // Refused up front by `unsupported_member`, which answers the
-                // scaffold's 501 for it; reaching here would mean that check was
-                // bypassed, so it is an internal inconsistency rather than a bad
-                // request.
-                return Err(crate::state::RequestError::Validation(format!(
-                    "Invalid GlobalSecondaryIndexUpdates: index {} can only be updated through \
-                     ProvisionedThroughput and WarmThroughput in this emulator",
-                    change.index_name
-                )));
-            }
             let throughput = super::create_table::validated_index_throughput(
                 &change.index_name,
                 billing_mode,
@@ -2027,6 +2192,14 @@ fn resolve_indexes(
             let after = crate::state::reported_capacity(throughput.as_ref());
             index.throughput_history.record(now, &before, &after);
             index.provisioned_throughput = throughput;
+            // A ceiling the entry names is moved over the one in force, and a dimension it
+            // leaves out stays as it was, by the rule the table's own setting follows
+            // ([`crate::state::OnDemandCeilings::apply`]). A ceiling named for a table
+            // whose capacity mode is the provisioned one was refused before any of this
+            // ([`crate::state::check_on_demand_ceilings`]).
+            index.on_demand_throughput = index
+                .on_demand_throughput
+                .apply(change.on_demand_throughput.as_ref());
             // An index nobody has named a warm throughput for keeps warm the capacity it
             // is now provisioned for; one the request names it for takes what it asked.
             index.warm_throughput = crate::state::resolved_warm_throughput(
@@ -2045,7 +2218,7 @@ fn resolve_indexes(
     // mode is the table's, so every index needs one too. Refusing names the index rather
     // than leaving it reporting a capacity of zero, which a PROVISIONED index never has.
     if billing_mode == "PROVISIONED" {
-        for index in &indexes {
+        for index in indexes.iter().filter(|index| !index.being_deleted()) {
             if index.provisioned_throughput.is_none() {
                 return Err(crate::state::RequestError::Validation(
                     crate::state::index_capacity_required_message(&index.name),
@@ -2056,9 +2229,9 @@ fn resolve_indexes(
     Ok(indexes)
 }
 
-/// The table's vector indexes after the update: every one a `Delete` names is gone, and
-/// every one a `Create` names is added, `CREATING` until the clock settles it `ACTIVE` and
-/// backfilling the items the table already holds for that span
+/// The table's vector indexes after the update: every one a `Delete` names is on its way
+/// out, and every one a `Create` names is added, `CREATING` until the clock settles it
+/// `ACTIVE` and backfilling the items the table already holds for that span
 /// ([`crate::state::IndexBackfill`]).
 ///
 /// A `Delete` naming a vector index the table does not carry names a resource that is not
@@ -2066,10 +2239,19 @@ fn resolve_indexes(
 /// ([`crate::state::lifecycle_index_not_found`]), and because this resolves the whole list
 /// before `handle` writes anything, the stored indexes are left exactly as they were.
 ///
-/// An index removed from a table is removed outright, by the same rule a secondary index
-/// delete follows ([`resolve_indexes`]): the model's `IndexStatus` has no terminal
-/// `DELETING` for a description to report it in, and nothing can be searched through it
-/// again.
+/// An index a `Delete` names is KEPT in the list and marked as being removed
+/// ([`crate::state::VectorIndex::begin_deletion`]): removing it is asynchronous work on the
+/// table, so every description taken before that work falls due still reports the index,
+/// with "`DELETING` - The index is being deleted" (`VectorIndexDescription$IndexStatus`),
+/// and the entry disappears when the clock makes the removal due
+/// ([`crate::state::Table::apply_due_index_removals`]). A caller reading the response to
+/// learn the new index state can therefore tell a delete it requested from one that has
+/// finished, and from a name the table never carried.
+///
+/// Which is also why the rules about what the TABLE may carry are asked of the indexes this
+/// update leaves it KEEPING rather than of the whole list: an index on its way out takes no
+/// slot of the per-table quota, holds no dimension count against a future create and does
+/// not hold the table in the capacity mode a vector index needs.
 ///
 /// A `Create` is held to what the table can carry, exactly as `CreateTable` holds a vector
 /// index declared WITH the table: the table's capacity mode is the on-demand one
@@ -2092,14 +2274,20 @@ fn resolve_vector_indexes(
 ) -> Result<Vec<crate::state::VectorIndex>, crate::state::RequestError> {
     let mut indexes = table.vector_indexes.clone();
     for delete in updates.iter().filter_map(|update| update.delete.as_ref()) {
-        let before = indexes.len();
-        indexes.retain(|index| index.name != delete.index_name);
-        if indexes.len() == before {
+        let Some(index) = indexes
+            .iter_mut()
+            .find(|index| index.name == delete.index_name && !index.being_deleted())
+        else {
             return Err(crate::state::lifecycle_index_not_found(
                 &table.name,
                 &delete.index_name,
             ));
-        }
+        };
+        // The removal falls due when the table's own update settles, which is the span
+        // this very call reports the table `UPDATING` for: a caller that waits for the
+        // table and then describes it sees the index gone, and one that acts straight
+        // after the call sees it `DELETING`.
+        index.begin_deletion(now + crate::state::STATUS_TRANSITION);
     }
     for create in updates.iter().filter_map(|update| update.create.as_ref()) {
         let taken = indexes.iter().any(|stored| stored.name == create.index_name)
@@ -2148,12 +2336,18 @@ fn resolve_vector_indexes(
         );
     }
     // The per-table vector-index quota and the one dimension count each vector attribute
-    // may have are the TABLE's rules, so both are asked of the list this update leaves the
-    // table carrying ([`crate::state::check_vector_index_count`],
+    // may have are the TABLE's rules, so both are asked of the indexes this update leaves
+    // the table KEEPING ([`crate::state::check_vector_index_count`],
     // [`crate::state::check_vector_dimensions_agree`]): an index added here is held to
-    // exactly what one declared with the table is.
-    crate::state::check_vector_index_count(indexes.len())?;
-    crate::state::check_vector_dimensions_agree(&indexes)?;
+    // exactly what one declared with the table is, and one on its way out is held against
+    // nothing.
+    let kept: Vec<crate::state::VectorIndex> = indexes
+        .iter()
+        .filter(|index| !index.being_deleted())
+        .cloned()
+        .collect();
+    crate::state::check_vector_index_count(kept.len())?;
+    crate::state::check_vector_dimensions_agree(&kept)?;
     // A vector index exists only on an ON-DEMAND table, so the mode this very update
     // leaves the table in is what every index it will still CARRY has to hold on
     // ([`crate::state::check_vector_index_capacity_mode`]): an update that adds one to a
@@ -2162,6 +2356,6 @@ fn resolve_vector_indexes(
     // same call may switch it, because the table is left carrying none. Asked of the
     // resolved list, after the deletes and the creates above, so one rule answers all
     // three.
-    crate::state::check_vector_index_capacity_mode(billing_mode, indexes.len())?;
+    crate::state::check_vector_index_capacity_mode(billing_mode, kept.len())?;
     Ok(indexes)
 }

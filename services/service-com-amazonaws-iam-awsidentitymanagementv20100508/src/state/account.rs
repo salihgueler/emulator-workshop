@@ -471,9 +471,9 @@ pub fn organizations_entity_path_organization(entity_path: &str) -> Option<&str>
 /// strictly after the key the marker names.
 ///
 /// `Default` is NOT derived: the account does not start out empty. It starts out holding
-/// the IAM user this emulator's own long-term credential belongs to
-/// ([`Self::default`]), which is why [`Self::empty`] — the account with nothing at all in
-/// it — is a separate constructor.
+/// the IAM user this emulator's own long-term credential belongs to and the service-linked
+/// roles AWS creates with an account ([`Self::default`]), which is why [`Self::empty`] —
+/// the account with nothing at all in it — is a separate constructor.
 #[derive(Debug)]
 pub struct ComAmazonawsIamAwsidentitymanagementv20100508State {
     /// The persisted IAM users, keyed by [`name_key`] of the user name. IAM names
@@ -928,7 +928,9 @@ pub struct ComAmazonawsIamAwsidentitymanagementv20100508State {
 
 impl Default for ComAmazonawsIamAwsidentitymanagementv20100508State {
     /// The account's IAM as it stands before any request: holding the one user this
-    /// emulator's own long-term credential belongs to, and nothing else.
+    /// emulator's own long-term credential belongs to — carrying the administrator
+    /// attachment that user's reach is backed by — the roles AWS creates with the account,
+    /// and nothing else.
     ///
     /// A long-term access key belongs to an IAM USER, so the principal STS reports for a
     /// caller presenting the key the emulator publishes
@@ -952,13 +954,36 @@ impl Default for ComAmazonawsIamAwsidentitymanagementv20100508State {
     /// configuration an account IS in: each account-wide feature these properties gate is
     /// in its default state from the moment the account exists, so a read of one before a
     /// write reports that state rather than nothing.
+    ///
+    /// It holds roles for the same reason: AWS creates the service-linked roles of its
+    /// account-wide services when it creates the account, so those roles are part of the
+    /// account's configuration from the start and every enumeration of its roles reports
+    /// them ([`super::account_creation_roles`]).
     fn default() -> Self {
         let mut account = Self::empty();
         let caller = ambient_user();
-        account
-            .users
-            .insert(name_key(&caller.user_name), caller);
+        let caller_key = name_key(&caller.user_name);
+        account.users.insert(caller_key.clone(), caller);
+        // That user ADMINISTERS the account: every call its credential signs is served,
+        // whatever it asks for, because the credential carries no identity-based
+        // restriction at all (see [`super::authorization`]). What permits that is account
+        // state like any other principal's — the AWS-managed administrator policy attached
+        // to the user — so a caller that reads its own attachments
+        // (`ListAttachedUserPolicies`), audits the account's identities
+        // (`GetAccountAuthorizationDetails`), asks which identities carry that policy
+        // (`ListEntitiesForPolicy`) or simulates what the principal may do
+        // (`SimulatePrincipalPolicy`) is answered from that attachment rather than reading
+        // the account's own administrator as an identity with no permissions.
+        //
+        // The ARN is the catalog's own ([`aws_managed_policy_named`]), so the attachment
+        // names the policy every reader of it resolves, under the path AWS publishes it at.
+        if let Some(administrator) = aws_managed_policy_named(ADMINISTRATOR_ACCESS_POLICY_NAME) {
+            account
+                .user_attached_policies
+                .insert(caller_key, BTreeSet::from([administrator.arn()]));
+        }
         account.account_properties = default_account_properties();
+        super::account_creation_roles::hold_account_creation_roles(&mut account);
         account
     }
 }
@@ -1257,22 +1282,30 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
 
     /// Mint the next SAML provider's `SAMLProviderUUID`.
     ///
-    /// Unique and stable for the same reason [`next_user_id`](Self::next_user_id) is:
-    /// the counter is bijectively mixed into the suffix, and the id is minted once and
-    /// then stored with the provider.
+    /// Unique and stable for the same reason [`next_user_id`](Self::next_user_id) is: the
+    /// counter is bijectively mixed into the value, and the id is minted once and then
+    /// stored with the provider. It carries no entity-type prefix — `privateKeyIdType`
+    /// publishes none — and the member names the value a uuid, so it is the 128 bits of
+    /// [`opaque_uuid`] spelled in the uppercase hex that type's `^[A-Z0-9]+$` leaves,
+    /// 32 characters, inside its len 22..64.
     pub fn next_saml_provider_uuid(&mut self) -> String {
         self.saml_provider_uuid_seq += 1;
-        unique_id(SAML_PROVIDER_UUID_PREFIX, self.saml_provider_uuid_seq)
+        opaque_uuid(SAML_PROVIDER_UUID_FAMILY_KEY, self.saml_provider_uuid_seq)
     }
 
     /// Mint the next uploaded SAML private key's `KeyId`.
     ///
-    /// Unique and stable for the same reason
-    /// [`next_saml_provider_uuid`](Self::next_saml_provider_uuid) is, and drawn from its
-    /// own counter and prefix so a key id is never a provider uuid.
+    /// The same opaque id family as
+    /// [`next_saml_provider_uuid`](Self::next_saml_provider_uuid) — both members target
+    /// `privateKeyIdType` — drawn from its own counter under its own family key, so a key
+    /// id is never a provider uuid.
     pub fn next_saml_private_key_id(&mut self) -> String {
         self.saml_private_key_id_seq += 1;
-        unique_id(SAML_PRIVATE_KEY_ID_PREFIX, self.saml_private_key_id_seq)
+        opaque_id(
+            SAML_PRIVATE_KEY_ID_FAMILY_KEY,
+            self.saml_private_key_id_seq,
+            PRIVATE_KEY_ID_CHARACTERS,
+        )
     }
 
     /// Mint the next server certificate's `ServerCertificateId`.
@@ -1347,6 +1380,22 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
             organization.organization_id == organization_id
                 && organization.management_account_id == account_id
         })
+    }
+
+    /// Whether `account_id` is the MANAGEMENT ACCOUNT of its organization at all — the
+    /// question an operation served only to such an account is decided by when the request
+    /// names no organization of its own.
+    ///
+    /// "To call this operation, you must be signed in to the management account in your
+    /// organization" (`GetOrganizationsAccessReport`): a read addressed by a job id alone
+    /// names no organization, so what it requires of the caller is exactly this — false for a
+    /// standalone account and for a member account, true for the management account of the
+    /// one organization this store holds. [`Self::manages_organization`] is the same question
+    /// for a request that DOES name one.
+    pub fn manages_its_organization(&self, account_id: &str) -> bool {
+        self.organization
+            .as_ref()
+            .is_some_and(|organization| organization.management_account_id == account_id)
     }
 
     /// The organization `account_id` may read and change centralized root access for, or
@@ -1525,6 +1574,33 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
             return None;
         }
         service_provisioned_role(role_name)
+    }
+
+    /// Whether this account's IAM holds a role whose ARN is `role_arn` — the question
+    /// another service asks when it has to resolve an IAM role a document it was handed
+    /// names before it stores that document.
+    ///
+    /// Resolved exactly the way the role REPORT resolves a role, so what EXISTS is one
+    /// reading: the account's own record first, and failing that the record the owning
+    /// service keeps provisioned under a published service-linked role name
+    /// ([`Self::provisioned_role`]). A role no caller created is still a role IAM reports,
+    /// so a document naming it names an identity that exists; a role the account has given
+    /// up stops resolving here the instant it stops resolving there.
+    ///
+    /// The ARN is compared IN FULL, so a value naming a role of another account, or the
+    /// published name under a path IAM holds nothing under, resolves to nothing.
+    ///
+    /// A READ: the store is only consulted.
+    pub fn holds_role_arn(&self, role_arn: &str) -> bool {
+        if self.roles.values().any(|role| role.arn == role_arn) {
+            return true;
+        }
+        // The role NAME an ARN of this account carries is the tree's one reading of that
+        // form (`service_common::iam_role::role_name`), which is also how the caller
+        // decided the value names a role at all.
+        ::service_common::iam_role::role_name(role_arn)
+            .and_then(|role_name| self.provisioned_role(role_name))
+            .is_some_and(|role| role.arn == role_arn)
     }
 
     /// Record that the account has given up the service-linked role keyed by `role_key`:
@@ -2423,6 +2499,23 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
         for record in self.signing_certificates.values_mut() {
             if record.user_key == from_key {
                 record.user_key = to_key.clone();
+            }
+        }
+        for record in self.ssh_public_keys.values_mut() {
+            if record.user_key == from_key {
+                record.user_key = to_key.clone();
+            }
+        }
+        // An MFA device is in use BY the user it was enabled for, of either kind the account
+        // keeps, so the devices it holds move with it exactly as its other credentials do.
+        for device in self.virtual_mfa_devices.values_mut() {
+            if device.user_key.as_deref() == Some(from_key) {
+                device.user_key = Some(to_key.clone());
+            }
+        }
+        for security_key in self.fido_security_keys.values_mut() {
+            if security_key.user_key == from_key {
+                security_key.user_key = to_key.clone();
             }
         }
         for credential in self.service_specific_credentials.values_mut() {

@@ -209,10 +209,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 ));
             }
             if prefix_list_name.chars().count() > state::MAX_PREFIX_LIST_NAME_CHARS {
-                return Err(state::invalid_parameter_value(format!(
-                    "prefixListName accepts at most {max} characters",
-                    max = state::MAX_PREFIX_LIST_NAME_CHARS,
-                )));
+                return Err(state::invalid_parameter_value(
+                    state::prefix_list_name_too_long_message(),
+                ));
             }
             if prefix_list_name.starts_with(state::RESERVED_PREFIX_LIST_NAME_PREFIX) {
                 return Err(state::invalid_parameter_value(format!(
@@ -291,10 +290,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     // publishes and its one wording of that refusal, which the delete of such
                     // a list answers too.
                     if state::region_publishes_prefix_list(&region, &input.prefix_list_id) {
-                        return Err(state::published_prefix_list_unsupported(
-                            &input.prefix_list_id,
-                            "modified",
-                        ));
+                        return Err(state::published_prefix_list_unsupported());
                     }
                     return Err(prefix_list_not_found(&input.prefix_list_id));
                 }

@@ -77,22 +77,65 @@ pub mod query_logging;
 /// not lie within that zone is refused with.
 pub mod alias_target_zones;
 
-pub use alias_target_zones::alias_target_zone_problem;
+/// Which service's resource answers at the ADDRESS an `AliasTarget` names, which
+/// is what an address target is held against.
+pub mod alias_target_planes;
 
-use crate::ops::types::change_cidr_collection_types::CidrCollectionVersionMismatchException;
+/// The AUTHORITATIVE DNS of this service's public hosted zones: the address the name servers a
+/// zone is delegated to answer at, and the DNS message one of them answers a query with.
+pub mod authoritative_dns;
+
+/// The health check SOURCE a private health check's probes are sent from, and the lifecycle
+/// status one moves through.
+pub mod health_check_source;
+
+/// The protection a zone holds for the record sets with one name and type, and what a
+/// change to a protected record set is refused with.
+pub mod record_set_protection;
+
+/// The change batches a zone's history retains, and the tier feature that decides whether a
+/// caller may read them.
+pub mod change_history;
+
+/// The ledger a zone's change history is kept in: its retention, its one appender and the
+/// lazy walk a reader takes over it.
+pub mod change_ledger;
+
+/// Which change guardrails a zone has turned on, and how a request naming some of them is
+/// applied to that set.
+pub mod change_guardrails;
+
+/// The tree of names INSIDE one hosted zone: the wildcard record set that answers for a name
+/// the zone holds no record of its own at, and the delegation where the zone's own authority
+/// ends.
+pub mod zone_tree;
+
+/// The record data the record sets a traffic policy instance materialises answer with: the
+/// endpoints the policy document's own graph routes a query to.
+pub mod traffic_policy_endpoints;
+
+pub use alias_target_planes::alias_target_served_by;
+pub use alias_target_zones::{alias_target_not_found, alias_target_zone_problem};
+
+use crate::ops::types::change_cidr_collection_types::{
+    CidrBlockInUseException, CidrCollectionVersionMismatchException,
+};
 use crate::ops::types::create_cidr_collection_types::CidrCollection;
 use crate::ops::types::list_cidr_blocks_types::CidrBlockSummary;
 use crate::ops::types::create_reusable_delegation_set_types::HostedZoneNotFound;
+use crate::ops::types::update_traffic_policy_instance_types::ConflictingTypes;
 use crate::ops::types::delete_vpc_association_authorization_types::VPCAssociationAuthorizationNotFound;
-use crate::ops::types::get_change_types::NoSuchChange;
 use crate::ops::types::shared_types::{
-    ChangeInfo, CloudWatchAlarmConfiguration, ConflictingDomainExists, DelegationSet, HealthCheck,
-    HealthCheckConfig,
-    HealthCheckObservation, HostedZone, HostedZoneConfig, HostedZoneFeatures,
+    ChangeGuardrail, ChangeInfo, CloudWatchAlarmConfiguration, ConflictingDomainExists,
+    DelegationSet, HealthCheck,
+    HealthCheckConfig, HostedZoneConfig, HostedZoneFeatures, NoSuchChange,
+    HealthCheckObservation, HostedZone,
     InvalidInput,
     InvalidPaginationToken, InvalidTrafficPolicyDocument, KeySigningKey, NoSuchCidrCollectionException,
     NoSuchDelegationSet,
-    NoSuchHealthCheck, NoSuchHostedZone, NoSuchTrafficPolicy, NoSuchTrafficPolicyInstance,
+    NoSuchHealthCheck, NoSuchHealthCheckSource, NoSuchHostedZone, NoSuchTrafficPolicy,
+    NoSuchTrafficPolicyInstance,
+    AlarmIdentifier,
     GeoLocationDetails, QueryLoggingConfig,
     ResourceRecordSet, ResourceTagSet, StatusReport, Tag, TrafficPolicy, TrafficPolicyInstance, VPC,
     HEALTH_CHECK_REGION_VALUES, R_R_TYPE_VALUES, V_P_C_REGION_VALUES,
@@ -139,6 +182,50 @@ pub const ACCELERATED_RECOVERY_DISABLING: &str = "DISABLING";
 /// The status of a zone whose accelerated recovery is off
 /// (`AcceleratedRecoveryStatus$DISABLED`).
 pub const ACCELERATED_RECOVERY_DISABLED: &str = "DISABLED";
+
+/// The tier an ordinary hosted zone is in.
+///
+/// A zone's tier is not in the model at all: it is read off the `HostedZoneTier` Route 53
+/// answers a hosted-zone projection's `Config` with. This API version (2013-04-01) carries
+/// no operation that creates a zone in another tier or moves one between tiers, so every
+/// zone this store holds is created in this one — and the tier is held ON the zone rather
+/// than answered as a constant by the projection, so the day an operation can set it,
+/// every projection already reports what was set.
+pub const HOSTED_ZONE_TIER_STANDARD: &str = "STANDARD";
+
+/// The tier that includes Change History.
+///
+/// `HostedZoneTier`'s own documentation: "`ADVANCED` is a tier that includes Change History
+/// and offers more optional features". `UpdateHostedZoneTier` is the operation that moves a
+/// zone into it, and the zone's own tier is what every projection and every change-history
+/// read is derived from ([`change_history::is_enabled`]).
+pub const HOSTED_ZONE_TIER_ADVANCED: &str = "ADVANCED";
+
+/// The change guardrails Route 53 defines, in the order a hosted-zone projection reports
+/// them in.
+///
+/// A guardrail is a check Route 53 can apply to a change before it accepts it, and the set
+/// is the SERVICE's, not the caller's: the names are the values of the model's
+/// `ChangeGuardrailName` enum, and the ORDER is the one Route 53 answers the
+/// `ChangeGuardrails` container of a hosted-zone projection in, which is not the order the
+/// enum declares them in. Whether one is ON is per-ZONE state
+/// ([`StoredZone::enabled_change_guardrails`]); this is the catalog of what there is to
+/// report.
+pub const CHANGE_GUARDRAILS: &[&str] = &[
+    "NS_OCCLUSION_CHECK",
+    "NS_DELEGATION_AUTHORITY_CHECK",
+    "NS_FORMAT_CHECK",
+    "ALIAS_TARGET_CHECK",
+    "ACTIVE_RECORD_CHECK",
+    "ACTIVE_DELEGATION_CHECK",
+];
+
+/// The status of a change guardrail that is on for a hosted zone.
+pub const CHANGE_GUARDRAIL_ENABLED: &str = "ENABLED";
+
+/// The status of a change guardrail that is off for a hosted zone, which is how every zone
+/// is created.
+pub const CHANGE_GUARDRAIL_DISABLED: &str = "DISABLED";
 
 /// The public-DNS fallback status of a hosted zone the feature is on for.
 pub const PUBLIC_DNS_FALLBACK_ENABLED: &str = "ENABLED";
@@ -479,6 +566,10 @@ pub const ACCOUNT_LIMIT_MAX_TRAFFIC_POLICIES: &str = "MAX_TRAFFIC_POLICIES_BY_OW
 pub const ACCOUNT_LIMIT_MAX_TRAFFIC_POLICY_INSTANCES: &str =
     "MAX_TRAFFIC_POLICY_INSTANCES_BY_OWNER";
 
+/// The `AccountLimitType` naming the account's health-check-source quota
+/// (`AccountLimitType` enum).
+pub const ACCOUNT_LIMIT_MAX_HEALTH_CHECK_SOURCES: &str = "MAX_HEALTH_CHECK_SOURCES_BY_OWNER";
+
 /// The `HostedZoneLimitType` naming one zone's record-set quota
 /// (`HostedZoneLimitType` enum).
 pub const HOSTED_ZONE_LIMIT_MAX_RRSETS: &str = "MAX_RRSETS_BY_ZONE";
@@ -495,6 +586,8 @@ pub const REUSABLE_DELEGATION_SET_LIMIT_MAX_ZONES: &str = "MAX_ZONES_BY_REUSABLE
 pub const TAG_RESOURCE_TYPE_HOSTED_ZONE: &str = "hostedzone";
 /// The `TagResourceType` naming a health check (`TagResourceType` enum).
 pub const TAG_RESOURCE_TYPE_HEALTH_CHECK: &str = "healthcheck";
+/// The `TagResourceType` naming a health check source (`TagResourceType` enum).
+pub const TAG_RESOURCE_TYPE_HEALTH_CHECK_SOURCE: &str = "healthchecksource";
 
 /// The refusal text `CreateHostedZone` answers a `CallerReference` that already
 /// names a zone with (`HostedZoneAlreadyExists`, HTTP 409).
@@ -515,13 +608,16 @@ pub const HOSTED_ZONE_ALREADY_EXISTS_MESSAGE: &str =
 ///
 /// A CONSTANT, naming neither the caller reference nor the set the reference
 /// already names, for the same reason [`HOSTED_ZONE_ALREADY_EXISTS_MESSAGE`] is
-/// one: the shape's own documentation states the rule without either ("A
-/// delegation set with the same owner and caller reference combination has
-/// already been created"), and the set's id is server-generated. The set the
-/// reference names is in state, where a delegation-set read reports it.
+/// one: the sentence states the rule without either, and the set's id is
+/// server-generated. The set the reference names is in state, where a
+/// delegation-set read reports it.
+///
+/// The error shape's own documentation ("A delegation set with the same owner and
+/// caller reference combination has already been created") documents the CLASS
+/// rather than the sentence the service puts on the wire, so it is not what this
+/// constant carries.
 pub const DELEGATION_SET_ALREADY_CREATED_MESSAGE: &str =
-    "A delegation set with the same owner and caller reference combination has already been \
-     created.";
+    "A delegation set has already been created with the specified caller reference.";
 
 /// The refusal text `CreateReusableDelegationSet` answers a hosted zone whose
 /// name servers already belong to a reusable delegation set with
@@ -937,16 +1033,6 @@ pub struct StoredZone {
     /// adds one and `DeleteKeySigningKey` the one that removes it, and the zone
     /// holds at most [`MAX_KEY_SIGNING_KEYS_PER_ZONE`] of them.
     pub key_signing_keys: BTreeMap<String, KeySigningKey>,
-    /// Whether deletion protection is enabled for this zone, as a hosted-zone
-    /// read reports it.
-    ///
-    /// A zone is created WITHOUT deletion protection, and this API version
-    /// (2013-04-01) carries no operation that turns it on, so every zone this
-    /// store holds reports it off — exactly as Route 53 reports a zone created
-    /// without it. It is held on the zone rather than answered as a constant by
-    /// the read, so the day an operation can set it, the read already reports
-    /// what was set.
-    pub deletion_protection_enabled: bool,
     /// The bare id of the reusable delegation set this zone's name servers come
     /// from, when it was created in one (`CreateHostedZone$DelegationSetId`).
     ///
@@ -978,106 +1064,174 @@ pub struct StoredZone {
     /// reports what was set. Which zones report it at all follows from the zone
     /// itself ([`StoredZone::public_dns_fallback_status`]).
     pub public_dns_fallback_enabled: bool,
+    /// The tier this zone is in — the state a hosted-zone projection reports as
+    /// `HostedZoneTier` inside `Config`.
+    ///
+    /// Every zone is created in [`HOSTED_ZONE_TIER_STANDARD`], the one tier this API
+    /// version (2013-04-01) can put a zone in, and is held ON the zone rather than
+    /// answered as a constant by the projection, so the day an operation can set it, every
+    /// projection already reports what was set. Which projections report it at all follows
+    /// from the zone itself ([`StoredZone::hosted_zone_tier`]).
+    pub tier: String,
+    /// The change guardrails turned ON for this zone, by name — the state a hosted-zone
+    /// projection reports as each guardrail's `Status` inside `Features`.
+    ///
+    /// A zone is created with none of them on: `CreateHostedZone` carries no guardrail
+    /// input, so every guardrail of the published set ([`CHANGE_GUARDRAILS`]) is off for a
+    /// new zone, and this API version carries no operation that turns one on. Held ON the
+    /// zone, like the signing flag and the tags beside it, so deleting the zone takes its
+    /// guardrail state with it and no second record can disagree about it; what a
+    /// projection reports for one guardrail is derived from this set
+    /// ([`StoredZone::change_guardrail_status`]).
+    pub enabled_change_guardrails: BTreeSet<String>,
+    /// When this zone was created, in milliseconds since the Unix epoch: where its change
+    /// history begins, and the instant `RetentionStartsAt` reports for a zone whose tier
+    /// includes Change History.
+    ///
+    /// Every batch submitted against the zone is retained from here on
+    /// ([`StoredZone::change_batches`]), whatever tier the zone is in — the batch
+    /// `CreateHostedZone` itself submits included, which is why
+    /// `ChangeBatchSummary$Operation` can report that operation — and the tier decides only
+    /// whether a READ may report them ([`change_history`]).
+    pub created_at_millis: i64,
+    /// The protections this zone holds, keyed — and therefore ordered — by the (record name,
+    /// record type) pair each one protects (see [`record_set_protection`]).
+    ///
+    /// Held ON the zone, like the record sets and tags beside it, so deleting the zone takes
+    /// its protections with it and no second map can disagree about which zone they belong
+    /// to. Bounded by [`record_set_protection::MAX_PROTECTIONS_PER_ZONE`].
+    pub protections: BTreeMap<record_set_protection::ProtectionKey, record_set_protection::StoredProtection>,
+    /// The change batches submitted against this zone, oldest first — the ledger the
+    /// change-history reads report (see [`change_history`]).
+    ///
+    /// Appended to by every operation that submits a batch, whatever tier the zone is in,
+    /// and bounded by [`change_ledger::MAX_RETAINED_CHANGE_BATCHES`].
+    pub change_batches: VecDeque<change_history::StoredChangeBatch>,
 }
 
 impl StoredZone {
-    /// The modelled `HostedZone`, with a LIVE `ResourceRecordSetCount`.
+    /// The `HostedZone` a SINGLE-ZONE projection reports this zone as, with a LIVE
+    /// `ResourceRecordSetCount` — what the create, the single read and the comment update
+    /// all answer with, so the three cannot disagree about one zone.
     ///
-    /// `Config` is ALWAYS present: `HostedZoneConfig$PrivateZone` is a boolean
-    /// with `@default false`, so the zone's private flag always has a value to
-    /// report, and Route 53 answers every hosted-zone read with the `Config`
-    /// container carrying it — including for a public zone created with no
-    /// `HostedZoneConfig` at all. `Comment`, which has no default, is reported
-    /// only when the zone holds one; that is the member the `HostedZone$Config`
-    /// documentation ("the Config and Comment elements don't appear in the
-    /// response") is about.
+    /// Every member is the state the zone HOLDS, and a member is reported exactly where
+    /// the zone has that state to report, so a projection never answers a default for
+    /// state the zone does not have:
+    ///
+    /// * `Config` is ALWAYS present: `HostedZoneConfig$PrivateZone` is a boolean with
+    ///   `@default false`, so the zone's private flag always has a value to report —
+    ///   including for a public zone created with no `HostedZoneConfig` at all. `Comment`,
+    ///   which has no default, is reported only when the zone holds one; that is the
+    ///   member the `HostedZone$Config` documentation ("the Config and Comment elements
+    ///   don't appear in the response") is about. Beside them it carries the zone's TIER
+    ///   ([`StoredZone::hosted_zone_tier`]).
+    /// * `Features` is ALWAYS present too, carrying the status of each feature that
+    ///   applies to the zone ([`StoredZone::to_hosted_zone_features`]) — so a zone none of
+    ///   them applies to carries the container EMPTY rather than not at all.
     pub fn to_hosted_zone(&self) -> HostedZone {
-        let config = Some(HostedZoneConfig {
-            comment: self.comment.clone(),
-            private_zone: self.private_zone,
-        });
         HostedZone {
             id: format!("{HOSTED_ZONE_PREFIX}{}", self.id),
             name: self.name.clone(),
             caller_reference: self.caller_reference.clone(),
-            config,
+            config: Some(self.to_hosted_zone_config()),
             resource_record_set_count: Some(self.records.len() as i64),
             // Read off the zone through the one projection of this marker: a zone another
             // service created for one of its own resources reports that service and the
             // resource on every hosted-zone read, and a zone a client created for itself
             // reports none.
             linked_service: linked_service::of_zone(self),
-            // Read off the zone, so what the last accepted features update left
-            // is what every hosted-zone read reports — and nothing at all for a zone no
-            // feature is configured on ([`StoredZone::reported_features`]).
-            features: self.reported_features(),
+            // Read off the zone, so what the last accepted features update left, and the
+            // posture of every other feature the zone has one for, is what every
+            // single-zone projection reports.
+            features: Some(self.to_hosted_zone_features()),
         }
     }
 
     /// The `HostedZone` the ACCOUNT-WIDE listing projects this zone as.
     ///
-    /// The same zone as [`StoredZone::to_hosted_zone`], down to one member: the
-    /// listing reports every zone's public-DNS fallback POSTURE, so a client
-    /// enumerating the account reads each zone's posture off the listing instead
-    /// of having to tell "the feature is off for this zone" from "this row
-    /// reports no feature state at all" ([`StoredZone::listed_features`]). The
-    /// single-zone readers keep the projection they answer with, which carries
-    /// the features something configured on the zone.
+    /// The same zone as [`StoredZone::to_hosted_zone`], down to the two containers a ROW
+    /// of the listing reports less of than the zone's own read: a row's `Config` carries
+    /// the zone's comment and private flag but not the tier it is in, and its `Features`
+    /// reports every zone's public-DNS fallback POSTURE — so a client enumerating the
+    /// account reads each zone's posture off the listing instead of having to tell "the
+    /// feature is off for this zone" from "this row reports no feature state at all"
+    /// ([`StoredZone::listed_features`]). The single-zone readers keep the projection they
+    /// answer with, which carries every feature status and the tier the zone itself has.
     pub fn to_listed_hosted_zone(&self) -> HostedZone {
         HostedZone {
+            config: Some(self.to_listed_hosted_zone_config()),
             features: self.listed_features(),
             ..self.to_hosted_zone()
         }
     }
 
-    /// The `Features` the account-wide listing reports for this zone: the
-    /// statuses every hosted-zone projection carries, plus the public-DNS
-    /// fallback posture the zone is in.
-    ///
-    /// Every zone HAS that posture, whether or not anything configured the
-    /// feature on it ([`StoredZone::public_dns_fallback_posture`]), so every
-    /// listed zone carries the container and no listed zone carries it empty.
-    pub fn listed_features(&self) -> Option<HostedZoneFeatures> {
-        let features = HostedZoneFeatures {
-            public_dns_fallback_status: Some(self.public_dns_fallback_posture().to_string()),
-            ..self.to_hosted_zone_features()
-        };
-        Self::features_with_a_status(features)
+    /// The `Config` a ROW of the account-wide listing reports for this zone: the comment
+    /// it holds and its private flag, and no tier (see
+    /// [`StoredZone::to_listed_hosted_zone`]).
+    pub fn to_listed_hosted_zone_config(&self) -> HostedZoneConfig {
+        HostedZoneConfig {
+            hosted_zone_tier: None,
+            ..self.to_hosted_zone_config()
+        }
     }
 
-    /// The `Features` a hosted-zone projection reports for this zone, and NOTHING for a zone
-    /// no feature of the container is configured on.
+    /// The `Config` a single-zone projection reports for this zone: the comment it holds
+    /// and its private flag, plus the tier it is in.
+    pub fn to_hosted_zone_config(&self) -> HostedZoneConfig {
+        HostedZoneConfig {
+            comment: self.comment.clone(),
+            private_zone: self.private_zone,
+            // Read off the zone, so whatever puts a zone in a tier moves what every
+            // projection reports by itself.
+            hosted_zone_tier: self.hosted_zone_tier().map(str::to_string),
+        }
+    }
+
+    /// The tier a projection reports for this zone: the tier the zone is in, and NOTHING
+    /// for a private zone.
+    ///
+    /// A tier is a property of a zone ANSWERED on the public internet: a private hosted
+    /// zone is "visible only in the VPCs that you specify"
+    /// (`HostedZoneConfig$PrivateZone`), so it is in no tier and a projection of it reports
+    /// none rather than a default — the same rule that decides which feature statuses it
+    /// reports ([`StoredZone::to_hosted_zone_features`]).
+    pub fn hosted_zone_tier(&self) -> Option<&str> {
+        (!self.private_zone).then_some(self.tier.as_str())
+    }
+
+    /// The `Features` the account-wide listing reports for this zone: the public-DNS
+    /// fallback posture the zone is in, plus the status of the feature something
+    /// CONFIGURED on it.
+    ///
+    /// Every zone HAS that posture, whether or not anything configured the feature on it
+    /// ([`StoredZone::public_dns_fallback_posture`]), so every listed zone carries the
+    /// container and no listed zone carries it empty.
+    pub fn listed_features(&self) -> Option<HostedZoneFeatures> {
+        Some(HostedZoneFeatures {
+            accelerated_recovery_status: self
+                .configured_accelerated_recovery_status()
+                .map(str::to_string),
+            failure_reasons: None,
+            public_dns_fallback_status: Some(self.public_dns_fallback_posture().to_string()),
+            change_history: None,
+            change_guardrails: None,
+        })
+    }
+
+    /// The `Features` container's CONTENTS for a single-zone projection of this zone: the
+    /// status of every feature of the container that APPLIES to the zone.
     ///
     /// `HostedZone$Features` carries "the features configuration for the hosted zone,
-    /// including accelerated recovery settings and status information": a zone that has no
-    /// such configuration has no features to report, so the container is left out of the
-    /// answer rather than reported empty. Whether it appears follows from the ZONE and not
-    /// from the operation that projected it, so the create, the single read, the comment
-    /// update and both account-wide listings all report the same zone the same way.
-    pub fn reported_features(&self) -> Option<HostedZoneFeatures> {
-        Self::features_with_a_status(self.to_hosted_zone_features())
-    }
-
-    /// The container itself when it carries a status, and NOTHING when it
-    /// carries none: the member is optional, so a zone with nothing to report in
-    /// it is answered without it rather than with an empty container, whichever
-    /// projection built the container.
-    fn features_with_a_status(features: HostedZoneFeatures) -> Option<HostedZoneFeatures> {
-        let configured = features.accelerated_recovery_status.is_some()
-            || features.failure_reasons.is_some()
-            || features.public_dns_fallback_status.is_some();
-        configured.then_some(features)
-    }
-
-    /// The `Features` container's CONTENTS for this zone: the status of each feature the
-    /// container covers that the zone HAS one for.
-    ///
-    /// Which statuses it carries is what the zone's state decides: the
-    /// accelerated-recovery status the zone is in or moving to, once a features
-    /// update has configured the feature on it (`UpdateHostedZoneFeatures`, the one
-    /// operation that configures one); the public-DNS fallback status of a zone the
-    /// feature is turned on for ([`StoredZone::public_dns_fallback_status`]); and no
-    /// `FailureReasons`, because no features change this store accepts fails.
+    /// including accelerated recovery settings and status information", and which of them
+    /// a zone has is what the zone's own state decides: the accelerated-recovery status it
+    /// is in or moving to ([`StoredZone::accelerated_recovery_status`]), the status of each
+    /// change guardrail Route 53 defines ([`StoredZone::to_change_guardrails`]), the
+    /// public-DNS fallback status of a zone the feature is turned on for
+    /// ([`StoredZone::public_dns_fallback_status`]), and no `FailureReasons`, because no
+    /// features change this store accepts fails. A PRIVATE zone has none of them — it is
+    /// answered only inside its VPCs, which is why accelerated recovery cannot be
+    /// configured on one (`crate::ops::update_hosted_zone_features`) — so its container is
+    /// EMPTY.
     pub fn to_hosted_zone_features(&self) -> HostedZoneFeatures {
         HostedZoneFeatures {
             accelerated_recovery_status: self.accelerated_recovery_status().map(str::to_string),
@@ -1085,19 +1239,72 @@ impl StoredZone {
             // Reported only for a zone the feature is turned ON for: see
             // [`StoredZone::public_dns_fallback_status`].
             public_dns_fallback_status: self.public_dns_fallback_status().map(str::to_string),
+            // The status of Change History, which the zone's TIER decides, and for a zone it
+            // is on for the instant its history can be read from. Reported only for a zone
+            // that is in a tier at all, for the same reason the statuses above are.
+            change_history: self
+                .hosted_zone_tier()
+                .map(|_| change_history::feature(self)),
+            change_guardrails: self.to_change_guardrails(),
         }
     }
 
-    /// The `AcceleratedRecoveryStatus` this zone has, and `None` for a zone no
-    /// features update has configured the feature on.
+    /// The `AcceleratedRecoveryStatus` a single-zone projection reports for this zone: the
+    /// status it is in or moving to, the OFF status while nothing has configured the
+    /// feature, and NOTHING for a private zone, which the feature does not apply to.
     ///
     /// Derived from the setting the last accepted update left and the clock (see
-    /// [`AcceleratedRecovery::status`]), so a zone still moving to its setting
-    /// reports the moving status without anyone advancing it.
+    /// [`AcceleratedRecovery::status`]), so a zone still moving to its setting reports the
+    /// moving status without anyone advancing it.
     pub fn accelerated_recovery_status(&self) -> Option<&'static str> {
+        if self.private_zone {
+            return None;
+        }
+        Some(
+            self.configured_accelerated_recovery_status()
+                .unwrap_or(ACCELERATED_RECOVERY_DISABLED),
+        )
+    }
+
+    /// The `AcceleratedRecoveryStatus` an accepted features update left on this zone, and
+    /// `None` for a zone no update has configured the feature on.
+    pub fn configured_accelerated_recovery_status(&self) -> Option<&'static str> {
         self.accelerated_recovery
             .as_ref()
             .map(AcceleratedRecovery::status)
+    }
+
+    /// The change-guardrail statuses a single-zone projection reports for this zone: one
+    /// entry per guardrail Route 53 defines ([`CHANGE_GUARDRAILS`]), in the order it
+    /// publishes them, each carrying that guardrail's status ON THIS ZONE — and NOTHING for
+    /// a private zone, which the guardrails do not apply to (see
+    /// [`StoredZone::to_hosted_zone_features`]).
+    pub fn to_change_guardrails(&self) -> Option<Vec<ChangeGuardrail>> {
+        if self.private_zone {
+            return None;
+        }
+        Some(
+            CHANGE_GUARDRAILS
+                .iter()
+                .map(|guardrail| ChangeGuardrail {
+                    name: (*guardrail).to_string(),
+                    status: self.change_guardrail_status(guardrail).to_string(),
+                })
+                .collect(),
+        )
+    }
+
+    /// The status of one change guardrail on this zone: the on status while the zone has
+    /// it turned on, the off status while it does not.
+    ///
+    /// Derived from the zone's own state, like [`StoredZone::serve_signature`] beside it,
+    /// so whatever turns a guardrail on moves what every projection reports by itself.
+    pub fn change_guardrail_status(&self, guardrail: &str) -> &'static str {
+        if self.enabled_change_guardrails.contains(guardrail) {
+            CHANGE_GUARDRAIL_ENABLED
+        } else {
+            CHANGE_GUARDRAIL_DISABLED
+        }
     }
 
     /// The public-DNS fallback status a hosted-zone projection reports for this
@@ -1741,6 +1948,47 @@ pub fn health_check_config_with_defaults(config: &HealthCheckConfig) -> HealthCh
     filled
 }
 
+/// Whether two `HealthCheckConfig`s describe the SAME health check, member by member.
+///
+/// `CreateHealthCheck` recognises a REPEATED request by its `CallerReference` plus "the same
+/// settings as a previous request", and tells it from one that reuses the reference with
+/// "one or more values that differ", so the two configurations have to be compared as
+/// wholes. Written out member by member rather than derived, because the modelled shapes
+/// carry only the traits the generator renders onto them: a member the model adds is a
+/// member this comparison has to be taught, and the compiler says so.
+pub fn health_check_config_eq(left: &HealthCheckConfig, right: &HealthCheckConfig) -> bool {
+    left.ip_address == right.ip_address
+        && left.port == right.port
+        && left.r#type == right.r#type
+        && left.resource_path == right.resource_path
+        && left.fully_qualified_domain_name == right.fully_qualified_domain_name
+        && left.search_string == right.search_string
+        && left.request_interval == right.request_interval
+        && left.failure_threshold == right.failure_threshold
+        && left.measure_latency == right.measure_latency
+        && left.inverted == right.inverted
+        && left.disabled == right.disabled
+        && left.health_threshold == right.health_threshold
+        && left.child_health_checks == right.child_health_checks
+        && left.enable_sni == right.enable_sni
+        && left.regions == right.regions
+        && alarm_identifier_eq(left.alarm_identifier.as_ref(), right.alarm_identifier.as_ref())
+        && left.insufficient_data_health_status == right.insufficient_data_health_status
+        && left.routing_control_arn == right.routing_control_arn
+        && left.endpoint_type == right.endpoint_type
+        && left.health_check_source_id == right.health_check_source_id
+}
+
+/// Whether two configurations name the same CloudWatch alarm, which is the one structured
+/// member of a `HealthCheckConfig`.
+fn alarm_identifier_eq(left: Option<&AlarmIdentifier>, right: Option<&AlarmIdentifier>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => left.region == right.region && left.name == right.name,
+        _ => false,
+    }
+}
+
 /// Whether a string member of a `HealthCheckConfig` carries a value at all.
 ///
 /// Every one of those members is modelled with a minimum length of 0, so an
@@ -1828,6 +2076,37 @@ pub fn health_check_config_problem(config: &HealthCheckConfig) -> Option<String>
         }
         _ => None,
     }
+}
+
+/// The refusal text a CALCULATED configuration that names one child health check
+/// more than once is answered with (`InvalidInput`, HTTP 400).
+///
+/// A CONSTANT: the sentence carries no request or state value at all — it names
+/// neither the repeated id nor how often it was repeated — and it words the
+/// refusal for every operation that persists a configuration, so the create that
+/// stores a child list and the update that replaces one cannot word it
+/// differently.
+pub const DUPLICATE_CHILD_HEALTH_CHECKS_MESSAGE: &str =
+    "Calculated health checks must not have duplicate child health check IDs.";
+
+/// Whether `config` names one child health check more than once.
+///
+/// `ChildHealthChecks` is the set of health checks a CALCULATED check adds up:
+/// "Route 53 adds up the number of health checks that Route 53 health checkers
+/// consider to be healthy and compares that number with the value of
+/// HealthThreshold" (`HealthCheckConfig$Type`), so an id named twice would be
+/// counted twice and one endpoint's health would carry a threshold meant for
+/// several. The ONE predicate every operation that persists a configuration asks,
+/// beside [`crate::state::Route53State::missing_child_health_check`], so a list
+/// the create refuses is not one an update can leave behind. A configuration of
+/// any other type names no children, so there is nothing to compare.
+pub fn repeats_a_child_health_check(config: &HealthCheckConfig) -> bool {
+    if config.r#type != HEALTH_CHECK_TYPE_CALCULATED {
+        return false;
+    }
+    let children = config.child_health_checks.as_deref().unwrap_or_default();
+    let distinct: BTreeSet<&str> = children.iter().map(String::as_str).collect();
+    distinct.len() != children.len()
 }
 
 /// The refusal text a read of a CALCULATED health check's checker observations
@@ -2204,6 +2483,18 @@ pub struct ComAmazonawsRoute53Awsdnsv20130401State {
     /// listing pages over a stable total order of health-check ids. Bounded by
     /// [`MAX_HEALTH_CHECKS`].
     pub health_checks: BTreeMap<String, StoredHealthCheck>,
+    /// Every health check SOURCE of the account's, keyed by its id. A `BTreeMap` so a
+    /// listing pages over a stable total order of source ids. A record OUTLIVES the delete
+    /// that accepted it, because the source moves through the deleting phases before it is
+    /// gone ([`health_check_source::StoredHealthCheckSource::status`]); the sources the
+    /// account HOLDS are bounded by
+    /// [`health_check_source::MAX_HEALTH_CHECK_SOURCES`], and a record that has reached
+    /// `DELETE_COMPLETED` is released by the next write
+    /// ([`ComAmazonawsRoute53Awsdnsv20130401State::retain_live_health_check_sources`]).
+    pub health_check_sources: BTreeMap<String, health_check_source::StoredHealthCheckSource>,
+    /// `CallerReference` -> health-check-source id, the index `CreateHealthCheckSource`
+    /// recognises a repeated request by and answers `HealthCheckSourceAlreadyExists` from.
+    pub health_check_source_by_caller_reference: HashMap<String, String>,
     /// `CallerReference` -> health-check id, the index `CreateHealthCheck`
     /// recognises a repeated request by. An entry OUTLIVES the health check it
     /// names, because the reference of a deleted health check stays held; those
@@ -2271,6 +2562,8 @@ impl Default for ComAmazonawsRoute53Awsdnsv20130401State {
             deleted_traffic_policy_order: VecDeque::new(),
             traffic_policy_instances: BTreeMap::new(),
             health_checks: BTreeMap::new(),
+            health_check_sources: BTreeMap::new(),
+            health_check_source_by_caller_reference: HashMap::new(),
             health_check_by_caller_reference: HashMap::new(),
             deleted_health_check_references: VecDeque::new(),
             delegation_sets: BTreeMap::new(),
@@ -2332,6 +2625,120 @@ impl ComAmazonawsRoute53Awsdnsv20130401State {
                 return id;
             }
         }
+    }
+
+    /// Mint a health check SOURCE id: 8-4-4-4-12 lowercase hex, the form this service's
+    /// minted ids take (`HealthCheckSourceId` is `len 1..64`, which admits it). Retried
+    /// until it is unused, including against the sources a delete has finished with but
+    /// whose record is still held.
+    pub fn mint_health_check_source_id(&mut self) -> String {
+        loop {
+            let id = self.ids.mint_uuid();
+            if !self.health_check_sources.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    /// The health check source `id` names, if the account still holds one under it.
+    ///
+    /// A source that has reached `DELETE_COMPLETED` is one Route 53 "has deleted", so it is
+    /// not reported by any read and this resolution does not find it — which is what makes
+    /// every source-addressed operation answer `NoSuchHealthCheckSource` for it.
+    pub fn live_health_check_source(
+        &self,
+        id: &str,
+    ) -> Option<&health_check_source::StoredHealthCheckSource> {
+        self.health_check_sources
+            .get(id)
+            .filter(|source| source.is_live())
+    }
+
+    /// Every health check source the account holds, in the order a listing reports them: by
+    /// source id, the stable total order the store is keyed by.
+    pub fn live_health_check_sources(
+        &self,
+    ) -> impl Iterator<Item = &health_check_source::StoredHealthCheckSource> {
+        self.health_check_sources
+            .values()
+            .filter(|source| source.is_live())
+    }
+
+    /// Every health check of the account's that is probed from the source `source_id`, in
+    /// the order a listing reports health checks in: by health-check id, the stable total
+    /// order the store is keyed by.
+    ///
+    /// The reference is the health check's own `HealthCheckConfig$HealthCheckSourceId`, read
+    /// off the checks themselves rather than tracked beside them, so a check that is created,
+    /// repointed or deleted moves this answer by itself.
+    pub fn health_checks_using_source<'a>(
+        &'a self,
+        source_id: &'a str,
+    ) -> impl Iterator<Item = &'a StoredHealthCheck> {
+        self.health_checks.values().filter(move |health_check| {
+            health_check.config.health_check_source_id.as_deref() == Some(source_id)
+        })
+    }
+
+    /// Release the records of the sources a delete has finished with, and the caller
+    /// references they held.
+    ///
+    /// Called from the WRITE paths that create and delete a source, never from a read, so
+    /// reading a source never changes what a later caller sees. A record is released only
+    /// once the source has reached `DELETE_COMPLETED` — the status at which "Route 53 has
+    /// deleted" it — so the deleting phases are still observable while they last.
+    pub fn retain_live_health_check_sources(&mut self) {
+        let gone: Vec<String> = self
+            .health_check_sources
+            .iter()
+            .filter(|(_, source)| !source.is_live())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            if let Some(source) = self.health_check_sources.remove(&id) {
+                self.health_check_source_by_caller_reference
+                    .remove(&source.caller_reference);
+            }
+        }
+    }
+
+    /// Record a newly submitted change against ONE hosted zone: the change `GetChange`
+    /// reports, and the batch that zone's change history retains.
+    ///
+    /// The ONE place a zone's history is appended to, so a batch cannot be reported by
+    /// `GetChange` and be missing from the history, or the other way round. The batch is
+    /// recorded whatever tier the zone is in: what happened to the zone is a fact, and the
+    /// tier decides only what a READ may report ([`change_history`]).
+    ///
+    /// `retained` is how many batches the zone's history keeps: the append drops the oldest
+    /// past it, so the store cannot be grown without end by submitting batches. The caller
+    /// states it ([`change_ledger::MAX_RETAINED_CHANGE_BATCHES`]) at the site that grows
+    /// the store.
+    pub fn submit_zone_change(
+        &mut self,
+        zone_id: &str,
+        operation: &str,
+        comment: Option<String>,
+        submitted_by: Option<String>,
+        changes: Vec<change_history::RecordedChange>,
+        retained: usize,
+    ) -> StoredChange {
+        let change = self.submit_change(comment.clone());
+        if let Some(zone) = self.zones.get_mut(zone_id) {
+            change_ledger::record(
+                &mut zone.change_batches,
+                change_history::StoredChangeBatch {
+                    change_id: change.id.clone(),
+                    operation: operation.to_string(),
+                    submitted_at_millis: change.submitted_at_millis,
+                    submitted_by,
+                    comment,
+                    changes,
+                },
+                retained,
+            );
+        }
+        change
     }
 
     /// Mint a CIDR collection id: 8-4-4-4-12 lowercase hex, which is the form
@@ -2692,6 +3099,13 @@ impl ComAmazonawsRoute53Awsdnsv20130401State {
                 MAX_TRAFFIC_POLICY_INSTANCES,
                 self.traffic_policy_instances.len(),
             ),
+            // The sources the account HOLDS, which is what the create's own quota counts:
+            // "every health check source that hasn't reached DELETE_COMPLETED status"
+            // (`TooManyHealthCheckSources`).
+            ACCOUNT_LIMIT_MAX_HEALTH_CHECK_SOURCES => (
+                health_check_source::MAX_HEALTH_CHECK_SOURCES,
+                self.live_health_check_sources().count(),
+            ),
             _ => return None,
         };
         Some((count_as_i64(limit), count_as_i64(count)))
@@ -2931,8 +3345,19 @@ fn is_plain_dns_octet(octet: u8) -> bool {
 /// escaped and the literal spelling of an octet, and either case of a letter,
 /// all name one resource.
 pub fn canonical_dns_name(name: &str) -> String {
+    canonical_from_labels(&dns_labels(name))
+}
+
+/// The canonical spelling of a name whose labels are already resolved to their
+/// octets ([`dns_labels`]).
+///
+/// The spelling half of [`canonical_dns_name`], on its own so a name BUILT from
+/// labels — the parents of a name ([`dns_parent_names`]) above all — is spelled
+/// the one way this service spells every name, with no second escaping rule to
+/// keep in step with it.
+fn canonical_from_labels(labels: &[Vec<u8>]) -> String {
     let mut canonical = String::new();
-    for label in dns_labels(name) {
+    for label in labels {
         for octet in label {
             let octet = octet.to_ascii_lowercase();
             if is_plain_dns_octet(octet) {
@@ -2944,6 +3369,23 @@ pub fn canonical_dns_name(name: &str) -> String {
         canonical.push('.');
     }
     canonical
+}
+
+/// Every name `name` stands BELOW, closest first: its immediate parent, that
+/// name's parent, and so on up to the root — each in the canonical form
+/// [`canonical_dns_name`] gives.
+///
+/// A DNS name is a path through the name tree, and which record set answers for
+/// it depends on the names ABOVE it: the wildcard that covers it and the
+/// delegation that ends a zone's authority over it both stand at one of them
+/// ([`zone_tree`]). Read off the LABELS rather than off the text, so a label that
+/// carries a dot of its own (`a\.b.example.com` is two labels) is one step of the
+/// walk and not two.
+pub fn dns_parent_names(name: &str) -> Vec<String> {
+    let labels = dns_labels(name);
+    (1..labels.len())
+        .map(|dropped| canonical_from_labels(&labels[dropped..]))
+        .collect()
 }
 
 /// A DNS name that names ANOTHER RESOURCE's own domain name, in the form this
@@ -3000,15 +3442,10 @@ pub fn reported_target_dns_name(name: &str) -> String {
 /// (`service_common::data_plane_addressing::host_only`), so an address with
 /// a port and the same address without one are read alike.
 pub fn dns_name_address(name: &str) -> Option<::std::net::IpAddr> {
-    let labels = dns_labels(name);
-    if labels.is_empty() {
+    let text = dns_name_text(name);
+    if text.is_empty() {
         return None;
     }
-    let text: String = labels
-        .iter()
-        .map(|label| String::from_utf8_lossy(label).into_owned())
-        .collect::<Vec<String>>()
-        .join(".");
     // An address written with no port at all, an IPv6 literal above all: its own
     // colons are not a port separator, so it is parsed before the authority is
     // split on one.
@@ -3020,6 +3457,17 @@ pub fn dns_name_address(name: &str) -> Option<::std::net::IpAddr> {
         .trim_end_matches(']')
         .parse()
         .ok()
+}
+
+/// The PRESENTATION text of a DNS name with every escape resolved and the root
+/// label dropped: the labels of [`dns_labels`] joined by dots, which is the
+/// authority a name that names an address spells.
+fn dns_name_text(name: &str) -> String {
+    dns_labels(name)
+        .iter()
+        .map(|label| String::from_utf8_lossy(label).into_owned())
+        .collect::<Vec<String>>()
+        .join(".")
 }
 
 /// A DNS name in the canonical WIRE form a DNSSEC digest is computed over: each
@@ -3170,6 +3618,29 @@ pub fn dns_name_fault_clause(fault: DnsNameFault) -> &'static str {
     }
 }
 
+/// The part of `name` a [`DnsNameFault`] was ENCOUNTERED WITH: the one label
+/// that breaks a label rule, and the whole name for a rule the whole name
+/// breaks.
+///
+/// A fault is reported beside the thing that broke it, and for a rule about one
+/// LABEL that thing is the label: a name may carry many labels, so quoting the
+/// whole name would leave the caller to find which of them was meant. A rule
+/// about the whole name — its total length, or a name with no labels to spell a
+/// component with — is broken by the name itself, so the name is what is quoted.
+///
+/// The label is reported in the OCTETS it spells ([`dns_labels`]), so a label
+/// written with presentation escape codes is quoted as the label it spells.
+pub fn dns_name_fault_subject(name: &str, fault: DnsNameFault) -> String {
+    match fault {
+        DnsNameFault::LabelTooLong(_) => dns_labels(name)
+            .into_iter()
+            .find(|label| label.len() > MAX_DNS_LABEL_OCTETS)
+            .map(|label| String::from_utf8_lossy(&label).into_owned())
+            .unwrap_or_else(|| name.to_string()),
+        DnsNameFault::NameTooLong(_) | DnsNameFault::EmptyLabel => name.to_string(),
+    }
+}
+
 /// The refusal text a request submitting the unusable domain name `name` is
 /// answered with (`InvalidDomainName`, HTTP 400), or `None` when `name` breaks
 /// no rule of the domain-name format.
@@ -3237,6 +3708,8 @@ pub enum MissingTagResource {
     HostedZone(NoSuchHostedZone),
     /// The id names no health check in this store.
     HealthCheck(NoSuchHealthCheck),
+    /// The id names no health check source in this store.
+    HealthCheckSource(NoSuchHealthCheckSource),
     /// The `ResourceType` names neither taggable resource type. Unreachable
     /// through the API — `TagResourceType` is a modelled enum, so a value
     /// outside it is refused at the request boundary — and carried here so the
@@ -3289,6 +3762,22 @@ pub fn resource_tag_set(
                 resource_type: Some(resource_type.to_string()),
                 resource_id: Some(health_check.id.clone()),
                 tags: Some(health_check.to_tag_list()),
+            })
+        }
+        TAG_RESOURCE_TYPE_HEALTH_CHECK_SOURCE => {
+            // A health check source is addressed by the id `CreateHealthCheckSource`
+            // assigned it, which is the id the store is keyed by. A source the delete has
+            // finished with is one the account no longer holds, so it is as missing here as
+            // one nothing ever created.
+            let source = store.live_health_check_source(resource_id).ok_or_else(|| {
+                MissingTagResource::HealthCheckSource(
+                    health_check_source::no_such_health_check_source(resource_id),
+                )
+            })?;
+            Ok(ResourceTagSet {
+                resource_type: Some(resource_type.to_string()),
+                resource_id: Some(source.id.clone()),
+                tags: Some(source.to_tag_list()),
             })
         }
         other => Err(MissingTagResource::UnknownResourceType(other.to_string())),
@@ -3345,39 +3834,45 @@ pub fn apply_tag_changes(
     Ok(())
 }
 
-/// The sentence Route 53 refuses a traffic policy it does not hold with.
+/// The modelled `NoSuchTrafficPolicy` (HTTP 404) for a request that names an `Id`
+/// this store holds NO traffic policy under: the refusal's IDENTITY alone.
 ///
-/// Entirely fixed text: it states the rule the refusal reports and carries nothing the
-/// request named — neither the `Id` nor the `Version` it asked about — so a caller learns
-/// WHAT it asked about from its own request.
-pub const NO_SUCH_TRAFFIC_POLICY_MESSAGE: &str = "The policy does not exist.";
-
-/// The modelled `NoSuchTrafficPolicy` (HTTP 404) for a request that names no
-/// traffic policy in this store.
+/// The ONE place this service words that refusal, so every operation addressed at
+/// a policy id nothing minted answers it identically, whether the request named a
+/// version at all.
 ///
-/// The ONE place this service words that refusal for the operations that READ or
-/// amend a traffic policy, so each of them answers a missing one identically —
-/// whichever half of `(Id, Version)` the store does not hold, and whether the
-/// request named a version at all — carrying [`NO_SUCH_TRAFFIC_POLICY_MESSAGE`].
+/// MESSAGELESS, like the instance refusal below it: Route 53 reports a policy ID it
+/// cannot resolve as the error's identity alone — the `Error` element carries `Type`
+/// and `Code` and no `Message` child — so this shape's optional `message` member is left
+/// unset and the serializer emits no element for it. It takes no argument because a
+/// refusal with no message has nothing to take from the request: a caller learns WHAT it
+/// asked about from its own request.
 ///
-/// The DELETE words the same code without any message
-/// ([`no_such_traffic_policy_without_message`]).
+/// The OTHER half of `(Id, Version)` is a different refusal of the same class:
+/// see [`no_such_traffic_policy_version`].
 pub fn no_such_traffic_policy() -> NoSuchTrafficPolicy {
-    NoSuchTrafficPolicy {
-        message: Some(NO_SUCH_TRAFFIC_POLICY_MESSAGE.to_string()),
-    }
+    NoSuchTrafficPolicy { message: None }
 }
 
-/// The modelled `NoSuchTrafficPolicy` (HTTP 404) the DELETE answers a traffic policy
-/// version this store does not hold with: the refusal's IDENTITY alone.
+/// The fixed sentence Route 53 refuses a VERSION of a policy it does hold with.
 ///
-/// `ErrorMessage`'s own documentation on this shape is empty, so the wire body is the
-/// recorded contract per operation, and the delete's is `Type` and `Code` with no
-/// `Message` child — there is no fixed text and no variable part to fill. The readers of
-/// a traffic policy do send the sentence ([`no_such_traffic_policy`]), so the two are
-/// separate constructors rather than one.
-pub fn no_such_traffic_policy_without_message() -> NoSuchTrafficPolicy {
-    NoSuchTrafficPolicy { message: None }
+/// Wholly fixed text with no variable part: it names neither the policy id, nor the
+/// version, nor the policy's name, so nothing of the request reaches it.
+pub const NO_SUCH_TRAFFIC_POLICY_VERSION_MESSAGE: &str = "The policy does not exist.";
+
+/// The modelled `NoSuchTrafficPolicy` (HTTP 404) for a request whose `Id` this store
+/// DOES hold a traffic policy under, at a `Version` that policy does not hold.
+///
+/// The same error class as [`no_such_traffic_policy`] and the same status, worded
+/// differently because the condition is different: the policy id resolved, and it is
+/// the version that names nothing, which Route 53 states as
+/// [`NO_SUCH_TRAFFIC_POLICY_VERSION_MESSAGE`]. The ONE place this service words that,
+/// so every operation addressed at `(Id, Version)` — a read, a comment update, a
+/// delete, an instance create — refuses a version the policy does not hold identically.
+pub fn no_such_traffic_policy_version() -> NoSuchTrafficPolicy {
+    NoSuchTrafficPolicy {
+        message: Some(NO_SUCH_TRAFFIC_POLICY_VERSION_MESSAGE.to_string()),
+    }
 }
 
 /// The modelled `NoSuchTrafficPolicyInstance` (HTTP 404) for a request that
@@ -3387,7 +3882,7 @@ pub fn no_such_traffic_policy_without_message() -> NoSuchTrafficPolicy {
 /// [`no_such_traffic_policy`], so every operation addressed at a traffic policy
 /// instance answers a missing one identically.
 ///
-/// MESSAGELESS, unlike the policy refusal beside it: Route 53 reports a traffic policy
+/// MESSAGELESS, like the policy refusal above it: Route 53 reports a traffic policy
 /// INSTANCE it does not hold as the error's identity alone — the `Error` element carries
 /// `Type` and `Code` and no `Message` child — so this shape's optional `message` member is
 /// left unset and the serializer emits no element for it. It takes no argument because a
@@ -3395,6 +3890,30 @@ pub fn no_such_traffic_policy_without_message() -> NoSuchTrafficPolicy {
 /// asked about from its own request.
 pub fn no_such_traffic_policy_instance() -> NoSuchTrafficPolicyInstance {
     NoSuchTrafficPolicyInstance { message: None }
+}
+
+/// The fixed sentence Route 53 refuses an instance update whose policy version
+/// carries a DNS type other than the one the instance already answers for with.
+///
+/// The model states the class in exactly these terms: `ConflictingTypes` is "you
+/// tried to update a traffic policy instance by using a traffic policy version
+/// that has a different DNS type than the current type for the instance".
+/// Wholly fixed text with no variable part: it names neither the instance, nor
+/// either type, so nothing of the request reaches it.
+pub const CONFLICTING_TYPES_MESSAGE: &str =
+    "You tried to update a traffic policy instance by using a traffic policy version that has \
+     a different DNS type than the current type for the instance.";
+
+/// The modelled `ConflictingTypes` (HTTP 400) for an update whose traffic policy
+/// version names a different `RRType` than the instance's record sets carry.
+///
+/// The ONE place this service words that refusal: an instance's record sets are
+/// identified by the name AND the type they answer for, so a version of another
+/// type describes record sets the instance does not own.
+pub fn conflicting_types() -> ConflictingTypes {
+    ConflictingTypes {
+        message: Some(CONFLICTING_TYPES_MESSAGE.to_string()),
+    }
 }
 
 /// The one sentence this service refuses a DNS name that the hosted zone the
@@ -3862,6 +4381,21 @@ pub fn no_such_cidr_collection() -> NoSuchCidrCollectionException {
 /// read, and the version the collection is at now is what the read it repeats reports.
 pub fn cidr_collection_version_mismatch() -> CidrCollectionVersionMismatchException {
     CidrCollectionVersionMismatchException { message: None }
+}
+
+/// The modelled `CidrBlockInUseException` (HTTP 400) for a `PUT` of a CIDR block
+/// the collection already holds in another location.
+///
+/// The ONE place this service words that refusal. MESSAGELESS, like the two
+/// collection refusals above it: Route 53 reports this class as the error's
+/// identity alone — the `Error` element carries `Type` and `Code` and no `Message`
+/// child — so this shape's optional `message` member is left unset and the
+/// serializer emits no element for it. The shape's own documentation ("This CIDR
+/// block is already in use") documents the class rather than a sentence the
+/// service sends, and the block the caller sent is the one thing its own request
+/// named.
+pub fn cidr_block_in_use() -> CidrBlockInUseException {
+    CidrBlockInUseException { message: None }
 }
 
 /// The modelled `NoSuchHostedZone` (HTTP 404) for a zone id that names no zone

@@ -2875,19 +2875,6 @@ impl QuotaRow {
         self
     }
 
-    /// The `QuotaName` AWS publishes this quota under, where it is NOT the name the
-    /// row's class builds.
-    ///
-    /// A row built by a class constructor carries the name that class publishes
-    /// (`<Api> request rate` and the like). Where a service publishes one row of such a
-    /// class under a name of its own, this is how that row states it: the rest of the
-    /// class's published members still come from the one constructor, so only the name
-    /// differs.
-    fn named(mut self, name: &str) -> Self {
-        self.name = name.to_string();
-        self
-    }
-
     /// AWS publishes this quota as NOT adjustable.
     fn fixed(mut self) -> Self {
         self.adjustable = false;
@@ -3126,6 +3113,13 @@ pub fn descriptive_quota_code(quota_name: &str) -> String {
 fn seed_quota_catalog() -> Vec<CatalogService> {
     vec![
         service(
+            // AWS's own code for Cloud Map, which is not its endpoint prefix: a code is
+            // published as AWS states it, letter case included.
+            "AWSCloudMap",
+            "AWS Cloud Map",
+            aws_cloud_map_quotas(),
+        ),
+        service(
             "access-analyzer",
             // The display name AWS's own integrated-service inventory reports for
             // this code, which is not the console's product name.
@@ -3227,6 +3221,13 @@ fn seed_quota_catalog() -> Vec<CatalogService> {
         ),
         service("aws-marketplace", "AWS Marketplace", aws_marketplace_quotas()),
         service("aws-mcp", "AWS MCP", aws_mcp_quotas()),
+        service(
+            // The geospatial plane of SageMaker, whose display name the integrated-service
+            // inventory reports as another service's code (see [`SEED_SERVICE_CATALOG`]).
+            "axis",
+            "sagemaker-geospatial",
+            axis_quotas(),
+        ),
         // THE EXCEPTION [`descriptive_quota_code`] names, row by row. For each pair
         // below, the recorded default-quota listing of that service carries NO row
         // under the descriptive stand-in this catalog would publish it as — the
@@ -3361,6 +3362,11 @@ fn seed_quota_catalog() -> Vec<CatalogService> {
         service("backup", "AWS Backup", backup_quotas()),
         service("batch", "AWS Batch", batch_quotas()),
         service(
+            "bedrock-websearch",
+            "Amazon Bedrock Web Search",
+            bedrock_websearch_quotas(),
+        ),
+        service(
             "budgets",
             "AWS Budgets",
             vec![quota("Budgets", 20000.0).global()],
@@ -3405,7 +3411,16 @@ fn seed_quota_catalog() -> Vec<CatalogService> {
             ],
         ),
         service("cloudhsm", "AWS CloudHSM", cloudhsm_quotas()),
+        service("cloudshell", "AWS CloudShell", cloudshell_quotas()),
         service("cloudtrail", "AWS CloudTrail", cloudtrail_quotas()),
+        service(
+            // The CloudWatch Omni plane. Amazon CloudWatch itself is integrated under the
+            // `monitoring` code and publishes its own rows there, so neither code serves
+            // the other's quotas.
+            "cloudwatch",
+            "Amazon CloudWatch Omni",
+            cloudwatch_quotas(),
+        ),
         service("codeartifact", "AWS CodeArtifact", codeartifact_quotas()),
         service(
             "codebuild",
@@ -3415,6 +3430,7 @@ fn seed_quota_catalog() -> Vec<CatalogService> {
                 quota("Concurrently running builds", 60.0),
             ],
         ),
+        service("codecatalyst", "Amazon CodeCatalyst", codecatalyst_quotas()),
         service(
             "codecommit",
             "AWS CodeCommit",
@@ -3440,7 +3456,17 @@ fn seed_quota_catalog() -> Vec<CatalogService> {
             "Amazon Cognito User Pools",
             cognito_idp_quotas(),
         ),
+        service(
+            "cognito-sync",
+            "Amazon Cognito Sync",
+            cognito_sync_quotas(),
+        ),
         service("comprehend", "Amazon Comprehend", comprehend_quotas()),
+        service(
+            "comprehendmedical",
+            "Amazon Comprehend Medical",
+            comprehendmedical_quotas(),
+        ),
         service(
             "config",
             "AWS Config",
@@ -3461,6 +3487,7 @@ fn seed_quota_catalog() -> Vec<CatalogService> {
             "Amazon Connect",
             vec![quota("Amazon Connect instances per account", 5.0)],
         ),
+        service("controltower", "AWS Control Tower", controltower_quotas()),
         service("dax", "Amazon DynamoDB Accelerator (DAX)", dax_quotas()),
         service(
             "directconnect",
@@ -3572,8 +3599,11 @@ fn seed_quota_catalog() -> Vec<CatalogService> {
         ),
         service("imagebuilder", "EC2 Image Builder", imagebuilder_quotas()),
         service(
+            // The `iot` code's own name, as [`SEED_SERVICE_CATALOG`] registers it (so
+            // this string is only the fallback for a code that table does not carry);
+            // the Core plane's name belongs to the `iotcore` code.
             "iot",
-            "AWS IoT Core",
+            "AWS IoT",
             vec![quota("Rules per account", 1000.0)],
         ),
         service(
@@ -3758,11 +3788,7 @@ fn seed_quota_catalog() -> Vec<CatalogService> {
         service(
             "sagemaker",
             "Amazon SageMaker",
-            vec![
-                quota("ml.m5.xlarge for notebook instance usage", 2.0),
-                quota("ml.m5.xlarge for endpoint usage", 2.0),
-                quota("Maximum number of training jobs", 100.0),
-            ],
+            sagemaker_quotas(),
         ),
         service(
             "scheduler",
@@ -4308,26 +4334,41 @@ const SEED_SERVICE_CATALOG: &[(&str, &str)] = &[
     ("greengrass", "AWS IoT Greengrass"),
     ("groundstation", "AWS Ground Station"),
     ("guardduty", "Amazon GuardDuty"),
+    // The health plane of the Amazon Connect family, registered under the product
+    // family's name rather than under anything the code spells out.
+    ("health-agent", "Amazon Connect Health"),
     ("healthlake", "AWS HealthLake"),
     ("iam", "AWS Identity and Access Management (IAM)"),
     ("imagebuilder", "EC2 Image Builder"),
     ("inspector", "Amazon Inspector Classic"),
     ("inspector2", "Amazon Inspector"),
-    ("internetmonitor", "Amazon CloudWatch Internet Monitor"),
-    ("iot", "AWS IoT Core"),
+    ("interconnect", "AWS Interconnect"),
+    // The inventory registers the Internet Monitor plane WITHOUT the `Amazon` prefix
+    // the rest of the CloudWatch family carries.
+    ("internetmonitor", "CloudWatch Internet Monitor"),
+    // Two codes of the IoT family, each under its OWN name: the product's own name on
+    // `iot`, and the Core plane's name on the `iotcore` code — the first is not the
+    // second's name.
+    ("iot", "AWS IoT"),
     ("iotanalytics", "AWS IoT Analytics"),
+    ("iotcore", "AWS IoT Core"),
     ("iotdeviceadvisor", "AWS IoT Core Device Advisor"),
     ("iotevents", "AWS IoT Events"),
     ("iotsitewise", "AWS IoT SiteWise"),
     ("iotthingsgraph", "AWS IoT Things Graph"),
     ("iottwinmaker", "AWS IoT TwinMaker"),
+    ("iotwireless", "AWS IoT Wireless"),
     ("ivs", "Amazon Interactive Video Service"),
-    ("ivschat", "Amazon IVS Chat"),
+    // The chat plane's name spells the product out exactly as its sibling `ivs` does,
+    // rather than abbreviating it.
+    ("ivschat", "Amazon Interactive Video Service Chat"),
     // The label the service's OWN published catalog carries on every row it serves
     // for this code, which is the one name this emulator reports for it — here and in
     // every quota row ([`seed_services`] is the single source both read).
     ("kafka", "Amazon Managed Streaming for Kafka (MSK)"),
-    ("kafkaconnect", "Amazon MSK Connect"),
+    // The connect plane is registered with the product spelled out and no prefix at
+    // all, which is not how its sibling `kafka` is registered.
+    ("kafkaconnect", "Managed Streaming for Kafka Connect"),
     ("kendra", "Amazon Kendra"),
     ("kendra-ranking", "Amazon Kendra Intelligent Ranking"),
     ("kinesis", "Amazon Kinesis Data Streams"),
@@ -4362,29 +4403,33 @@ const SEED_SERVICE_CATALOG: &[(&str, &str)] = &[
     ("mediapackagev2", "AWS Elemental MediaPackage v2"),
     ("mediastore", "AWS Elemental MediaStore"),
     ("mediatailor", "AWS Elemental MediaTailor"),
-    ("medical-imaging", "AWS HealthImaging"),
+    // Registered with the product's two words spaced apart.
+    ("medical-imaging", "AWS Health Imaging"),
     ("memorydb", "Amazon MemoryDB"),
-    ("mgn", "AWS Application Migration Service"),
-    ("migrationhuborchestrator", "AWS Migration Hub Orchestrator"),
-    (
-        "migrationhubstrategy",
-        "AWS Migration Hub Strategy Recommendations",
-    ),
+    // Three migration planes the inventory registers under the bare product name: no
+    // `AWS` prefix on any of them, and on `mgn` no `Service` suffix either.
+    ("mgn", "Application Migration"),
+    ("migrationhuborchestrator", "Migration Hub Orchestrator"),
+    ("migrationhubstrategy", "Migration Hub Strategy Recommendations"),
     ("monitoring", "Amazon CloudWatch"),
     ("mq", "Amazon MQ"),
     ("neptune", "Amazon Neptune"),
     ("neptune-graph", "Amazon Neptune Analytics"),
     ("network-firewall", "AWS Network Firewall"),
+    // The reachability-analysis plane, registered under the feature's own two words
+    // alone: no `Amazon`/`AWS` prefix on them at all.
+    ("networkinsights", "Network Insights"),
     ("networkmanager", "AWS Cloud WAN"),
     ("networkmonitor", "Amazon CloudWatch Network Monitor"),
     ("notifications", "AWS User Notifications"),
     ("oam", "Amazon CloudWatch Observability Access Manager"),
-    (
-        "observabilityadmin",
-        "Amazon CloudWatch Observability Admin Service",
-    ),
+    // Registered under the plane's name alone: the `Service` suffix the product's own
+    // full name carries is not part of the registration.
+    ("observabilityadmin", "Amazon CloudWatch Observability Admin"),
     ("omics", "AWS HealthOmics"),
-    ("opensearch", "Amazon OpenSearch Service"),
+    // The OpenSearch APPLICATION plane, registered under the plane's own name — NOT the
+    // name of the `es` code, under which Amazon OpenSearch Service itself is integrated.
+    ("opensearch", "OpenSearch Application"),
     ("organizations", "AWS Organizations"),
     ("outposts", "AWS Outposts"),
     ("panorama", "AWS Panorama"),
@@ -4403,7 +4448,9 @@ const SEED_SERVICE_CATALOG: &[(&str, &str)] = &[
     ("profile", "Amazon Connect Customer Profiles"),
     ("proton", "AWS Proton"),
     ("qapps", "Amazon Q Apps"),
-    ("qbusiness", "Amazon Q Business"),
+    // Registered under the product name alone, which is not the longer string its
+    // sibling `qapps` plane carries.
+    ("qbusiness", "Amazon Q"),
     ("qldb", "Amazon Quantum Ledger Database (Amazon QLDB)"),
     ("quicksight", "Amazon QuickSight"),
     ("ram", "AWS Resource Access Manager"),
@@ -4418,7 +4465,8 @@ const SEED_SERVICE_CATALOG: &[(&str, &str)] = &[
     ("resource-explorer-2", "AWS Resource Explorer"),
     ("resource-groups", "AWS Resource Groups"),
     ("robomaker", "AWS RoboMaker"),
-    ("rolesanywhere", "AWS IAM Roles Anywhere"),
+    // Registered without the `AWS` prefix the product's own full name carries.
+    ("rolesanywhere", "IAM Roles Anywhere"),
     ("route53", "Amazon Route 53"),
     (
         "route53-recovery-control-config",
@@ -4539,9 +4587,6 @@ const SEED_SERVICE_CATALOG: &[(&str, &str)] = &[
     // code is reported as the name rather than inventing one: `ServiceCode` — the
     // member every other operation keys on, and the one the model constrains — stays
     // exactly AWS's, and nothing downstream reads `ServiceName`.
-    ("health-agent", "health-agent"),
-    ("interconnect", "interconnect"),
-    ("networkinsights", "networkinsights"),
     ("s3files", "s3files"),
     ("securityagent", "securityagent"),
     ("supportauthz", "supportauthz"),

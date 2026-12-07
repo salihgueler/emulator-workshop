@@ -50,9 +50,9 @@ use super::{
     IMAGE_HYPERVISOR_XEN, IMAGE_ROOT_DEVICE_TYPE_EBS, IMAGE_VIRTUALIZATION_TYPE_HVM,
     IMDS_SUPPORT_V2, ImageSpec, InstanceRecord, InstanceStateName, MAX_METADATA_HOP_LIMIT,
     MIN_METADATA_HOP_LIMIT,
-    TRANSITION_DELAY, catalog_member, due_instant, echoed_resource_id, image_creation_time,
-    instance_type_record, invalid_parameter_combination, invalid_parameter_value,
-    region_of_zone_name, supported_boot_modes,
+    TRANSITION_DELAY, catalog_member, due_instant, echoed_resource_id,
+    instance_type_record, invalid_parameter_value,
+    region_of_zone_name, supported_boot_modes, system_time_to_date_time,
     unmanaged_operator,
     zone_id_for_zone_name,
 };
@@ -600,7 +600,8 @@ impl InstanceDetail {
 /// core. To disable multithreading for the instance, specify a value of `1`. Otherwise,
 /// specify the default value of `2`" — so what the launch asks for is what the instance
 /// RUNS AS, and a request naming ONE of the two counts without the other asks for a
-/// topology the member does not carry: it is refused rather than completed from the type's
+/// topology the member does not carry: it is refused `InvalidParameterValue` rather than
+/// completed from the type's
 /// defaults. A launch that names NEITHER count asks for no topology at all and runs on the
 /// counts its instance type comes with, which is also what one naming only an option word of
 /// the same member (`$AmdSevSnp`, `$NestedVirtualization`) asks for.
@@ -618,11 +619,13 @@ pub fn requested_cpu_topology<E>(
     let Some(requested) = requested else {
         return Ok((None, None));
     };
-    // The two counts are asked for TOGETHER, so one without the other is a combination the
-    // request cannot carry — stated in the words the member states the requirement in.
+    // The two counts are asked for TOGETHER, so a request naming one without the other has
+    // given the member an invalid value — EC2's `InvalidParameterValue`, the code its
+    // parameter layer answers for a member it will not take, in the sentence EC2 words for
+    // this class, which names both members it requires together.
     if requested.core_count.is_some() != requested.threads_per_core.is_some() {
-        return Err(invalid_parameter_combination(
-            "Both the core count and threads per core must be specified in the request",
+        return Err(invalid_parameter_value(
+            "When specifying CpuOptions you must specify both CoreCount and ThreadsPerCore.",
         ));
     }
     let record = instance_type.and_then(instance_type_record);
@@ -1196,12 +1199,14 @@ impl ComAmazonawsEc2Amazonec2State {
                 .unwrap_or(defaults.usage_operation),
         );
         // "The time that the usage operation was last updated"
-        // (`Instance$UsageOperationUpdateTime`): the usage operation is the AMI's billing
-        // attribution, so it was last updated when that AMI was registered — read off the
-        // image's own `CreationDate` through the one conversion every report of that stored
-        // string uses, never from this call's clock.
-        view.usage_operation_update_time =
-            image.and_then(|image| image_creation_time(image.creation_date.as_deref()));
+        // (`Instance$UsageOperationUpdateTime`): the usage operation is the billing
+        // attribution the INSTANCE runs under, settled when the instance was launched and
+        // moved by nothing afterwards here, so the instant it was last updated is the
+        // instance's own launch time — read off the record through the one conversion every
+        // report of that instant takes, never from this call's clock. A fact of the instance
+        // rather than of its AMI, so it is reported for every instance, one launched from an
+        // AMI this store does not hold included.
+        view.usage_operation_update_time = Some(system_time_to_date_time(instance.launch_time));
         // "The platform. This value is `windows` for Windows instances; otherwise, it is
         // empty" (`Instance$Platform`): the member's own documented value, which is the
         // lower-case word — the modelled `PlatformValues` spells the enum member `Windows`,
@@ -1372,11 +1377,14 @@ impl ComAmazonawsEc2Amazonec2State {
         // address the instance holds, read through the one place that VPC attribute is
         // applied ([`ComAmazonawsEc2Amazonec2State::public_dns_name_in_vpc`]) — so a VPC
         // that hands out no public hostnames reports the EMPTY name, which is also what an
-        // instance holding no public address reports. The member is reported either way.
+        // instance holding no public address reports, and what one whose launch has not yet
+        // given it a name reports ([`Self::instance_holds_public_hostname`]). The member is
+        // reported either way.
         view.public_dns_name = Some(
             instance
                 .public_ip
                 .as_deref()
+                .filter(|_| self.instance_holds_public_hostname(&instance.instance_id))
                 .map(|public_ip| {
                     self.public_dns_name_in_vpc(
                         self.instance_vpc_id(instance).as_deref(),
@@ -1386,5 +1394,27 @@ impl ComAmazonawsEc2Amazonec2State {
                 })
                 .unwrap_or_default(),
         );
+    }
+
+    /// Whether the instance `instance_id` has been ASSIGNED its public DNS hostname yet.
+    ///
+    /// "The public DNS name assigned to the instance" (`Instance$PublicDnsName`) is assigned
+    /// by the launch that creates the instance, and a launch that is still running has not
+    /// assigned one: an instance in `pending` therefore has no public hostname to report,
+    /// even though the public address it was given is already reported beside it, and from
+    /// the instant the launch has carried it to `running` every report of that hostname names
+    /// the address it holds.
+    ///
+    /// The ONE reading of that question, taken by every public-hostname member of an
+    /// instance's report — its own `dnsName`, the `publicDnsName` of each interface the
+    /// report carries, the association on that interface and on the private address the
+    /// public one is bound to, and the public-hostname options naming it
+    /// ([`ComAmazonawsEc2Amazonec2State::instance_network_interfaces`]) — so they cannot
+    /// disagree about one instance. A READ only: an instance this store no longer holds has
+    /// nothing in flight, so it is not held back.
+    pub fn instance_holds_public_hostname(&self, instance_id: &str) -> bool {
+        self.instances
+            .get(instance_id)
+            .is_none_or(|instance| instance.state != InstanceStateName::Pending)
     }
 }

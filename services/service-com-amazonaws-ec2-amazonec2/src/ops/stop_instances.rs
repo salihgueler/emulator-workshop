@@ -7,7 +7,8 @@
 //! call beside the one it now holds.
 //!
 //! An instance already `stopping` or `stopped` is reported unchanged; one on its way
-//! to `terminated` is refused with `IncorrectInstanceState`. The whole batch is
+//! to `terminated` is refused with `IncorrectInstanceState`, and one whose
+//! `disableApiStop` attribute is set with `OperationNotPermitted`. The whole batch is
 //! checked before any instance is moved.
 //!
 //! ## Shape of an operation
@@ -173,7 +174,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         use crate::state::{
             deduplicate_ids, request_region, require_instance_record,
             require_service_state, user_initiated_reason,
+            INSTANCE_STATE_REASON_MESSAGE_USER_INITIATED_HIBERNATE,
             INSTANCE_STATE_REASON_MESSAGE_USER_INITIATED_SHUTDOWN,
+            INSTANCE_STATE_REASON_USER_INITIATED_HIBERNATE,
             INSTANCE_STATE_REASON_USER_INITIATED_SHUTDOWN, InstanceStateName, PendingTransition,
             MAX_RESOURCE_IDS,
         };
@@ -213,6 +216,22 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             if instance.state.is_terminating() {
                 return Err(Scaffolded::incorrect_instance_state(instance_id, "stopped"));
             }
+            // "Indicates whether stop protection is enabled for the instance"
+            // (`InstanceAttribute$DisableApiStop`, which a launch asks for through
+            // `RunInstancesRequest$DisableApiStop` and `ModifyInstanceAttribute` clears):
+            // stop protection forbids this call, so the instance stays where it is until
+            // the attribute is cleared. The whole batch is checked before anything moves,
+            // so a protected instance stops the call rather than some of the instances it
+            // names. The sentence is EC2's, ending in the full stop it ends in: the only
+            // interpolated value is the instance the REQUEST named, and the attribute it
+            // names is the one to modify — the same shape the termination-protected
+            // refusal of `crate::ops::terminate_instances` carries for its own attribute.
+            if instance.detail.disable_api_stop {
+                return Err(Scaffolded::operation_not_permitted(format!(
+                    "The instance '{instance_id}' may not be stopped. Modify its \
+                     'disableApiStop' instance attribute and try again."
+                )));
+            }
             if input.hibernate == Some(true) && !instance.hibernation_configured {
                 return Err(Scaffolded::unsupported_hibernation_configuration(
                     instance_id,
@@ -229,6 +248,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             return Err(Scaffolded::dry_run_operation());
         }
 
+        // Whether this call HIBERNATES the instances it stops: "hibernates the instance if
+        // the instance was enabled for hibernation" (`StopInstancesRequest$Hibernate`). A
+        // hibernating stop writes the instance's memory to its root volume instead of
+        // discarding it, so the reason it records is the hibernation's own — which is what
+        // tells a caller reading the instance back a hibernation from a plain shutdown. Every
+        // instance of the batch was held to the prerequisite above, so a request that reaches
+        // here hibernates every instance it names or none of them. Read ONCE, so the reason
+        // this call records and the memory image it writes below cannot disagree about which
+        // kind of stop it is.
+        let hibernating = input.hibernate == Some(true);
+        let (reason_code, reason_message) = if hibernating {
+            (
+                INSTANCE_STATE_REASON_USER_INITIATED_HIBERNATE,
+                INSTANCE_STATE_REASON_MESSAGE_USER_INITIATED_HIBERNATE,
+            )
+        } else {
+            (
+                INSTANCE_STATE_REASON_USER_INITIATED_SHUTDOWN,
+                INSTANCE_STATE_REASON_MESSAGE_USER_INITIATED_SHUTDOWN,
+            )
+        };
         let now = ::std::time::SystemTime::now();
         let mut changes: Vec<InstanceStateChange> = Vec::new();
         // The instances this call really MOVED, which are the ones whose moves it publishes:
@@ -250,10 +290,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     InstanceStateName::Stopped,
                 ));
                 instance.state_transition_reason = Some(user_initiated_reason(now));
-                instance.state_reason = Some((
-                    INSTANCE_STATE_REASON_USER_INITIATED_SHUTDOWN.to_string(),
-                    INSTANCE_STATE_REASON_MESSAGE_USER_INITIATED_SHUTDOWN.to_string(),
-                ));
+                instance.state_reason =
+                    Some((reason_code.to_string(), reason_message.to_string()));
                 moved.push(instance_id.clone());
             }
             changes.push(InstanceStateChange {
@@ -261,6 +299,20 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 previous_state: Some(previous.view()),
                 current_state: Some(instance.state.view()),
             });
+        }
+        // The memory image each instance this call really stopped wrote to its root volume,
+        // which is the one thing a hibernating stop does that a plain shutdown does not: "we
+        // signal the operating system to perform hibernation (suspend-to-disk), which saves the
+        // contents from the instance memory (RAM) to your Amazon EBS root volume" (the EC2 User
+        // Guide's "Hibernate your Amazon EC2 instance"). It is written through the one seam that
+        // holds it ([`crate::state::instance_hibernation`]), which the start that follows
+        // spends; a plain shutdown writes nothing, so that start boots instead. Recorded once
+        // the moves above are made, so an instance this call moved nowhere — one already
+        // stopping or stopped — is left holding whatever its own stop left it.
+        if hibernating {
+            for instance_id in &moved {
+                store.hibernate_instance_memory(instance_id);
+            }
         }
 
         // The moves this call made, published for whatever watches instances: the `stopping`

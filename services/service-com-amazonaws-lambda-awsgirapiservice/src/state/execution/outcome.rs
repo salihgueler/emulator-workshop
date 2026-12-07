@@ -53,6 +53,19 @@ pub enum Stop {
 }
 
 impl Stop {
+    /// Whether this stop is one of TIME: the run was ended because it had taken the span it
+    /// was given ([`Self::Deadline`]) or the host time one run may take
+    /// ([`Self::HostCeiling`]), rather than because of anything the handler computed.
+    ///
+    /// The other bounds are the run's own doing — the traced events it executed, the memory
+    /// it held, the size of the answer it produced — so they say what the run DID. This is
+    /// the reading a caller that has to tell "the span ran out" from "the handler failed"
+    /// makes ([`super::super::durable_run::run_outcome`]).
+    #[must_use]
+    pub fn out_of_time(self) -> bool {
+        matches!(self, Self::Deadline | Self::HostCeiling)
+    }
+
     /// What the stop is reported as, as the reason of the run's failure.
     #[must_use]
     pub fn reason(self) -> &'static str {
@@ -170,6 +183,20 @@ pub struct Finished {
     pub log_stream: Option<String>,
     /// How long the run took.
     pub elapsed: Duration,
+    /// How much of the span this run's handler asked to WAIT for no time of this host passed
+    /// over.
+    ///
+    /// A wait the handler asks for is charged to the function's `Timeout` in FULL, while this
+    /// host waits out at most part of it ([`super::GUEST_WAIT_HOST_SPAN`]) — so a run can
+    /// ANSWER with some of its own execution span still to pass, and this is that remainder.
+    /// The execution therefore lasts [`Finished::elapsed`] of this host plus this, which is
+    /// the span the invocation holds the function's concurrency for
+    /// ([`crate::state::execution_slot`]).
+    ///
+    /// Zero for a run this host waited out in full, which is every run whose handler asked to
+    /// wait for no longer than that span, and for every run of an engine that waits each of
+    /// its waits out ([`super::node`]).
+    pub unwaited: Duration,
     /// The MOST memory this run was measured holding, in bytes, or `None` for a run nothing
     /// measured because nothing ran.
     ///

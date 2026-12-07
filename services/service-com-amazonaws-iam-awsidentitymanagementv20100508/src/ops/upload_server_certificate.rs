@@ -291,9 +291,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // validation of a tag list this crate holds (`crate::state::supplied_tags`), which
         // every `Tag*` and `Create*` call shares.
         let supplied_tags = input.tags.unwrap_or_default();
-        if let Some(refusal) =
-            crate::state::supplied_tag_refusal(supplied_tags.iter().map(|tag| tag.key.as_str()))
-        {
+        if let Some(refusal) = crate::state::supplied_tag_refusal(
+            crate::state::TagListTarget::Resource,
+            supplied_tags.iter().map(|tag| tag.key.as_str()),
+        ) {
             return Err(UploadServerCertificateErrorModeled::InvalidInputException(
                 InvalidInputException {
                     message: Some(refusal.to_string()),
@@ -303,7 +304,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
         // The certificate's tags are held sorted by key, because "the returned list of tags
         // is sorted by tag key" (`$Tags`).
-        let Some(mut tags) = crate::state::merge_tags(None, supplied_tags) else {
+        let Some(mut tags) = crate::state::merge_tags(
+            crate::state::TagListTarget::Resource,
+            None,
+            supplied_tags,
+        ) else {
             return Err(UploadServerCertificateErrorModeled::LimitExceededException(
                 LimitExceededException {
                     message: Some(format!(

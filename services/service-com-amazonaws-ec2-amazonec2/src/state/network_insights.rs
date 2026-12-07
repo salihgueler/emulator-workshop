@@ -302,29 +302,20 @@ pub const ANALYSIS_STATUS_RUNNING: &str = "running";
 
 /// An analysis that did not produce a result: the `AnalysisStatus` enum's `failed` member.
 ///
-/// The terminal status the clock owes every analysis this emulator starts — see
-/// [`ANALYSIS_UNSUPPORTED_STATUS_MESSAGE`] and the module docs.
+/// The terminal status an analysis of a path this emulator does not trace reaches — see
+/// [`PATH_ANALYSIS_UNSUPPORTED_STATUS_MESSAGE`].
 pub const ANALYSIS_STATUS_FAILED: &str = "failed";
 
 /// An analysis that produced its result: the `AnalysisStatus` enum's `succeeded` member
 /// (`smithy_query(query="shape",shape="AnalysisStatus")`).
 ///
-/// The terminal status a PATH analysis this emulator traced reaches: the verdict is read off
-/// the stored security groups, network ACLs and routes
-/// ([`ComAmazonawsEc2Amazonec2State::trace_stored_network_insights_path`]), so the analysis has
-/// a result to report rather than a reason it has none.
+/// The terminal status an analysis this emulator ran reaches, whether of a PATH — the verdict
+/// read off the stored security groups, network ACLs and routes
+/// ([`ComAmazonawsEc2Amazonec2State::trace_stored_network_insights_path`]) — or of an access
+/// SCOPE, whose findings are read off the same network
+/// ([`ComAmazonawsEc2Amazonec2State::analyze_network_insights_access_scope`]): the analysis
+/// has a result to report rather than a reason it has none.
 pub const ANALYSIS_STATUS_SUCCEEDED: &str = "succeeded";
-
-/// "The status message" (`NetworkInsightsAccessScopeAnalysis$StatusMessage`) of an analysis
-/// this emulator could not run.
-///
-/// A Network Access Scope analysis evaluates the account's real network against the scope;
-/// this emulator runs no such evaluation, so the analysis ends in
-/// [`ANALYSIS_STATUS_FAILED`] carrying this reason rather than reporting findings, an
-/// analyzed interface count or a `succeeded` status that nothing computed.
-pub const ANALYSIS_UNSUPPORTED_STATUS_MESSAGE: &str =
-    "This emulator does not perform Network Access Scope reachability analysis, so no \
-     findings were produced for this scope.";
 
 /// The `FindingsFound` enum's `unknown` member: whether the scope has findings was never
 /// determined, which is what an analysis that did not run can say about it.
@@ -460,6 +451,11 @@ pub struct NetworkInsightsAccessScopeAnalysisRecord {
     pub view: NetworkInsightsAccessScopeAnalysis,
     /// The move the clock owes this analysis, while one is owed.
     pub pending: Option<AnalysisTransition>,
+    /// What the analysis FOUND, once the clock has run it: the paths of the stored network
+    /// that matched the scope ([`ComAmazonawsEc2Amazonec2State::analyze_network_insights_access_scope`]),
+    /// which is what `GetNetworkInsightsAccessScopeAnalysisFindings` reports and pages over.
+    /// Empty while the analysis is still running, and for one that matched nothing.
+    pub findings: Vec<crate::ops::types::AccessScopeAnalysisFinding>,
 }
 
 /// What a writer must say to store a Network Access Scope analysis; everything else about
@@ -717,8 +713,9 @@ impl ComAmazonawsEc2Amazonec2State {
     /// status it starts in, the move the clock owes it, the token that names it and the
     /// bytes it charges cannot be built two ways. An analysis is answered in the
     /// non-terminal `running` status, so the clock owes it its terminal
-    /// [`ANALYSIS_STATUS_FAILED`] one [`TRANSITION_DELAY`] later (the module docs say why
-    /// that is the terminal status this emulator can honestly reach).
+    /// [`ANALYSIS_STATUS_SUCCEEDED`] one [`TRANSITION_DELAY`] later, at which instant the
+    /// scope is analyzed against the stored network and the findings it matched are recorded
+    /// on the record ([`Self::analyze_network_insights_access_scope`]).
     ///
     /// The ceiling is enforced HERE as well as by
     /// [`Self::has_network_insights_access_scope_analysis_capacity`], so a writer that
@@ -749,12 +746,16 @@ impl ComAmazonawsEc2Amazonec2State {
             // analysis is still running.
             status_message: None,
             warning_message: None,
-            // "The analysis start date" (`StartDate`) is now; the end date, the findings and
-            // the analyzed interface count are owed by the clock, not by this call.
+            // "The analysis start date" (`StartDate`) is now; the end date and the findings
+            // are owed by the clock, not by this call.
             start_date: Some(system_time_to_date_time(SystemTime::now())),
             end_date: None,
             findings_found: None,
-            analyzed_eni_count: None,
+            // "The number of network interfaces analyzed" (`$AnalyzedEniCount`): a count of
+            // work DONE, which for an analysis that has only just started is none of it — so
+            // the analysis reports the counter at zero rather than leaving a client polling
+            // its progress with nothing to read.
+            analyzed_eni_count: Some(0),
             tags: Some(spec.tags),
         };
         self.add_stored_bytes(network_insights_access_scope_analysis_payload_bytes(
@@ -766,7 +767,10 @@ impl ComAmazonawsEc2Amazonec2State {
             analysis_id.clone(),
             NetworkInsightsAccessScopeAnalysisRecord {
                 view,
-                pending: Some(AnalysisTransition::starting_now(ANALYSIS_STATUS_FAILED)),
+                pending: Some(AnalysisTransition::starting_now(ANALYSIS_STATUS_SUCCEEDED)),
+                // The findings are what the analysis produces when the clock RUNS it, so an
+                // analysis that has only just started has none to report.
+                findings: Vec::new(),
             },
         );
         self.network_insights_access_scope_analysis_client_tokens
@@ -1603,6 +1607,26 @@ pub fn subscription_statistic(requested: &str) -> Option<&'static str> {
         .iter()
         .copied()
         .find(|statistic| *statistic == requested)
+}
+
+/// Is `allowed` one of the value sets a network-performance metric SUBSCRIPTION names itself
+/// by — the metric it measures or the statistic it reports?
+///
+/// The two catalogs those members take ([`crate::ops::types::METRIC_TYPE_VALUES`] and
+/// [`crate::ops::types::STATISTIC_TYPE_VALUES`]), which no other operation of this model
+/// carries. A value outside one of them is refused by the request-PARAMETER layer this
+/// surface validates its members through — EC2's [`INVALID_PARAMETER`] — rather than reported
+/// as a model-constraint violation, so a client branching on EC2's parameter-error codes
+/// matches it. Keyed on the TYPE's value set, the way every catalog-keyed refusal of this
+/// crate is ([`is_modelled_catalog`] records that rule), so the enable, the disable and the
+/// describe of a subscription are each refused an unpublished value identically.
+pub fn is_subscription_parameter_catalog(allowed: &[String]) -> bool {
+    [
+        crate::ops::types::METRIC_TYPE_VALUES,
+        crate::ops::types::STATISTIC_TYPE_VALUES,
+    ]
+    .iter()
+    .any(|catalog| is_modelled_catalog(allowed, catalog))
 }
 
 /// The store key — and the pagination cursor — of the subscription between `source` and

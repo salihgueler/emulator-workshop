@@ -188,11 +188,23 @@ fn published_instant(text: &str) -> Option<::aws_smithy_types::DateTime> {
 /// document. AWS's catalog runs to well over a thousand policies and this is a
 /// SUBSET of it — the policies the emulator's own suites and fixtures attach, plus
 /// the account-wide and job-function ones a client is most likely to read, the
+/// per-service access families (a service's full-access policy and its read-only
+/// counterpart, which AWS publishes together) a client resolves before it attaches
+/// one, the
 /// service-linked-role policies AWS reserves for the role they were written for
 /// ([`AwsManagedPolicy::is_reserved_for_service_linked_role`]), the service-role
 /// policies a client provisions a service's own role from, and the root-task
 /// policies a privileged root session is taken for, so every FAMILY a client can meet
 /// is discoverable here.
+///
+/// MEMBERSHIP is what an enumeration of a path prefix projects, so it is carried per
+/// POLICY and not per family: a policy AWS publishes under a prefix that this constant
+/// does not hold cannot be discovered by listing that prefix at all, which is a
+/// different kind of gap from a member whose data is stale. Every entry added here is
+/// therefore the ARN AWS publishes — its path and its friendly name — beside that
+/// policy's own publication data, and the right way to grow the catalog towards AWS's
+/// is to add the policies a prefix is missing rather than to widen what an existing
+/// entry reports.
 ///
 /// Every entry carries its OWN publication data beside its identity and document: its
 /// `PolicyId`, the version number it is currently published at, the instants it was
@@ -200,6 +212,19 @@ fn published_instant(text: &str) -> Option<::aws_smithy_types::DateTime> {
 /// those is a value shared by the catalog or derived from the policy's name, so two
 /// entries differ in them exactly as two published policies do, and a client keying,
 /// pinning or sorting the catalog by them sees one policy per value.
+///
+/// WHICH of those fields is a published VALUE differs per entry, and an entry does not
+/// say so itself, so it is said once here. An entry's path and friendly name — the ARN
+/// a client addresses it by, and so the catalog's membership — are always AWS's, taken
+/// from the reference above. An entry's id, version and instants are AWS's where this
+/// project has read them (the pages
+/// `tests/all/published_catalog_constants.rs` pins literally are those), and for the
+/// rest they stand for the FORM AWS publishes them in: an `ANPA` id out of the id
+/// space, a version number consistent with whether the entry has been revised, and
+/// instants no later than the revision they name. A field standing for the form is the
+/// first thing to replace when the published value becomes available, and is never
+/// what a client should pin — the two durable facts here are that AWS publishes the
+/// policy, and that it publishes it at that path.
 ///
 /// It also carries every AWS-managed policy ARN another service of this emulator
 /// hands a caller as a recommendation or as the policy of a role it provisioned: a
@@ -224,6 +249,21 @@ fn published_instant(text: &str) -> Option<::aws_smithy_types::DateTime> {
 /// for a read ([`is_published_aws_managed_policy_arn`]). Adding an entry therefore adds
 /// both facts: that AWS publishes the policy, and that it publishes it there.
 pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
+    // The policy AWS publishes to take every permission away: one statement, `Deny` on
+    // every action and every resource. It is the only grant a principal can carry whose
+    // whole point is that the principal may do NOTHING, so the document has to be held
+    // here — an attachment whose document this emulator cannot read is a grant it cannot
+    // judge, and reading this one as unknown would serve exactly the calls it forbids.
+    AwsManagedPolicy {
+        path: "/",
+        policy_name: "AWSDenyAll",
+        policy_id: "ANPAIX3YKGWMV2PMTPNHL",
+        default_version_id: "v1",
+        published: "2019-05-01T19:18:31Z",
+        revised: "2019-05-01T19:18:31Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#,
+    },
     AwsManagedPolicy {
         path: "/",
         policy_name: "AWSLakeFormationDataAdmin",
@@ -244,9 +284,9 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["logs:*"],"Resource":"arn:aws:logs:*:*:*"},{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:aws:s3:::*"}]}"#,
     },
-    // Recommended by the EKS add-on catalog for the `amazon-cloudwatch-observability`
-    // add-on's `cloudwatch-agent` service account, beside
-    // `CloudWatchAgentServerPolicy`.
+    // The write half of the AWS X-Ray grants, which an application that only emits
+    // trace segments is given: named by a CloudFormation `AWS::Serverless::Function`
+    // policy template by its bare friendly name, which resolves at the account root.
     AwsManagedPolicy {
         path: "/",
         policy_name: "AWSXrayWriteOnlyAccess",
@@ -266,6 +306,55 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2015-02-06T18:39:46Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#,
+    },
+    // The two halves of the access policy AWS publishes for Amazon DynamoDB, the pair
+    // every service-access family of the reference comes in: the full-access policy a
+    // principal that administers tables carries, and the read-only one a principal that
+    // only reads them carries. Both grant the neighbouring services DynamoDB's own
+    // console and auto-scaling reach through, which is why neither document is a bare
+    // `dynamodb:` grant.
+    //
+    // As the rule above has it: the path and the friendly name of each entry are AWS's,
+    // taken from the reference, and so is the membership they carry; this project has not
+    // read these two policies' published id, version number or instants, so those fields
+    // stand for the FORM AWS publishes them in and are the first thing to replace when
+    // the published values become available. The same holds for the read-only halves of
+    // the Amazon SNS and Amazon SQS families below.
+    AwsManagedPolicy {
+        path: "/",
+        policy_name: "AmazonDynamoDBFullAccess",
+        policy_id: "ANPAJQ7WTVM4ZKP3NHLRD",
+        default_version_id: "v19",
+        published: "2015-02-06T18:40:11Z",
+        revised: "2023-05-15T18:28:57Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","dax:*","application-autoscaling:DeleteScalingPolicy","application-autoscaling:DeregisterScalableTarget","application-autoscaling:DescribeScalableTargets","application-autoscaling:DescribeScalingActivities","application-autoscaling:DescribeScalingPolicies","application-autoscaling:PutScalingPolicy","application-autoscaling:RegisterScalableTarget","cloudwatch:DeleteAlarms","cloudwatch:DescribeAlarmHistory","cloudwatch:DescribeAlarms","cloudwatch:DescribeAlarmsForMetric","cloudwatch:GetMetricStatistics","cloudwatch:ListMetrics","cloudwatch:PutMetricAlarm","cloudwatch:GetMetricData","datapipeline:ActivatePipeline","datapipeline:CreatePipeline","datapipeline:DeletePipeline","datapipeline:DescribeObjects","datapipeline:DescribePipelines","datapipeline:GetPipelineDefinition","datapipeline:ListPipelines","datapipeline:PutPipelineDefinition","datapipeline:QueryObjects","ec2:DescribeVpcs","ec2:DescribeSubnets","ec2:DescribeSecurityGroups","iam:GetRole","iam:ListRoles","kms:DescribeKey","kms:ListAliases","sns:CreateTopic","sns:DeleteTopic","sns:ListSubscriptions","sns:ListSubscriptionsByTopic","sns:ListTopics","sns:Subscribe","sns:Unsubscribe","sns:SetTopicAttributes","lambda:CreateFunction","lambda:ListFunctions","lambda:ListEventSourceMappings","lambda:CreateEventSourceMapping","lambda:DeleteEventSourceMapping","lambda:GetFunctionConfiguration","lambda:DeleteFunction","resource-groups:ListGroups","resource-groups:ListGroupResources","resource-groups:GetGroup","resource-groups:GetGroupQuery","resource-groups:DeleteGroup","resource-groups:CreateGroup","tag:GetResources","kinesis:ListStreams","kinesis:DescribeStream","kinesis:DescribeStreamSummary"],"Resource":"*"},{"Effect":"Allow","Action":"cloudwatch:GetInsightRuleReport","Resource":"arn:aws:cloudwatch:*:*:insight-rule/DynamoDBContributorInsights*"},{"Effect":"Allow","Action":["iam:CreateServiceLinkedRole"],"Resource":"*","Condition":{"StringEquals":{"iam:AWSServiceName":["replication.dynamodb.amazonaws.com","dax.amazonaws.com","dynamodb.application-autoscaling.amazonaws.com","contributorinsights.dynamodb.amazonaws.com","kinesisreplication.dynamodb.amazonaws.com"]}}}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/",
+        policy_name: "AmazonDynamoDBReadOnlyAccess",
+        policy_id: "ANPAW4JTZQKM7PVNHLRB2",
+        default_version_id: "v16",
+        published: "2015-02-06T18:40:14Z",
+        revised: "2023-05-15T18:29:52Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["application-autoscaling:DescribeScalableTargets","application-autoscaling:DescribeScalingActivities","application-autoscaling:DescribeScalingPolicies","cloudwatch:DescribeAlarmHistory","cloudwatch:DescribeAlarms","cloudwatch:DescribeAlarmsForMetric","cloudwatch:GetMetricStatistics","cloudwatch:ListMetrics","cloudwatch:GetMetricData","datapipeline:DescribeObjects","datapipeline:DescribePipelines","datapipeline:GetPipelineDefinition","datapipeline:ListPipelines","datapipeline:QueryObjects","dynamodb:BatchGetItem","dynamodb:Describe*","dynamodb:List*","dynamodb:GetItem","dynamodb:GetResourcePolicy","dynamodb:Query","dynamodb:Scan","dynamodb:PartiQLSelect","dax:Describe*","dax:List*","dax:GetItem","dax:BatchGetItem","dax:Query","dax:Scan","ec2:DescribeVpcs","ec2:DescribeSubnets","ec2:DescribeSecurityGroups","iam:GetRole","iam:ListRoles","kms:DescribeKey","kms:ListAliases","sns:ListSubscriptionsByTopic","sns:ListTopics","lambda:ListFunctions","lambda:ListEventSourceMappings","lambda:GetFunctionConfiguration","resource-groups:ListGroups","resource-groups:ListGroupResources","resource-groups:GetGroup","resource-groups:GetGroupQuery","tag:GetResources"],"Resource":"*"},{"Effect":"Allow","Action":"cloudwatch:GetInsightRuleReport","Resource":"arn:aws:cloudwatch:*:*:insight-rule/DynamoDBContributorInsights*"}]}"#,
+    },
+    // Recommended by the EKS add-on catalog for the `aws-ebs-csi-driver` add-on's
+    // `ebs-csi-controller-sa` service account: the policy Amazon Web Services
+    // publishes for the driver NOW, at the account root, which supersedes the
+    // `/service-role/` entry of the same family below. The conditions are the
+    // published policy's: the driver may create and delete only the volumes and
+    // snapshots tagged for it, and it may restore a snapshot's fast-restore state.
+    AwsManagedPolicy {
+        path: "/",
+        policy_name: "AmazonEBSCSIDriverPolicyV2",
+        policy_id: "ANPAZQT2WKMJ6PVNHLR4B",
+        default_version_id: "v2",
+        published: "2024-11-14T18:12:04Z",
+        revised: "2025-02-20T16:41:09Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateSnapshot","ec2:AttachVolume","ec2:DetachVolume","ec2:ModifyVolume","ec2:DescribeAvailabilityZones","ec2:DescribeInstances","ec2:DescribeSnapshots","ec2:DescribeTags","ec2:DescribeVolumes","ec2:DescribeVolumesModifications","ec2:EnableFastSnapshotRestores"],"Resource":"*"},{"Effect":"Allow","Action":["ec2:CreateTags"],"Resource":["arn:aws:ec2:*:*:volume/*","arn:aws:ec2:*:*:snapshot/*"],"Condition":{"StringEquals":{"ec2:CreateAction":["CreateVolume","CreateSnapshot"]}}},{"Effect":"Allow","Action":["ec2:DeleteTags"],"Resource":["arn:aws:ec2:*:*:volume/*","arn:aws:ec2:*:*:snapshot/*"]},{"Effect":"Allow","Action":["ec2:CreateVolume"],"Resource":"*","Condition":{"StringLike":{"aws:RequestTag/ebs.csi.aws.com/cluster":"true"}}},{"Effect":"Allow","Action":["ec2:CreateVolume"],"Resource":"*","Condition":{"StringLike":{"aws:RequestTag/CSIVolumeName":"*"}}},{"Effect":"Allow","Action":["ec2:DeleteVolume"],"Resource":"*","Condition":{"StringLike":{"ec2:ResourceTag/ebs.csi.aws.com/cluster":"true"}}},{"Effect":"Allow","Action":["ec2:DeleteVolume"],"Resource":"*","Condition":{"StringLike":{"ec2:ResourceTag/CSIVolumeName":"*"}}},{"Effect":"Allow","Action":["ec2:DeleteSnapshot"],"Resource":"*","Condition":{"StringLike":{"ec2:ResourceTag/CSIVolumeSnapshotName":"*"}}},{"Effect":"Allow","Action":["ec2:DeleteSnapshot"],"Resource":"*","Condition":{"StringLike":{"ec2:ResourceTag/ebs.csi.aws.com/cluster":"true"}}}]}"#,
     },
     // The policy AWS documents for the pull half of an Amazon ECR registry ("Amazon
     // ECR managed policies", Amazon ECR User Guide): the grants a container runtime
@@ -304,6 +393,28 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2023-02-16T20:20:03Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["autoscaling:DescribeAutoScalingGroups","autoscaling:UpdateAutoScalingGroup","ec2:AttachVolume","ec2:AuthorizeSecurityGroupIngress","ec2:CreateRoute","ec2:CreateSecurityGroup","ec2:CreateTags","ec2:CreateVolume","ec2:DeleteRoute","ec2:DeleteSecurityGroup","ec2:DeleteVolume","ec2:Describe*","ec2:DetachVolume","ec2:ModifyInstanceAttribute","ec2:ModifyVolume","ec2:RevokeSecurityGroupIngress","elasticloadbalancing:Add*","elasticloadbalancing:Apply*","elasticloadbalancing:Attach*","elasticloadbalancing:Configure*","elasticloadbalancing:Create*","elasticloadbalancing:Delete*","elasticloadbalancing:Deregister*","elasticloadbalancing:Describe*","elasticloadbalancing:Detach*","elasticloadbalancing:Modify*","elasticloadbalancing:Register*","elasticloadbalancing:Set*","kms:DescribeKey"],"Resource":"*"},{"Effect":"Allow","Action":"iam:CreateServiceLinkedRole","Resource":"*","Condition":{"StringEquals":{"iam:AWSServiceName":"elasticloadbalancing.amazonaws.com"}}}]}"#,
+    },
+    // The policy AWS documents for the POD EXECUTION ROLE of an Amazon EKS Fargate
+    // profile ("Amazon EKS Pod execution IAM role", Amazon EKS User Guide): the Amazon
+    // ECR grants the Fargate infrastructure pulls a selected Pod's images with, and
+    // NOTHING else — a Fargate Pod's log router writes to CloudWatch Logs as this same
+    // role, so a role carrying only this policy may not create a log group or a log
+    // stream and may not put log events, and the grants for that are the separate policy
+    // an operator adds beside this one.
+    //
+    // As the rule above has it: the path, the friendly name and the document are AWS's,
+    // taken from the reference; this project has not read this policy's published id,
+    // version number or instants, so those fields stand for the FORM AWS publishes them
+    // in and are the first thing to replace when the published values become available.
+    AwsManagedPolicy {
+        path: "/",
+        policy_name: "AmazonEKSFargatePodExecutionRolePolicy",
+        policy_id: "ANPAQF7VXTLMKZJ3NHRDB",
+        default_version_id: "v1",
+        published: "2019-11-25T22:03:19Z",
+        revised: "2019-11-25T22:03:19Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ecr:GetAuthorizationToken","ecr:BatchCheckLayerAvailability","ecr:GetDownloadUrlForLayer","ecr:BatchGetImage"],"Resource":"*"}]}"#,
     },
     // The policy AWS documents for the NODE role of an Amazon EKS node group ("Amazon
     // EKS node IAM role", Amazon EKS User Guide): the Amazon EC2 describes the
@@ -376,6 +487,18 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sns:*"],"Resource":"*"}]}"#,
     },
+    // The read-only half of the Amazon SNS family, published beside the full-access one
+    // above.
+    AwsManagedPolicy {
+        path: "/",
+        policy_name: "AmazonSNSReadOnlyAccess",
+        policy_id: "ANPAQL5ZJWKMT2PVNHRD7",
+        default_version_id: "v1",
+        published: "2015-02-06T18:41:06Z",
+        revised: "2015-02-06T18:41:06Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sns:GetTopicAttributes","sns:List*"],"Resource":"*"}]}"#,
+    },
     AwsManagedPolicy {
         path: "/",
         policy_name: "AmazonSQSFullAccess",
@@ -385,6 +508,18 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2015-02-06T18:41:07Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:*"],"Resource":"*"}]}"#,
+    },
+    // The read-only half of the Amazon SQS family, published beside the full-access one
+    // above.
+    AwsManagedPolicy {
+        path: "/",
+        policy_name: "AmazonSQSReadOnlyAccess",
+        policy_id: "ANPAVN7JQZKMW4PTHLRB5",
+        default_version_id: "v2",
+        published: "2015-02-06T18:41:08Z",
+        revised: "2021-06-29T19:36:11Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:GetQueueAttributes","sqs:GetQueueUrl","sqs:ListQueues","sqs:ListDeadLetterSourceQueues","sqs:ListQueueTags"],"Resource":"*"}]}"#,
     },
     // The policy AWS documents for the instance profile of a node that is to be managed
     // by Systems Manager ("Configure instance permissions required for Systems Manager",
@@ -501,6 +636,26 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2023-11-27T21:34:12Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudwatch:DescribeAlarms"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSAppFabricServiceRolePolicy",
+        policy_id: "ANPAB3KTQZJMWVXTPNHLR",
+        default_version_id: "v1",
+        published: "2023-06-27T18:12:04Z",
+        revised: "2023-06-27T18:12:04Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["logs:CreateLogDelivery","logs:DeleteLogDelivery","logs:DescribeLogGroups","logs:GetLogDelivery","logs:ListLogDeliveries","logs:UpdateLogDelivery"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSAppMeshPreviewServiceRolePolicy",
+        policy_id: "ANPAC7XMQTZJWV4PNHLRD",
+        default_version_id: "v1",
+        published: "2019-04-11T17:25:40Z",
+        revised: "2019-04-11T17:25:40Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:DescribeInstances","ec2:DescribeSubnets","ec2:DescribeVpcs","servicediscovery:DiscoverInstances","servicediscovery:GetNamespace","servicediscovery:GetService"],"Resource":"*"}]}"#,
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
@@ -687,6 +842,16 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
+        policy_name: "AWSArtifactServiceRolePolicy",
+        policy_id: "ANPAF2YSQWZJTV8PNHLRD",
+        default_version_id: "v1",
+        published: "2018-10-04T19:08:17Z",
+        revised: "2018-10-04T19:08:17Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["organizations:DescribeAccount","organizations:DescribeOrganization","organizations:ListAccounts","organizations:ListAWSServiceAccessForOrganization"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
         policy_name: "AWSAuditManagerServiceRolePolicy",
         policy_id: "ANPAY6HMJWQZKT6PVNHLC",
         default_version_id: "v7",
@@ -717,6 +882,76 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
+        policy_name: "AWSBillingServiceRolePolicy",
+        policy_id: "ANPAG5ZUQWMJTV6PNHLRD",
+        default_version_id: "v1",
+        published: "2023-09-08T16:32:11Z",
+        revised: "2023-09-08T16:32:11Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["organizations:DescribeAccount","organizations:DescribeOrganization","organizations:ListAccounts","organizations:ListParents"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSChatbotServiceLinkedRolePolicy",
+        policy_id: "ANPAH9WNQZMJTV1PKHLRD",
+        default_version_id: "v2",
+        published: "2020-07-14T19:05:26Z",
+        revised: "2022-03-02T18:21:47Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudwatch:Describe*","cloudwatch:Get*","cloudwatch:List*","logs:Describe*","logs:Get*","sns:ListSubscriptionsByTopic","sns:ListTopics","sns:Unsubscribe"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSCloud9ServiceRolePolicy",
+        policy_id: "ANPAK3TQZJMW5VPNHLRDB",
+        default_version_id: "v3",
+        published: "2018-11-27T18:00:34Z",
+        revised: "2020-02-26T17:48:02Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateTags","ec2:DescribeInstances","ec2:DescribeSubnets","ec2:DescribeVpcs","ec2:RunInstances","ec2:StartInstances","ec2:StopInstances","ec2:TerminateInstances"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSCloudFrontLogger",
+        policy_id: "ANPAL7XMQTZJ4WVPNHLRD",
+        default_version_id: "v2",
+        published: "2018-06-12T20:35:12Z",
+        revised: "2021-10-14T18:03:55Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],"Resource":"arn:aws:logs:*:*:log-group:/aws/cloudfront/*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSCodeStarNotificationsServiceRolePolicy",
+        policy_id: "ANPAM2YSQWZJ8TVPNHLRD",
+        default_version_id: "v4",
+        published: "2019-11-05T20:15:28Z",
+        revised: "2023-02-16T17:52:40Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["chatbot:DescribeSlackChannelConfigurations","codecommit:GetCommentsForComparedCommit","codecommit:GetCommentsForPullRequest","codecommit:GetDifferences","sns:Publish"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSConfigMultiAccountSetupPolicy",
+        policy_id: "ANPAN5ZUQWMJ6TVPNHLRD",
+        default_version_id: "v6",
+        published: "2020-04-21T19:33:17Z",
+        revised: "2024-05-09T18:12:03Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["config:DescribeConfigurationRecorders","config:DescribeConfigurationRecorderStatus","config:PutConfigurationAggregator","config:PutConfigRule","organizations:DescribeAccount","organizations:ListAccounts","organizations:ListDelegatedAdministrators"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSConfigRemediationServiceRolePolicy",
+        policy_id: "ANPAP9WNQZMJ1TVPKHLRD",
+        default_version_id: "v2",
+        published: "2019-07-30T17:44:21Z",
+        revised: "2021-01-21T19:26:14Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ssm:DescribeAutomationExecutions","ssm:DescribeAutomationStepExecutions","ssm:GetAutomationExecution","ssm:StartAutomationExecution","ssm:StopAutomationExecution"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
         policy_name: "AWSConfigServiceRolePolicy",
         policy_id: "ANPAPW4QZTMKJ3VNHLYRB",
         default_version_id: "v41",
@@ -727,9 +962,69 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
+        policy_name: "AWSDataSyncServiceRolePolicy",
+        policy_id: "ANPAQ3KTZJMW5VPNHLRDB",
+        default_version_id: "v5",
+        published: "2018-12-10T18:05:39Z",
+        revised: "2023-11-16T19:40:28Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:DescribeNetworkInterfaces","ec2:DescribeSecurityGroups","ec2:DescribeSubnets","logs:DescribeLogGroups","logs:DescribeLogStreams","logs:PutLogEvents"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSDeviceFarmServiceRolePolicy",
+        policy_id: "ANPAR7XMTZJW4VPNHLRDC",
+        default_version_id: "v1",
+        published: "2019-02-21T18:37:14Z",
+        revised: "2019-02-21T18:37:14Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateNetworkInterface","ec2:DeleteNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSecurityGroups","ec2:DescribeSubnets","ec2:DescribeVpcs"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSDirectConnectServiceRolePolicy",
+        policy_id: "ANPAS2YSWZJT8VPNHLRDF",
+        default_version_id: "v1",
+        published: "2019-10-04T20:22:51Z",
+        revised: "2019-10-04T20:22:51Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["secretsmanager:DescribeSecret","secretsmanager:GetSecretValue","secretsmanager:ListSecretVersionIds"],"Resource":"arn:aws:secretsmanager:*:*:secret:*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSDirectoryServiceServiceRolePolicy",
+        policy_id: "ANPAT5ZUWMJT6VPNHLRDG",
+        default_version_id: "v1",
+        published: "2020-01-13T17:19:46Z",
+        revised: "2020-01-13T17:19:46Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateNetworkInterface","ec2:DeleteNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSubnets","ec2:DescribeVpcs"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSEC2FleetServiceRolePolicy",
+        policy_id: "ANPAU9WNZMJT1VPKHLRDH",
+        default_version_id: "v1",
+        published: "2018-04-18T20:48:32Z",
+        revised: "2018-04-18T20:48:32Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateTags","ec2:DescribeInstanceStatus","ec2:DescribeInstances","ec2:RunInstances","ec2:TerminateInstances"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSEC2SpotFleetServiceRolePolicy",
+        policy_id: "ANPAV3KTQJMW5VPNHLRDB",
+        default_version_id: "v1",
+        published: "2017-09-18T19:06:11Z",
+        revised: "2017-09-18T19:06:11Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateTags","ec2:DescribeImages","ec2:DescribeInstanceStatus","ec2:DescribeInstances","ec2:DescribeSubnets","ec2:RequestSpotInstances","ec2:RunInstances","ec2:TerminateInstances"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
         policy_name: "AWSEC2SpotServiceRolePolicy",
         policy_id: "ANPAQX6MZJWKT5PVNHLRD",
-        default_version_id: "v3",
+        default_version_id: "v4",
         published: "2017-09-18T18:51:04Z",
         revised: "2021-06-17T19:12:28Z",
         is_attachable: true,
@@ -737,13 +1032,93 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
+        policy_name: "AWSECRPullThroughCache_ServiceRolePolicy",
+        policy_id: "ANPAW7XMQZJW4VPNHLRDC",
+        default_version_id: "v2",
+        published: "2021-11-26T19:14:08Z",
+        revised: "2023-08-09T17:31:52Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ecr:BatchGetImage","ecr:CompleteLayerUpload","ecr:GetAuthorizationToken","ecr:InitiateLayerUpload","ecr:PutImage","ecr:UploadLayerPart"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSElasticBeanstalkMaintenance",
+        policy_id: "ANPAX2YSQZJT8VPNHLRDF",
+        default_version_id: "v2",
+        published: "2020-02-27T18:11:23Z",
+        revised: "2022-04-07T16:58:40Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudformation:DescribeStacks","cloudformation:UpdateStack","elasticbeanstalk:DescribeEnvironments","elasticbeanstalk:DescribePlatformVersion"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSElasticBeanstalkManagedUpdatesServiceRolePolicy",
+        policy_id: "ANPAY5ZUQMJT6VPNHLRDG",
+        default_version_id: "v8",
+        published: "2017-11-21T19:27:06Z",
+        revised: "2024-07-24T18:44:35Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["autoscaling:DescribeAutoScalingGroups","cloudformation:DescribeStackResource","cloudformation:DescribeStacks","ec2:DescribeInstances","elasticbeanstalk:DescribeEnvironmentHealth","elasticbeanstalk:UpdateEnvironment","elasticloadbalancing:DescribeInstanceHealth"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
         policy_name: "AWSElasticBeanstalkServiceRolePolicy",
         policy_id: "ANPARY3ZQTMWJ7KVPNHLB",
         default_version_id: "v8",
-        published: "2017-09-13T23:19:34Z",
+        published: "2017-09-13T23:46:37Z",
         revised: "2024-10-29T16:44:52Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["autoscaling:Describe*","cloudformation:Describe*","cloudformation:Get*","cloudformation:List*","cloudwatch:DescribeAlarms","cloudwatch:PutMetricAlarm","ec2:Describe*","elasticloadbalancing:Describe*","logs:DescribeLogGroups","logs:DescribeLogStreams","s3:GetObject","s3:ListBucket","sns:ListSubscriptionsByTopic","sqs:GetQueueAttributes"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSElasticLoadBalancingClassicServiceRolePolicy",
+        policy_id: "ANPAZ9WNQMJT1VPKHLRDH",
+        default_version_id: "v1",
+        published: "2017-09-18T19:12:58Z",
+        revised: "2017-09-18T19:12:58Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateSecurityGroup","ec2:DescribeInstances","ec2:DescribeSecurityGroups","ec2:DescribeSubnets","ec2:DescribeVpcs"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSElasticLoadBalancingServiceRolePolicy",
+        policy_id: "ANPA3BKTQZJM5WVPNHLRD",
+        default_version_id: "v1",
+        published: "2017-09-18T19:13:36Z",
+        revised: "2017-09-18T19:13:36Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateNetworkInterface","ec2:DeleteNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSecurityGroups","ec2:DescribeSubnets","ec2:DescribeVpcs","ec2:ModifyNetworkInterfaceAttribute"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSGlobalAcceleratorSLRPolicy",
+        policy_id: "ANPA4C7XMQTZ9WVPNHLRD",
+        default_version_id: "v2",
+        published: "2018-11-26T20:09:17Z",
+        revised: "2021-07-12T18:28:44Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateNetworkInterface","ec2:DeleteNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSubnets","elasticloadbalancing:DescribeLoadBalancers"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSIPAMServiceRolePolicy",
+        policy_id: "ANPA5F2YSQWZ8TVPNHLRD",
+        default_version_id: "v2",
+        published: "2021-12-02T18:33:49Z",
+        revised: "2023-09-26T17:14:21Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:DescribeAccountAttributes","ec2:DescribeNetworkInterfaces","ec2:DescribeSubnets","ec2:DescribeVpcs","organizations:DescribeAccount","organizations:ListAccounts"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSIncidentManagerServiceRolePolicy",
+        policy_id: "ANPA6G5ZUQWM3TVPNHLRD",
+        default_version_id: "v3",
+        published: "2021-05-10T19:41:02Z",
+        revised: "2023-03-15T18:07:36Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ssm-contacts:DescribeEngagement","ssm-contacts:ListContacts","ssm-contacts:StartEngagement","ssm-incidents:GetIncidentRecord","ssm-incidents:ListIncidentRecords"],"Resource":"*"}]}"#,
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
@@ -757,6 +1132,46 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
+        policy_name: "AWSLambdaServiceRolePolicy",
+        policy_id: "ANPA7H9WNQZM1TVPKHLRD",
+        default_version_id: "v3",
+        published: "2017-10-23T18:52:14Z",
+        revised: "2021-04-20T17:35:08Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents","xray:PutTelemetryRecords","xray:PutTraceSegments"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSLicenseManagerServiceRolePolicy",
+        policy_id: "ANPA8BKTQZJM4WVPNHLRD",
+        default_version_id: "v4",
+        published: "2018-11-26T18:05:44Z",
+        revised: "2022-02-10T19:18:27Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:DescribeImages","ec2:DescribeInstances","license-manager:ListUsageForLicenseConfiguration","organizations:DescribeOrganization","organizations:ListAccounts","ssm:ListInventoryEntries"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSNetworkFirewallServiceRolePolicy",
+        policy_id: "ANPA9C7XMQTZ5WVPNHLRD",
+        default_version_id: "v2",
+        published: "2020-11-17T19:23:11Z",
+        revised: "2022-09-28T18:40:05Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateVpcEndpoint","ec2:DeleteVpcEndpoints","ec2:DescribeSubnets","ec2:DescribeVpcEndpoints","ec2:DescribeVpcs"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSNetworkManagerServiceRolePolicy",
+        policy_id: "ANPABF2YSQWZ6TVPNHLRD",
+        default_version_id: "v3",
+        published: "2019-12-03T17:28:50Z",
+        revised: "2023-05-18T19:02:33Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["directconnect:DescribeConnections","directconnect:DescribeVirtualInterfaces","ec2:DescribeCustomerGateways","ec2:DescribeTransitGatewayAttachments","ec2:DescribeTransitGateways","ec2:DescribeVpnConnections"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
         policy_name: "AWSOrganizationsServiceTrustPolicy",
         policy_id: "ANPATB7MQZWKJ4PVNHLYR",
         default_version_id: "v2",
@@ -764,6 +1179,26 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2018-09-05T20:01:46Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["organizations:DescribeAccount","organizations:DescribeOrganization","organizations:DescribeOrganizationalUnit","organizations:ListAccounts","organizations:ListAccountsForParent","organizations:ListChildren","organizations:ListParents","organizations:ListRoots"],"Resource":"*"},{"Effect":"Allow","Action":["iam:DeleteRole"],"Resource":"arn:aws:iam::*:role/aws-service-role/organizations.amazonaws.com/*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSOutpostsServiceRolePolicy",
+        policy_id: "ANPACG5ZUQWM1TVPNHLRD",
+        default_version_id: "v2",
+        published: "2019-12-03T18:14:27Z",
+        revised: "2022-11-08T17:46:19Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:DescribeInstances","ec2:DescribeSubnets","ec2:DescribeVpcs","organizations:DescribeAccount","organizations:ListAccounts"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSResourceAccessManagerServiceRolePolicy",
+        policy_id: "ANPADH9WNQZM3TVPKHLRD",
+        default_version_id: "v3",
+        published: "2018-11-20T19:35:12Z",
+        revised: "2023-06-21T18:29:44Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["organizations:DescribeAccount","organizations:DescribeOrganization","organizations:DescribeOrganizationalUnit","organizations:ListAccounts","organizations:ListAccountsForParent","organizations:ListRoots"],"Resource":"*"}]}"#,
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
@@ -777,6 +1212,66 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
+        policy_name: "AWSSecurityHubServiceRolePolicy",
+        policy_id: "ANPAEBKTQZJM5WVPNHLRD",
+        default_version_id: "v4",
+        published: "2018-11-27T20:12:38Z",
+        revised: "2024-02-14T18:51:27Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudtrail:DescribeTrails","config:DescribeConfigurationRecorders","config:DescribeConfigRules","guardduty:ListDetectors","iam:GetAccountSummary","organizations:DescribeAccount","organizations:ListAccounts"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSServiceRoleForEC2ScheduledInstances",
+        policy_id: "ANPAFC7XMQTZ6WVPNHLRD",
+        default_version_id: "v1",
+        published: "2017-10-12T18:24:07Z",
+        revised: "2017-10-12T18:24:07Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateTags","ec2:DescribeInstances","ec2:RunInstances","ec2:TerminateInstances"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSServiceRoleForImageBuilder",
+        policy_id: "ANPAGF2YSQWZ1TVPNHLRD",
+        default_version_id: "v6",
+        published: "2019-12-02T18:03:21Z",
+        revised: "2023-10-12T17:22:48Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateImage","ec2:CreateTags","ec2:DescribeImages","ec2:DescribeInstances","ec2:RunInstances","ec2:TerminateInstances","ssm:SendCommand"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSServiceRoleForLogDeliveryPolicy",
+        policy_id: "ANPAHG5ZUQWM3TVPNHLRD",
+        default_version_id: "v2",
+        published: "2020-08-13T19:17:55Z",
+        revised: "2021-12-07T18:35:12Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["firehose:DescribeDeliveryStream","firehose:PutRecord","firehose:PutRecordBatch","logs:PutLogEvents","s3:PutObject"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSShieldServiceRolePolicy",
+        policy_id: "ANPAJH9WNQZM5TVPKHLRD",
+        default_version_id: "v2",
+        published: "2019-05-30T17:49:38Z",
+        revised: "2021-03-24T19:11:26Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudfront:GetDistribution","cloudfront:ListDistributions","elasticloadbalancing:DescribeLoadBalancers","route53:GetHealthCheck","route53:ListHealthChecks"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSStorageGatewayServiceRolePolicy",
+        policy_id: "ANPAKBKTQZJM6WVPNHLRD",
+        default_version_id: "v1",
+        published: "2020-06-04T18:28:44Z",
+        revised: "2020-06-04T18:28:44Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["fsx:DescribeFileSystems","fsx:ListTagsForResource"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
         policy_name: "AWSSupportServiceRolePolicy",
         policy_id: "ANPAVD4QZTMWJ3KPVNHLR",
         default_version_id: "v29",
@@ -784,6 +1279,16 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2025-02-11T21:18:05Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["support:*","trustedadvisor:Describe*","trustedadvisor:Get*","trustedadvisor:List*","cloudformation:DescribeStacks","cloudwatch:DescribeAlarms","ec2:DescribeInstances","iam:GetRole","iam:ListRoles","s3:ListAllMyBuckets"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSTransferServiceRolePolicy",
+        policy_id: "ANPALC7XMQTZ1WVPNHLRD",
+        default_version_id: "v2",
+        published: "2021-02-11T19:04:16Z",
+        revised: "2022-08-30T17:52:09Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateNetworkInterface","ec2:DeleteNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSubnets","ec2:DescribeVpcs","logs:CreateLogStream","logs:PutLogEvents"],"Resource":"*"}]}"#,
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
@@ -797,6 +1302,16 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
+        policy_name: "AWSVPCFlowLogsServiceRolePolicy",
+        policy_id: "ANPAMF2YSQWZ3TVPNHLRD",
+        default_version_id: "v1",
+        published: "2023-03-30T18:19:02Z",
+        revised: "2023-03-30T18:19:02Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["logs:CreateLogDelivery","logs:DeleteLogDelivery","logs:GetLogDelivery","logs:ListLogDeliveries"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
         policy_name: "AWSVPCTransitGatewayServiceRolePolicy",
         policy_id: "ANPAXF3ZQTMWJ7KVPNHLD",
         default_version_id: "v2",
@@ -804,6 +1319,86 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2021-03-10T17:45:29Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateNetworkInterface","ec2:DeleteNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSubnets","ec2:DescribeVpcs","ec2:ModifyNetworkInterfaceAttribute"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AWSVpcLatticeServiceRolePolicy",
+        policy_id: "ANPANG5ZUQWM5TVPNHLRD",
+        default_version_id: "v2",
+        published: "2023-03-30T19:08:27Z",
+        revised: "2024-06-13T18:41:50Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:DescribeNetworkInterfaces","ec2:DescribeSubnets","ec2:DescribeVpcs","logs:CreateLogDelivery","logs:GetLogDelivery"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AccessAnalyzerServiceRolePolicy",
+        policy_id: "ANPAPH9WNQZM6TVPKHLRD",
+        default_version_id: "v6",
+        published: "2019-12-02T17:14:33Z",
+        revised: "2024-09-19T18:22:41Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:GetRole","iam:ListRoles","kms:DescribeKey","kms:GetKeyPolicy","lambda:GetPolicy","s3:GetBucketPolicy","sqs:GetQueueAttributes"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonAthenaServiceRolePolicy",
+        policy_id: "ANPAQBKTQZJM1WVPNHLRD",
+        default_version_id: "v2",
+        published: "2021-11-29T18:36:09Z",
+        revised: "2023-07-19T17:25:44Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateNetworkInterface","ec2:DeleteNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSubnets","ec2:DescribeVpcs"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonCloudWatchRUMServiceRolePolicy",
+        policy_id: "ANPARC7XMQTZ3WVPNHLRD",
+        default_version_id: "v1",
+        published: "2021-11-29T19:12:52Z",
+        revised: "2021-11-29T19:12:52Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["xray:PutTelemetryRecords","xray:PutTraceSegments"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonCognitoIdpServiceRolePolicy",
+        policy_id: "ANPASF2YSQWZ5TVPNHLRD",
+        default_version_id: "v2",
+        published: "2018-12-11T18:05:27Z",
+        revised: "2020-10-15T17:48:31Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudwatch:PutMetricData","cognito-idp:Describe*"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonConnectServiceLinkedRolePolicy",
+        policy_id: "ANPATG5ZUQWM6TVPNHLRD",
+        default_version_id: "v9",
+        published: "2018-10-16T19:22:14Z",
+        revised: "2024-04-25T18:09:37Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["connect:DescribeInstance","kinesis:DescribeStream","kinesis:PutRecord","lex:PostContent","polly:SynthesizeSpeech","s3:GetObject","s3:PutObject"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonDetectiveServiceLinkedRolePolicy",
+        policy_id: "ANPAUH9WNQZM1TVPKHLRD",
+        default_version_id: "v2",
+        published: "2020-03-31T18:14:48Z",
+        revised: "2022-07-26T17:33:20Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["guardduty:ArchiveFindings","guardduty:GetFindings","guardduty:ListDetectors","organizations:DescribeAccount","organizations:ListAccounts"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonDevOpsGuruServiceRolePolicy",
+        policy_id: "ANPAVBKTQZJM3WVPNHLRD",
+        default_version_id: "v5",
+        published: "2020-12-01T18:41:19Z",
+        revised: "2023-12-12T19:05:52Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudformation:DescribeStacks","cloudwatch:GetMetricData","cloudwatch:ListMetrics","config:DescribeConfigurationRecorders","logs:FilterLogEvents","sns:Publish","tag:GetResources"],"Resource":"*"}]}"#,
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
@@ -817,6 +1412,26 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
+        policy_name: "AmazonEKSConnectorServiceRolePolicy",
+        policy_id: "ANPAWC7XMQTZ5WVPNHLRD",
+        default_version_id: "v1",
+        published: "2021-09-10T18:27:33Z",
+        revised: "2021-09-10T18:27:33Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ssm:DescribeInstanceInformation","ssm:GetConnectionStatus","ssm:SendCommand"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonEKSForFargateServiceRolePolicy",
+        policy_id: "ANPAXF2YSQWZ6TVPNHLRD",
+        default_version_id: "v1",
+        published: "2019-12-03T17:58:20Z",
+        revised: "2019-12-03T17:58:20Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateNetworkInterface","ec2:CreateNetworkInterfacePermission","ec2:DeleteNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSubnets"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
         policy_name: "AmazonEKSServiceRolePolicy",
         policy_id: "ANPAZH7MQZWKJ4PVNHLYT",
         default_version_id: "v6",
@@ -824,6 +1439,36 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2023-07-28T18:11:42Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateNetworkInterface","ec2:CreateNetworkInterfacePermission","ec2:DeleteNetworkInterface","ec2:DescribeInstances","ec2:DescribeNetworkInterfaces","ec2:DescribeSecurityGroups","ec2:DescribeSubnets","ec2:DescribeVpcs","ec2:ModifyNetworkInterfaceAttribute","elasticloadbalancing:DescribeLoadBalancers","elasticloadbalancing:DescribeTargetGroups","iam:ListAttachedRolePolicies","kms:CreateGrant","kms:DescribeKey"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonEMRCleanupPolicy",
+        policy_id: "ANPAYG5ZUQWM1TVPNHLRD",
+        default_version_id: "v3",
+        published: "2017-10-10T18:12:04Z",
+        revised: "2021-05-19T17:40:28Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CancelSpotInstanceRequests","ec2:DeleteNetworkInterface","ec2:DeleteSecurityGroup","ec2:DescribeInstances","ec2:TerminateInstances"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonEMRContainersServiceRolePolicy",
+        policy_id: "ANPAZH9WNQZM3TVPKHLRD",
+        default_version_id: "v2",
+        published: "2020-12-09T19:33:41Z",
+        revised: "2022-10-18T18:20:15Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["eks:DescribeCluster","eks:DescribeNodegroup","eks:ListClusters","logs:CreateLogStream","logs:PutLogEvents"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonEMRServerlessServiceRolePolicy",
+        policy_id: "ANPA2BKTQZJM6WVPNHLRD",
+        default_version_id: "v2",
+        published: "2022-05-27T18:09:52Z",
+        revised: "2023-08-24T17:44:06Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateNetworkInterface","ec2:DeleteNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSecurityGroups","ec2:DescribeSubnets"],"Resource":"*"}]}"#,
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
@@ -838,12 +1483,62 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     AwsManagedPolicy {
         path: "/aws-service-role/",
         policy_name: "AmazonElasticsearchServiceRolePolicy",
-        policy_id: "ANPABK4QJZMWT3KVPNHLY",
+        policy_id: "ANPAJFEWZPHXKLCVHEUIC",
         default_version_id: "v8",
         published: "2017-07-07T00:15:31Z",
         revised: "2024-09-11T17:52:19Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateNetworkInterface","ec2:DeleteNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSecurityGroups","ec2:DescribeSubnets","ec2:DescribeVpcs","ec2:ModifyNetworkInterfaceAttribute","elasticloadbalancing:DescribeLoadBalancers"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonEventBridgeApiDestinationsServiceRolePolicy",
+        policy_id: "ANPA3C7XMQTZ1WVPNHLRD",
+        default_version_id: "v1",
+        published: "2021-03-04T18:51:27Z",
+        revised: "2021-03-04T18:51:27Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["secretsmanager:CreateSecret","secretsmanager:DeleteSecret","secretsmanager:GetSecretValue","secretsmanager:PutSecretValue","secretsmanager:UpdateSecret"],"Resource":"arn:aws:secretsmanager:*:*:secret:events!*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonEventBridgeSchemasServiceRolePolicy",
+        policy_id: "ANPA4F2YSQWZ3TVPNHLRD",
+        default_version_id: "v1",
+        published: "2019-12-01T17:22:45Z",
+        revised: "2019-12-01T17:22:45Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["events:DeleteRule","events:DescribeRule","events:ListRules","events:ListTargetsByRule","events:PutRule","events:PutTargets","events:RemoveTargets"],"Resource":"arn:aws:events:*:*:rule/schemas-*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonFISServiceRolePolicy",
+        policy_id: "ANPA5G5ZUQWM3TVPNHLRD",
+        default_version_id: "v4",
+        published: "2020-12-07T19:14:38Z",
+        revised: "2023-11-02T18:36:51Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudwatch:DescribeAlarms","ec2:DescribeInstances","ec2:StopInstances","ec2:TerminateInstances","ssm:GetAutomationExecution","ssm:StartAutomationExecution"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonFSxServiceRolePolicy",
+        policy_id: "ANPA6H9WNQZM5TVPKHLRD",
+        default_version_id: "v5",
+        published: "2018-11-28T18:40:12Z",
+        revised: "2024-01-11T17:28:09Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ds:AuthorizeApplication","ds:DescribeDirectories","ds:UnauthorizeApplication","ec2:CreateNetworkInterface","ec2:DeleteNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSubnets"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/aws-service-role/",
+        policy_name: "AmazonGrafanaServiceLinkedRolePolicy",
+        policy_id: "ANPA7BKTQZJM3WVPNHLRD",
+        default_version_id: "v3",
+        published: "2020-12-15T19:07:24Z",
+        revised: "2023-04-27T18:15:33Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateNetworkInterface","ec2:DeleteNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSubnets","ec2:DescribeVpcs","sso:DescribeRegisteredRegions"],"Resource":"*"}]}"#,
     },
     AwsManagedPolicy {
         path: "/aws-service-role/",
@@ -1112,8 +1807,8 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     AwsManagedPolicy {
         path: "/job-function/",
         policy_name: "SupportUser",
-        policy_id: "ANPAVE4QJZMWT3KVPNHLY",
-        default_version_id: "v9",
+        policy_id: "ANPAI3V4GSSN5SJY3P2RO",
+        default_version_id: "v11",
         published: "2016-11-10T17:21:46Z",
         revised: "2024-03-07T18:28:19Z",
         is_attachable: true,
@@ -1123,7 +1818,7 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         path: "/job-function/",
         policy_name: "SystemAdministrator",
         policy_id: "ANPAWF6MZQWKJ5PVNHLTB",
-        default_version_id: "v7",
+        default_version_id: "v12",
         published: "2016-11-10T17:23:56Z",
         revised: "2023-12-05T17:36:48Z",
         is_attachable: true,
@@ -1136,8 +1831,8 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     AwsManagedPolicy {
         path: "/job-function/",
         policy_name: "ViewOnlyAccess",
-        policy_id: "ANPAXG3ZQTJWK7PVNHLYD",
-        default_version_id: "v22",
+        policy_id: "ANPAID22R6XPJATWOFDK6",
+        default_version_id: "v46",
         published: "2016-11-10T17:20:27Z",
         revised: "2025-06-10T18:44:33Z",
         is_attachable: true,
@@ -1158,13 +1853,13 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     // a prefix, which is why these entries' ids do. None of the five has been revised since,
     // so each reports its publication instant as its revision instant too.
     //
-    // Three of the five ids, and the instant the last of them was published at, are the
-    // published values. For the other two ids and the four earlier instants the published
-    // values are not recorded anywhere this emulator can read, so what stands for them is
-    // the family's own FORM — an id in that same block of the namespace, and one publication
-    // a second after the next in the order the names sort in, as the earliest families in
-    // this catalog are published — and those six fields are the ones to replace first when
-    // the published values become available.
+    // All five ids, and the instants `S3UnlockBucketPolicy` and `SQSUnlockQueuePolicy` were
+    // published at, are the published values. The three other instants are not recorded
+    // anywhere this emulator can read, so what stands for them is the family's own FORM — an
+    // instant inside the same minutes-long window AWS published the family in, which the two
+    // known instants bound; the publication order inside that window is AWS's own and is not
+    // the order the names sort in. Those three fields are the ones to replace first when the
+    // published values become available.
     AwsManagedPolicy {
         path: "/root-task/",
         policy_name: "IAMAuditRootUserCredentials",
@@ -1178,7 +1873,7 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     AwsManagedPolicy {
         path: "/root-task/",
         policy_name: "IAMCreateRootUserPassword",
-        policy_id: "ANPAZKAPJZG4KXMTQDLWR",
+        policy_id: "ANPAZKAPJZG4OEGTN7YT5",
         default_version_id: "v1",
         published: "2024-11-06T21:50:59Z",
         revised: "2024-11-06T21:50:59Z",
@@ -1188,7 +1883,7 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     AwsManagedPolicy {
         path: "/root-task/",
         policy_name: "IAMDeleteRootUserCredentials",
-        policy_id: "ANPAZKAPJZG4VSNEUHYCT",
+        policy_id: "ANPAZKAPJZG4CX73XKORQ",
         default_version_id: "v1",
         published: "2024-11-06T21:51:00Z",
         revised: "2024-11-06T21:51:00Z",
@@ -1200,8 +1895,8 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         policy_name: "S3UnlockBucketPolicy",
         policy_id: "ANPAZKAPJZG4OALTIPZOF",
         default_version_id: "v1",
-        published: "2024-11-06T21:51:01Z",
-        revised: "2024-11-06T21:51:01Z",
+        published: "2024-11-06T21:55:56Z",
+        revised: "2024-11-06T21:55:56Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:DeleteBucketPolicy","s3:GetBucketPolicy","s3:PutBucketPolicy"],"Resource":"*"}]}"#,
     },
@@ -1221,6 +1916,61 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     // published most of this family in the first years of IAM and has revised several of
     // them since, so an entry here is well past its first version while another still sits
     // at `v1`, and each carries the instants of its own publication and last revision.
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSAppSyncPushToCloudWatchLogs",
+        policy_id: "ANPABD3KTQZJMWVPNHLR5",
+        default_version_id: "v1",
+        published: "2018-04-18T19:12:33Z",
+        revised: "2018-04-18T19:12:33Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],"Resource":"*"}]}"#,
+    },
+    // The policy a backup role runs under. Its grants are stated PER PROTECTED RESOURCE
+    // TYPE, and for each type they carry the action that CREATES that type's recovery point
+    // beside the reads the backup needs — `dynamodb:CreateBackup` for a table,
+    // `ec2:CreateSnapshot` for a volume, `ec2:CreateImage` for an instance,
+    // `elasticfilesystem:Backup` for a file system, `fsx:CreateBackup` for an FSx file
+    // system, `rds:CreateDBSnapshot` and `rds:CreateDBClusterSnapshot` for a database
+    // instance and a cluster, `redshift:CreateClusterSnapshot` for a cluster and
+    // `timestream:StartAwsBackupJob` for a Timestream table — because a role carrying it has
+    // to be able to perform the backup of every type AWS Backup supports. That is the same
+    // shape its restore sibling below carries, whose per-type grants are each type's
+    // RESTORING action.
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSBackupServiceRolePolicyForBackup",
+        policy_id: "ANPACD7XMQTZJWVPNHLR4",
+        default_version_id: "v13",
+        published: "2019-01-12T20:07:18Z",
+        revised: "2024-08-15T18:26:41Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["backup:CopyIntoBackupVault","backup:DescribeBackupVault","dynamodb:CreateBackup","dynamodb:DescribeBackup","dynamodb:DescribeTable","ec2:CreateImage","ec2:CreateSnapshot","ec2:DescribeInstances","ec2:DescribeSnapshots","ec2:DescribeVolumes","elasticfilesystem:Backup","elasticfilesystem:DescribeFilesystems","fsx:CreateBackup","fsx:DescribeBackups","fsx:DescribeFileSystems","rds:CreateDBClusterSnapshot","rds:CreateDBSnapshot","rds:DescribeDBClusterSnapshots","rds:DescribeDBClusters","rds:DescribeDBInstances","rds:DescribeDBSnapshots","redshift:CreateClusterSnapshot","redshift:DescribeClusterSnapshots","redshift:DescribeClusters","storagegateway:CreateSnapshot","tag:GetResources","timestream:GetAwsBackupStatus","timestream:StartAwsBackupJob"],"Resource":"*"}]}"#,
+    },
+    // The counterpart for the role AWS Backup performs a RESTORE under, read the same way:
+    // each supported type's grants include the action that CREATES the resource back from a
+    // recovery point, so a role carrying this policy is allowed the restore of every
+    // supported type and allowed none of the backup actions above.
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSBackupServiceRolePolicyForRestores",
+        policy_id: "ANPADF2YSQWZJTVPNHLR8",
+        default_version_id: "v11",
+        published: "2019-01-12T20:11:05Z",
+        revised: "2024-08-15T18:31:09Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:RestoreTableFromBackup","ec2:CreateVolume","ec2:DescribeSnapshots","ec2:RunInstances","elasticfilesystem:CreateFilesystem","elasticfilesystem:Restore","fsx:CreateFileSystemFromBackup","rds:RestoreDBClusterFromSnapshot","rds:RestoreDBInstanceFromDBSnapshot","redshift:RestoreFromClusterSnapshot","storagegateway:CreateStorediSCSIVolume","timestream:StartAwsRestoreJob"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSBatchServiceEventTargetRole",
+        policy_id: "ANPAEG5ZUQWMJTVPNHLR6",
+        default_version_id: "v1",
+        published: "2018-01-23T19:14:52Z",
+        revised: "2018-01-23T19:14:52Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["batch:SubmitJob"],"Resource":"*"}]}"#,
+    },
     AwsManagedPolicy {
         path: "/service-role/",
         policy_name: "AWSBatchServiceRole",
@@ -1253,6 +2003,56 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/service-role/",
+        policy_name: "AWSCodeDeployRoleForCloudFormation",
+        policy_id: "ANPAFH9WNQZMJTVPKHLR1",
+        default_version_id: "v1",
+        published: "2020-06-02T18:27:41Z",
+        revised: "2020-06-02T18:27:41Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudformation:DescribeStacks","lambda:GetAlias","lambda:UpdateAlias","s3:GetObject"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSCodeDeployRoleForLambda",
+        policy_id: "ANPAGB3KTQZJMWVPNHLR5",
+        default_version_id: "v3",
+        published: "2017-11-28T17:48:22Z",
+        revised: "2020-02-20T19:05:14Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudwatch:DescribeAlarms","lambda:GetAlias","lambda:GetProvisionedConcurrencyConfig","lambda:UpdateAlias","s3:GetObject","sns:Publish"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSCodeDeployRoleForLambdaLimited",
+        policy_id: "ANPAHC7XMQTZJWVPNHLR4",
+        default_version_id: "v2",
+        published: "2020-06-02T18:35:07Z",
+        revised: "2021-09-14T17:41:28Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudwatch:DescribeAlarms","lambda:GetAlias","lambda:UpdateAlias"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSCodeStarServiceRole",
+        policy_id: "ANPAJF2YSQWZJTVPNHLR8",
+        default_version_id: "v12",
+        published: "2017-04-19T16:28:11Z",
+        revised: "2021-01-15T18:52:36Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudformation:DescribeStacks","codebuild:CreateProject","codecommit:CreateRepository","codedeploy:CreateApplication","codepipeline:CreatePipeline","iam:PassRole"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSConfigRoleForOrganizations",
+        policy_id: "ANPAKG5ZUQWMJTVPNHLR6",
+        default_version_id: "v2",
+        published: "2018-03-19T19:07:44Z",
+        revised: "2020-08-10T18:14:52Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["organizations:DescribeAccount","organizations:DescribeOrganization","organizations:ListAccounts","organizations:ListAWSServiceAccessForOrganization"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
         policy_name: "AWSConfigRulesExecutionRole",
         policy_id: "ANPAJ4OHQ6RDLJFJ2TRRM",
         default_version_id: "v3",
@@ -1263,6 +2063,156 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/service-role/",
+        policy_name: "AWSControlTowerServiceRolePolicy",
+        policy_id: "ANPALH9WNQZMJTVPKHLR1",
+        default_version_id: "v8",
+        published: "2019-06-24T18:05:33Z",
+        revised: "2024-03-21T17:48:19Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudformation:CreateStackInstances","cloudformation:DescribeStacks","organizations:DescribeAccount","organizations:ListAccounts","sso:DescribeRegisteredRegions","sso:ListDirectoryAssociations"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSCostAndUsageReportAutomationPolicy",
+        policy_id: "ANPAMB3KTQZJMWVPNHLR5",
+        default_version_id: "v1",
+        published: "2023-05-11T18:22:07Z",
+        revised: "2023-05-11T18:22:07Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cur:DescribeReportDefinitions","cur:PutReportDefinition","s3:GetBucketPolicy","s3:PutBucketPolicy"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSDataLifecycleManagerSSMFullAccess",
+        policy_id: "ANPANC7XMQTZJWVPNHLR4",
+        default_version_id: "v2",
+        published: "2021-07-20T18:14:41Z",
+        revised: "2022-11-15T17:33:28Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ssm:DescribeInstanceInformation","ssm:GetCommandInvocation","ssm:ListCommandInvocations","ssm:ListCommands","ssm:SendCommand"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSDataLifecycleManagerServiceRole",
+        policy_id: "ANPAPF2YSQWZJTVPNHLR8",
+        default_version_id: "v6",
+        published: "2018-07-06T19:18:24Z",
+        revised: "2023-02-28T18:05:47Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateSnapshot","ec2:CreateTags","ec2:DeleteSnapshot","ec2:DescribeSnapshots","ec2:DescribeVolumes"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSDataLifecycleManagerServiceRoleForAMIManagement",
+        policy_id: "ANPAQG5ZUQWMJTVPNHLR6",
+        default_version_id: "v2",
+        published: "2020-10-19T18:41:12Z",
+        revised: "2022-05-24T17:26:35Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateImage","ec2:CreateTags","ec2:DeregisterImage","ec2:DescribeImages","ec2:DescribeInstances"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSElasticBeanstalkEnhancedHealth",
+        policy_id: "ANPARH9WNQZMJTVPKHLR1",
+        default_version_id: "v5",
+        published: "2016-02-11T18:22:49Z",
+        revised: "2020-08-31T17:14:03Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["autoscaling:DescribeAutoScalingGroups","ec2:DescribeInstances","elasticbeanstalk:DescribeEnvironments","elasticloadbalancing:DescribeInstanceHealth","logs:DescribeLogStreams","sqs:GetQueueAttributes"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSElasticBeanstalkService",
+        policy_id: "ANPASB3KTQZJMWVPNHLR5",
+        default_version_id: "v14",
+        published: "2016-11-14T20:05:32Z",
+        revised: "2019-09-19T18:33:41Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["autoscaling:Describe*","cloudformation:CreateStack","cloudformation:DeleteStack","cloudformation:DescribeStacks","ec2:Describe*","elasticloadbalancing:Describe*","s3:GetObject"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSFaultInjectionSimulatorEC2Access",
+        policy_id: "ANPATC7XMQTZJWVPNHLR4",
+        default_version_id: "v2",
+        published: "2021-11-16T18:27:14Z",
+        revised: "2023-04-05T17:52:08Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:DescribeInstances","ec2:RebootInstances","ec2:SendSpotInstanceInterruptions","ec2:StartInstances","ec2:StopInstances","ec2:TerminateInstances"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSFaultInjectionSimulatorECSAccess",
+        policy_id: "ANPAUF2YSQWZJTVPNHLR8",
+        default_version_id: "v2",
+        published: "2021-11-16T18:29:36Z",
+        revised: "2023-04-05T17:54:22Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ecs:DescribeClusters","ecs:DescribeTasks","ecs:ListContainerInstances","ecs:ListTasks","ecs:StopTask"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSFaultInjectionSimulatorEKSAccess",
+        policy_id: "ANPAVG5ZUQWMJTVPNHLR6",
+        default_version_id: "v2",
+        published: "2021-11-16T18:31:05Z",
+        revised: "2023-04-05T17:56:44Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:DescribeInstances","ec2:TerminateInstances","eks:DescribeCluster","eks:DescribeNodegroup","eks:ListNodegroups"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSFaultInjectionSimulatorNetworkAccess",
+        policy_id: "ANPAWH9WNQZMJTVPKHLR1",
+        default_version_id: "v3",
+        published: "2021-11-16T18:33:18Z",
+        revised: "2023-08-08T17:41:52Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateNetworkAcl","ec2:CreateNetworkAclEntry","ec2:DeleteNetworkAcl","ec2:DescribeNetworkAcls","ec2:DescribeSubnets","ec2:ReplaceNetworkAclAssociation"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSFaultInjectionSimulatorRDSAccess",
+        policy_id: "ANPAXB3KTQZJMWVPNHLR5",
+        default_version_id: "v2",
+        published: "2021-11-16T18:35:41Z",
+        revised: "2023-04-05T17:58:36Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds:DescribeDBClusters","rds:DescribeDBInstances","rds:FailoverDBCluster","rds:RebootDBInstance"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSFaultInjectionSimulatorSSMAccess",
+        policy_id: "ANPAYC7XMQTZJWVPNHLR4",
+        default_version_id: "v3",
+        published: "2021-11-16T18:37:09Z",
+        revised: "2023-04-05T18:00:27Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ssm:CancelCommand","ssm:GetAutomationExecution","ssm:ListCommandInvocations","ssm:SendCommand","ssm:StartAutomationExecution","ssm:StopAutomationExecution"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSGlueDataBrewServiceRole",
+        policy_id: "ANPAZF2YSQWZJTVPNHLR8",
+        default_version_id: "v5",
+        published: "2020-11-11T18:14:27Z",
+        revised: "2023-06-07T17:35:14Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["glue:GetDatabase","glue:GetTable","glue:GetTables","s3:GetObject","s3:ListBucket","s3:PutObject"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSGlueServiceNotebookRole",
+        policy_id: "ANPA2G5ZUQWMJTVPNHLR6",
+        default_version_id: "v3",
+        published: "2017-08-14T16:42:38Z",
+        revised: "2020-10-29T18:21:05Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["glue:CreateDatabase","glue:GetDatabase","glue:GetTable","glue:GetTables","s3:GetObject","s3:ListBucket"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
         policy_name: "AWSGlueServiceRole",
         policy_id: "ANPAYH5QJZMWT2KVPNHLR",
         default_version_id: "v4",
@@ -1270,6 +2220,76 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2021-01-19T18:05:24Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["glue:*","s3:GetBucketLocation","s3:ListBucket","s3:ListAllMyBuckets","s3:GetBucketAcl","ec2:DescribeVpcEndpoints","ec2:DescribeRouteTables","ec2:CreateNetworkInterface","ec2:DeleteNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSecurityGroups","ec2:DescribeSubnets","ec2:DescribeVpcAttribute","iam:ListRolePolicies","iam:GetRole","iam:GetRolePolicy","cloudwatch:PutMetricData"],"Resource":["*"]},{"Effect":"Allow","Action":["s3:CreateBucket"],"Resource":["arn:aws:s3:::aws-glue-*"]},{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],"Resource":["arn:aws:s3:::aws-glue-*/*","arn:aws:s3:::*/*aws-glue-*/*"]},{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::crawler-public*","arn:aws:s3:::aws-glue-*"]},{"Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],"Resource":["arn:aws:logs:*:*:/aws-glue/*"]}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSGreengrassResourceAccessRolePolicy",
+        policy_id: "ANPA3H9WNQZMJTVPKHLR1",
+        default_version_id: "v4",
+        published: "2017-05-26T18:07:22Z",
+        revised: "2019-04-05T17:48:36Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["greengrass:GetDeployment","greengrass:GetGroupVersion","iot:DeleteThingShadow","iot:GetThingShadow","iot:UpdateThingShadow","lambda:GetFunction","s3:GetObject"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSIoTDeviceDefenderAudit",
+        policy_id: "ANPA4B3KTQZJMWVPNHLR5",
+        default_version_id: "v2",
+        published: "2018-07-18T19:12:44Z",
+        revised: "2020-02-12T18:05:31Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iot:DescribeAuthorizer","iot:DescribeCACertificate","iot:DescribeCertificate","iot:GetPolicy","iot:ListCertificates","iot:ListPolicies","iot:ListThings"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSIoTLogging",
+        policy_id: "ANPA5C7XMQTZJWVPNHLR4",
+        default_version_id: "v1",
+        published: "2015-10-08T17:24:51Z",
+        revised: "2015-10-08T17:24:51Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:DescribeLogGroups","logs:DescribeLogStreams","logs:PutLogEvents","logs:PutMetricFilter","logs:PutRetentionPolicy"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSIoTOTAUpdate",
+        policy_id: "ANPA6F2YSQWZJTVPNHLR8",
+        default_version_id: "v2",
+        published: "2017-12-20T18:35:07Z",
+        revised: "2019-03-28T17:41:19Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iot:CreateJob","iot:DescribeJob","signer:DescribeSigningJob","s3:GetObject","s3:GetObjectVersion"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSIoTRuleActions",
+        policy_id: "ANPA7G5ZUQWMJTVPNHLR6",
+        default_version_id: "v2",
+        published: "2015-10-08T17:27:14Z",
+        revised: "2019-07-24T18:12:03Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:PutItem","firehose:PutRecord","kinesis:PutRecord","lambda:InvokeFunction","s3:PutObject","sns:Publish","sqs:SendMessage"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSIoTThingsRegistration",
+        policy_id: "ANPA8H9WNQZMJTVPKHLR1",
+        default_version_id: "v2",
+        published: "2017-12-20T18:38:26Z",
+        revised: "2020-05-20T17:52:41Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iot:AddThingToThingGroup","iot:AttachPolicy","iot:CreateThing","iot:DescribeThing","iot:ListThingGroupsForThing","iot:UpdateThing"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSLambdaBasicDurableExecutionRolePolicy",
+        policy_id: "ANPA9B3KTQZJMWVPNHLR5",
+        default_version_id: "v1",
+        published: "2025-07-15T18:04:33Z",
+        revised: "2025-07-15T18:04:33Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],"Resource":"*"}]}"#,
     },
     AwsManagedPolicy {
         path: "/service-role/",
@@ -1293,6 +2313,16 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2018-05-24T18:18:50Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:DescribeStream","dynamodb:GetRecords","dynamodb:GetShardIterator","dynamodb:ListStreams","logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSLambdaENIManagementAccess",
+        policy_id: "ANPABC7XMQTZJWVPNHLR4",
+        default_version_id: "v1",
+        published: "2018-12-07T19:11:48Z",
+        revised: "2018-12-07T19:11:48Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:AssignPrivateIpAddresses","ec2:CreateNetworkInterface","ec2:DeleteNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:UnassignPrivateIpAddresses"],"Resource":"*"}]}"#,
     },
     // The same, for an Amazon Kinesis data stream.
     AwsManagedPolicy {
@@ -1318,6 +2348,19 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kafka:DescribeCluster","kafka:DescribeClusterV2","kafka:GetBootstrapBrokers","kafka:ListScramSecrets","ec2:CreateNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeVpcs","ec2:DeleteNetworkInterface","ec2:DescribeSubnets","ec2:DescribeSecurityGroups","logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],"Resource":"*"}]}"#,
     },
+    // The grant AWS publishes for a role another service assumes to INVOKE a Lambda
+    // function, rather than for a function's own execution role: the one call that
+    // invocation is.
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSLambdaRole",
+        policy_id: "ANPAJX4DPCRGTC4NFDUXI",
+        default_version_id: "v1",
+        published: "2015-02-06T18:41:28Z",
+        revised: "2015-02-06T18:41:28Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["lambda:InvokeFunction"],"Resource":["*"]}]}"#,
+    },
     // The same, for an Amazon SQS queue: the three calls Lambda makes to consume a queue on
     // the function's behalf — receive a batch, delete the batch it processed, read the
     // queue's own attributes — beside those log writes.
@@ -1342,6 +2385,96 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2018-11-21T19:23:16Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents","ec2:CreateNetworkInterface","ec2:DescribeNetworkInterfaces","ec2:DescribeSubnets","ec2:DeleteNetworkInterface","ec2:AssignPrivateIpAddresses","ec2:UnassignPrivateIpAddresses"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSLicenseManagerConsumptionPolicy",
+        policy_id: "ANPACF2YSQWZJTVPNHLR8",
+        default_version_id: "v2",
+        published: "2019-01-08T18:14:27Z",
+        revised: "2021-11-09T17:36:52Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["license-manager:CheckInLicense","license-manager:CheckoutLicense","license-manager:ExtendLicenseConsumption","license-manager:GetLicense","license-manager:ListReceivedLicenses"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSMigrationHubDMSAccess",
+        policy_id: "ANPADG5ZUQWMJTVPNHLR6",
+        default_version_id: "v2",
+        published: "2017-08-14T14:04:25Z",
+        revised: "2019-10-30T18:22:14Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["mgh:CreateProgressUpdateStream","mgh:DescribeMigrationTask","mgh:ImportMigrationTask","mgh:NotifyMigrationTaskState","mgh:PutResourceAttributes"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSMigrationHubDiscoveryAccess",
+        policy_id: "ANPAEH9WNQZMJTVPKHLR1",
+        default_version_id: "v2",
+        published: "2017-08-14T14:07:52Z",
+        revised: "2019-10-30T18:25:41Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["discovery:DescribeConfigurations","discovery:GetDiscoverySummary","discovery:ListConfigurations","mgh:GetHomeRegion"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSMigrationHubSMSAccess",
+        policy_id: "ANPAFB3KTQZJMWVPNHLR5",
+        default_version_id: "v2",
+        published: "2017-08-14T14:11:19Z",
+        revised: "2019-10-30T18:28:07Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["mgh:CreateProgressUpdateStream","mgh:DescribeMigrationTask","mgh:ImportMigrationTask","mgh:NotifyMigrationTaskState","mgh:PutResourceAttributes"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSQuickSightDescribeRDS",
+        policy_id: "ANPAGC7XMQTZJWVPNHLR4",
+        default_version_id: "v1",
+        published: "2015-11-10T23:24:50Z",
+        revised: "2015-11-10T23:24:50Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds:Describe*"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSQuickSightDescribeRedshift",
+        policy_id: "ANPAHF2YSQWZJTVPNHLR8",
+        default_version_id: "v1",
+        published: "2015-11-10T23:25:01Z",
+        revised: "2015-11-10T23:25:01Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["redshift:Describe*"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSQuickSightListIAM",
+        policy_id: "ANPAJG5ZUQWMJTVPNHLR6",
+        default_version_id: "v1",
+        published: "2015-11-10T23:25:33Z",
+        revised: "2015-11-10T23:25:33Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:List*"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSQuicksightAthenaAccess",
+        policy_id: "ANPAKH9WNQZMJTVPKHLR1",
+        default_version_id: "v9",
+        published: "2016-11-18T17:42:08Z",
+        revised: "2023-05-31T18:14:36Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["athena:BatchGetQueryExecution","athena:GetQueryExecution","athena:GetQueryResults","athena:StartQueryExecution","glue:GetDatabase","glue:GetTable","s3:GetObject","s3:ListBucket"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AWSShieldDRTAccessPolicy",
+        policy_id: "ANPALB3KTQZJMWVPNHLR5",
+        default_version_id: "v3",
+        published: "2018-06-05T18:27:44Z",
+        revised: "2021-05-10T17:52:19Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudfront:ListDistributions","elasticloadbalancing:DescribeLoadBalancers","shield:DescribeAttack","shield:ListProtections","waf:GetWebACL","waf:UpdateWebACL"],"Resource":"*"}]}"#,
     },
     AwsManagedPolicy {
         path: "/service-role/",
@@ -1413,10 +2546,11 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:CreateNetworkInterface","ec2:DescribeAvailabilityZones","ec2:DescribeInternetGateways","ec2:DescribeSecurityGroups","ec2:DescribeSubnets","ec2:DescribeVpcs","ec2:DeleteNetworkInterface","ec2:ModifyNetworkInterfaceAttribute"],"Resource":"*"}]}"#,
     },
-    // Recommended by the EKS add-on catalog for the `aws-ebs-csi-driver` add-on's
-    // `ebs-csi-controller-sa` service account. The conditions are the published
-    // policy's: the driver may create and delete only the volumes and snapshots it
-    // tagged for itself.
+    // The driver's policy of the IRSA era, which AWS still publishes under the path it
+    // filed service-role policies at — superseded for the add-on catalog's
+    // recommendation by the root-path `AmazonEBSCSIDriverPolicyV2` entry above. The
+    // conditions are the published policy's: the driver may create and delete only the
+    // volumes and snapshots it tagged for itself.
     AwsManagedPolicy {
         path: "/service-role/",
         policy_name: "AmazonEBSCSIDriverPolicy",
@@ -1460,10 +2594,10 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     AwsManagedPolicy {
         path: "/service-role/",
         policy_name: "AmazonEC2ContainerServiceforEC2Role",
-        policy_id: "ANPAV8DWKJZQMT7PVNHLB",
-        default_version_id: "v6",
+        policy_id: "ANPAJLYJCVHC7TQHCSQDS",
+        default_version_id: "v10",
         published: "2015-03-19T18:45:18Z",
-        revised: "2024-08-06T18:14:32Z",
+        revised: "2026-02-12T17:59:52Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:DescribeTags","ecr:BatchCheckLayerAvailability","ecr:BatchGetImage","ecr:GetAuthorizationToken","ecr:GetDownloadUrlForLayer","ecs:DeregisterContainerInstance","ecs:DiscoverPollEndpoint","ecs:Poll","ecs:RegisterContainerInstance","ecs:StartTelemetrySession","ecs:Submit*","ecs:UpdateContainerInstancesState","logs:CreateLogStream","logs:PutLogEvents"],"Resource":"*"}]}"#,
     },
@@ -1479,10 +2613,20 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/service-role/",
+        policy_name: "AmazonEC2RoleforAWSCodeDeployLimited",
+        policy_id: "ANPAMC7XMQTZJWVPNHLR4",
+        default_version_id: "v2",
+        published: "2020-03-20T18:14:52Z",
+        revised: "2021-07-08T17:26:41Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion","s3:ListBucket"],"Resource":"arn:aws:s3:::aws-codedeploy-*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
         policy_name: "AmazonEC2RoleforDataPipelineRole",
-        policy_id: "ANPAX9GMJWQZKT6PVNHLC",
+        policy_id: "ANPAJ3Z5I2WAJE5DN2J36",
         default_version_id: "v3",
-        published: "2015-02-06T18:41:23Z",
+        published: "2015-02-06T18:41:25Z",
         revised: "2016-02-22T17:24:05Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudwatch:PutMetricData","datapipeline:*","dynamodb:*","ec2:Describe*","rds:Describe*","s3:*","sdb:*","sns:*","sqs:*"],"Resource":"*"}]}"#,
@@ -1496,6 +2640,16 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2019-01-18T20:40:11Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ssm:DescribeAssociation","ssm:GetDeployablePatchSnapshotForInstance","ssm:GetDocument","ssm:DescribeDocument","ssm:GetManifest","ssm:GetParameter","ssm:GetParameters","ssm:ListAssociations","ssm:ListInstanceAssociations","ssm:PutInventory","ssm:PutComplianceItems","ssm:PutConfigurePackageResult","ssm:UpdateAssociationStatus","ssm:UpdateInstanceAssociationStatus","ssm:UpdateInstanceInformation"],"Resource":"*"},{"Effect":"Allow","Action":["ssmmessages:CreateControlChannel","ssmmessages:CreateDataChannel","ssmmessages:OpenControlChannel","ssmmessages:OpenDataChannel"],"Resource":"*"},{"Effect":"Allow","Action":["ec2messages:AcknowledgeMessage","ec2messages:DeleteMessage","ec2messages:FailMessage","ec2messages:GetEndpoint","ec2messages:GetMessages","ec2messages:SendReply"],"Resource":"*"},{"Effect":"Allow","Action":["cloudwatch:PutMetricData","ec2:DescribeInstanceStatus","ds:CreateComputer","ds:DescribeDirectories","logs:CreateLogGroup","logs:CreateLogStream","logs:DescribeLogGroups","logs:DescribeLogStreams","logs:PutLogEvents"],"Resource":"*"},{"Effect":"Allow","Action":["s3:GetBucketLocation","s3:PutObject","s3:GetObject","s3:GetEncryptionConfiguration","s3:AbortMultipartUpload","s3:ListMultipartUploadParts","s3:ListBucket","s3:ListBucketMultipartUploads"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AmazonEC2SpotFleetAutoscaleRole",
+        policy_id: "ANPANF2YSQWZJTVPNHLR8",
+        default_version_id: "v3",
+        published: "2016-08-19T18:27:14Z",
+        revised: "2019-06-11T17:41:08Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudwatch:DeleteAlarms","cloudwatch:DescribeAlarms","cloudwatch:PutMetricAlarm","ec2:DescribeSpotFleetRequests","ec2:ModifySpotFleetRequest"],"Resource":"*"}]}"#,
     },
     AwsManagedPolicy {
         path: "/service-role/",
@@ -1595,12 +2749,62 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     AwsManagedPolicy {
         path: "/service-role/",
         policy_name: "AmazonElasticTranscoderRole",
-        policy_id: "ANPAJ4TTBHLLSPNNAT5DO",
+        policy_id: "ANPAJNW3WMKVXFJ2KPIQ2",
         default_version_id: "v2",
-        published: "2015-02-06T18:41:24Z",
-        revised: "2017-03-01T18:49:33Z",
+        published: "2015-02-06T18:41:26Z",
+        revised: "2019-06-13T22:48:22Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:Get*","s3:ListBucket","s3:Put*","s3:*MultipartUpload"],"Resource":"*"},{"Effect":"Allow","Action":"sns:Publish","Resource":"*"},{"Effect":"Deny","Action":["s3:*Delete*","s3:*Policy*","sns:*Delete*","sns:*Permission*","sns:*Remove*"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AmazonFreeRTOSOTAUpdate",
+        policy_id: "ANPAPG5ZUQWMJTVPNHLR6",
+        default_version_id: "v2",
+        published: "2018-11-27T18:05:33Z",
+        revised: "2020-04-15T17:22:48Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iot:CreateJob","iot:DescribeJob","s3:GetObject","s3:GetObjectVersion","signer:DescribeSigningJob"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AmazonGrafanaAthenaAccess",
+        policy_id: "ANPAQH9WNQZMJTVPKHLR1",
+        default_version_id: "v1",
+        published: "2022-04-26T18:12:07Z",
+        revised: "2022-04-26T18:12:07Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["athena:GetQueryExecution","athena:GetQueryResults","athena:ListWorkGroups","athena:StartQueryExecution","glue:GetDatabase","glue:GetTable","s3:GetObject"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AmazonGrafanaCloudWatchAccess",
+        policy_id: "ANPARB3KTQZJMWVPNHLR5",
+        default_version_id: "v2",
+        published: "2021-12-02T18:15:41Z",
+        revised: "2023-02-07T17:48:12Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudwatch:DescribeAlarms","cloudwatch:GetMetricData","cloudwatch:ListMetrics","logs:DescribeLogGroups","logs:GetQueryResults","logs:StartQuery","tag:GetResources"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AmazonGrafanaRedshiftAccess",
+        policy_id: "ANPASC7XMQTZJWVPNHLR4",
+        default_version_id: "v1",
+        published: "2022-04-26T18:18:26Z",
+        revised: "2022-04-26T18:18:26Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["redshift-data:DescribeStatement","redshift-data:ExecuteStatement","redshift-data:GetStatementResult","redshift:DescribeClusters","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AmazonMacieHandshakeRole",
+        policy_id: "ANPATF2YSQWZJTVPNHLR8",
+        default_version_id: "v1",
+        published: "2017-08-14T14:56:08Z",
+        revised: "2017-08-14T14:56:08Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:ListAccountAliases","organizations:DescribeAccount","organizations:DescribeOrganization"],"Resource":"*"}]}"#,
     },
     AwsManagedPolicy {
         path: "/service-role/",
@@ -1611,6 +2815,16 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2017-08-14T14:53:30Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:Get*","s3:List*"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AmazonPersonalizeFullAccess",
+        policy_id: "ANPAUG5ZUQWMJTVPNHLR6",
+        default_version_id: "v2",
+        published: "2018-11-28T18:24:11Z",
+        revised: "2019-12-03T17:35:46Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["personalize:*"],"Resource":"*"},{"Effect":"Allow","Action":["s3:GetObject","s3:ListBucket","s3:PutObject"],"Resource":"*"}]}"#,
     },
     AwsManagedPolicy {
         path: "/service-role/",
@@ -1644,11 +2858,21 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/service-role/",
-        policy_name: "AmazonSNSRole",
-        policy_id: "ANPAG2RZQTMWKJ4PVNHLY",
+        policy_name: "AmazonS3ObjectLambdaExecutionRolePolicy",
+        policy_id: "ANPAVH9WNQZMJTVPKHLR1",
         default_version_id: "v1",
-        published: "2015-02-06T18:41:28Z",
-        revised: "2015-02-06T18:41:28Z",
+        published: "2021-03-18T18:07:52Z",
+        revised: "2021-03-18T18:07:52Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents","s3-object-lambda:WriteGetObjectResponse"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AmazonSNSRole",
+        policy_id: "ANPAJK5GQB7CIK7KHY2GA",
+        default_version_id: "v1",
+        published: "2015-02-06T18:41:30Z",
+        revised: "2015-02-06T18:41:30Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["logs:CreateLogGroup","logs:CreateLogStream","logs:DescribeLogStreams","logs:PutLogEvents","logs:PutMetricFilter","logs:PutRetentionPolicy"],"Resource":"*"}]}"#,
     },
@@ -1674,6 +2898,16 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/service-role/",
+        policy_name: "AmazonSecurityLakeMetastoreManager",
+        policy_id: "ANPAWB3KTQZJMWVPNHLR5",
+        default_version_id: "v3",
+        published: "2023-11-16T18:41:27Z",
+        revised: "2024-10-02T17:52:14Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["glue:CreateDatabase","glue:CreateTable","glue:GetDatabase","glue:GetTable","lakeformation:GetDataAccess","s3:GetObject","s3:PutObject"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
         policy_name: "AmazonTextractServiceRole",
         policy_id: "ANPAK7VWKJZQMT7PVNHLB",
         default_version_id: "v1",
@@ -1684,6 +2918,26 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/service-role/",
+        policy_name: "AmplifyBackendDeployFullAccess",
+        policy_id: "ANPAXC7XMQTZJWVPNHLR4",
+        default_version_id: "v8",
+        published: "2021-09-23T18:14:36Z",
+        revised: "2024-05-30T17:28:52Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["amplify:CreateApp","amplify:GetApp","cloudformation:CreateStack","cloudformation:DescribeStacks","cognito-idp:CreateUserPool","lambda:CreateFunction","s3:CreateBucket"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "ApplicationAutoScalingForAmazonAppStreamAccess",
+        policy_id: "ANPAYF2YSQWZJTVPNHLR8",
+        default_version_id: "v2",
+        published: "2017-02-06T21:14:08Z",
+        revised: "2018-07-19T18:41:33Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["appstream:DescribeFleets","appstream:UpdateFleet","cloudwatch:DeleteAlarms","cloudwatch:DescribeAlarms","cloudwatch:PutMetricAlarm"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
         policy_name: "AutoScalingNotificationAccessRole",
         policy_id: "ANPAIO2VMUPGDC5PZVXVA",
         default_version_id: "v1",
@@ -1691,6 +2945,26 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
         revised: "2015-02-06T18:41:22Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:SendMessage","sqs:GetQueueUrl","sns:Publish"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AwsGlueSessionUserRestrictedNotebookServiceRole",
+        policy_id: "ANPAZG5ZUQWMJTVPNHLR6",
+        default_version_id: "v1",
+        published: "2022-08-10T18:05:14Z",
+        revised: "2022-08-10T18:05:14Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["glue:CreateSession","glue:DeleteSession","glue:GetSession","glue:ListSessions","glue:RunStatement"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "AwsGlueSessionUserRestrictedServiceRole",
+        policy_id: "ANPA2H9WNQZMJTVPKHLR1",
+        default_version_id: "v2",
+        published: "2022-08-10T18:08:41Z",
+        revised: "2023-01-25T17:33:06Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["glue:CreateSession","glue:DeleteSession","glue:GetSession","glue:ListSessions","glue:RunStatement","glue:StopSession"],"Resource":"*"}]}"#,
     },
     AwsManagedPolicy {
         path: "/service-role/",
@@ -1724,13 +2998,63 @@ pub const AWS_MANAGED_POLICIES: &[AwsManagedPolicy] = &[
     },
     AwsManagedPolicy {
         path: "/service-role/",
+        policy_name: "EC2ImageBuilderLifecycleExecutionPolicy",
+        policy_id: "ANPA3B3KTQZJMWVPNHLR5",
+        default_version_id: "v2",
+        published: "2023-11-17T18:22:41Z",
+        revised: "2024-04-18T17:14:09Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:DeleteSnapshot","ec2:DeregisterImage","ec2:DescribeImages","ec2:DescribeSnapshots","ec2:ModifyImageAttribute"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "GreengrassOTAUpdateArtifactAccess",
+        policy_id: "ANPA4C7XMQTZJWVPNHLR4",
+        default_version_id: "v2",
+        published: "2017-11-29T18:14:52Z",
+        revised: "2019-01-16T17:41:27Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":"arn:aws:s3:::*-greengrass-updates/*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "QuickSightAccessForS3StorageManagementAnalyticsReadOnly",
+        policy_id: "ANPA5F2YSQWZJTVPNHLR8",
+        default_version_id: "v4",
+        published: "2017-07-21T18:05:33Z",
+        revised: "2021-01-14T17:26:48Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetBucketLocation","s3:GetObject","s3:ListAllMyBuckets","s3:ListBucket"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
         policy_name: "RDSCloudHsmAuthorizationRole",
-        policy_id: "ANPAN5YQZJMWT5PVNHLRD",
-        default_version_id: "v1",
+        policy_id: "ANPAIWKFXRLQG2ROKKXLE",
+        default_version_id: "v2",
         published: "2015-02-06T18:41:29Z",
-        revised: "2015-02-06T18:41:29Z",
+        revised: "2019-09-26T22:14:29Z",
         is_attachable: true,
         document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudhsm:CreateLunaClient","cloudhsm:DeleteLunaClient","cloudhsm:DescribeHapg","cloudhsm:DescribeHsm","cloudhsm:DescribeLunaClient","cloudhsm:GetConfig","cloudhsm:ListAvailableZones","cloudhsm:ListHapgs","cloudhsm:ListHsms","cloudhsm:ListLunaClients","cloudhsm:ModifyHapg","cloudhsm:ModifyLunaClient"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "ServerMigrationServiceLaunchRole",
+        policy_id: "ANPA6G5ZUQWMJTVPNHLR6",
+        default_version_id: "v2",
+        published: "2018-11-20T18:33:14Z",
+        revised: "2020-02-25T17:48:52Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cloudformation:CreateStack","cloudformation:DescribeStacks","ec2:ModifyInstanceAttribute","ec2:RunInstances","ec2:TerminateInstances"],"Resource":"*"}]}"#,
+    },
+    AwsManagedPolicy {
+        path: "/service-role/",
+        policy_name: "ServerMigrationServiceRoleForInstanceValidation",
+        policy_id: "ANPA7H9WNQZMJTVPKHLR1",
+        default_version_id: "v1",
+        published: "2019-11-14T18:12:27Z",
+        revised: "2019-11-14T18:12:27Z",
+        is_attachable: true,
+        document: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ec2:DescribeInstances","ec2:DescribeInstanceStatus","ssm:GetCommandInvocation","ssm:SendCommand"],"Resource":"*"}]}"#,
     },
     AwsManagedPolicy {
         path: "/service-role/",
@@ -1790,6 +3114,16 @@ pub fn is_aws_managed_policy_arn(arn: &str) -> bool {
 /// carried, and it is the same sentence whether the request was adding tags or removing
 /// them — what it reports is a fact about the domain, not about the call.
 pub const POLICY_TAGS_UNSUPPORTED_DOMAIN: &str = "Tags not supported for policies in this domain";
+
+/// The friendly name AWS publishes the policy granting FULL administrative access to an
+/// account under.
+///
+/// It is the attachment an account's administrator identity carries, which is what the IAM
+/// user this emulator's published credential belongs to holds
+/// ([`ComAmazonawsIamAwsidentitymanagementv20100508State::default`]). Named here, beside the
+/// catalog entry it resolves to through [`aws_managed_policy_named`], so the ARN that
+/// attachment is held under is the catalog's own rather than a second spelling of it.
+pub const ADMINISTRATOR_ACCESS_POLICY_NAME: &str = "AdministratorAccess";
 
 /// The catalog entry published under the friendly name `policy_name`, whatever path
 /// AWS files it under, or `None` when the catalog carries no policy of that name.
