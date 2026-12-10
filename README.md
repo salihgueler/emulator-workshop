@@ -115,14 +115,22 @@ repository with `node scripts/import-lab.mjs <checkout>` (DynamoDB labs) and
   such as `jq`, `grep` and `sort` work on an in-memory folder. `aws` and the
   workshops' `python` scripts are added as commands (`web/src/workshop/cli/shell.ts`).
 
-- By default `aws` is the real AWS CLI: version 1.46.3 from PyPI, in Python
-  under [Pyodide](https://pyodide.org) 0.29.0, inside the emulator's Web Worker
-  (`web/src/emulator/awscli/`). botocore's HTTP calls go to the emulator through
-  a `before-send` hook, and the emulator answers them synchronously in the same
-  thread. Output, errors, `--output table`, required-argument checks, `aws s3
-  sync/mv/presign` and `help` are the CLI's own. Version 2 is not possible: it
-  needs awscrt, a native library Pyodide lacks, and is not published on PyPI.
-  The changes made to run it in a tab, all in `runtime.ts`:
+- By default `aws` is the real AWS CLI: version 2.43.5 from the official source
+  archive, in Python under [Pyodide](https://pyodide.org) 0.29.0, inside the
+  emulator's Web Worker (`web/src/emulator/awscli/`). botocore's HTTP calls go to
+  the emulator through a `before-send` hook, and the emulator answers them
+  synchronously in the same thread. Output, errors, `--output table`,
+  required-argument checks, `aws s3 sync/mv/presign` and `help` are the CLI's
+  own. Version 2 imports awscrt, a native library with no Pyodide build, so the
+  bundle carries a stand-in from `web/cli/awscrt`: logging is a no-op, CRC
+  checksums are in Python, and anything else raises a clear error (for example
+  `aws login` and SigV4a). The changes made to run it in a tab, all in
+  `runtime.ts`:
+  - `aws s3` uses the classic transfer client, because the CRT client needs the
+    real awscrt.
+  - Blob arguments such as `lambda invoke --payload` are read as raw bytes
+    (`cli_binary_format = raw-in-base64-out`), so the labs' plain JSON works as
+    it did in version 1.
   - `aws s3` transfers run on s3transfer's single-threaded executor (Pyodide has
     no threads), and its progress printer runs when the command ends.
   - Waiters poll every half second instead of every 20 seconds.
@@ -130,8 +138,8 @@ repository with `node scripts/import-lab.mjs <checkout>` (DynamoDB labs) and
   - Only the models of the services in the build are bundled, so command-table
     hooks that rename or hide other services see a stand-in.
 - `npm run cli` (`web/scripts/pack-cli.mjs`) builds `web/public/cli/`, about
-  10 MB: the Pyodide runtime (its wasm gzipped, since the host serves files
-  uncompressed), Pyodide's pyyaml, ssl and libopenssl, and one zip with the CLI
+  13 MB: the Pyodide runtime (its wasm gzipped, since the host serves files
+  uncompressed), Pyodide's ssl, libopenssl and sqlite3, and one zip with the CLI
   and its pure-Python dependencies. Every download is pinned by sha256.
 - The **AWS CLI** menu on a workshop page switches to the built-in CLI, which
   starts instantly; shell variables and files stay. The choice is remembered.

@@ -22,7 +22,7 @@ All state lives in the worker's memory. A reload, or a switch to another worksho
 
 The terminal runs bash from [just-bash](https://github.com/vercel-labs/just-bash), a bash written in JavaScript. Variables and the working folder carry over between commands. Pipes, loops, heredocs and tools such as `jq`, `grep` and `sort` work on a folder in memory.
 
-`aws` is the real AWS CLI 1.46.3 from PyPI. It runs in Python under [Pyodide](https://pyodide.org) 0.29.0, inside the emulator's worker. Its output, its error messages, `--output table` and `help` all come from the CLI itself. Version 2 of the AWS CLI needs a native library that Pyodide cannot load, so the site uses version 1.
+`aws` is the real AWS CLI 2.43.5. It runs in Python under [Pyodide](https://pyodide.org) 0.29.0, inside the emulator's worker. Its output, its error messages, `--output table` and `help` all come from the CLI itself. Version 2 imports awscrt, a native library Pyodide cannot load, so the site ships a small stand-in for the parts the workshops use.
 
 The **AWS CLI** menu on a workshop page switches to a built-in CLI written in JavaScript, which starts at once. It runs any command for the services in the build, from the operation schemas of the AWS SDK clients.
 
