@@ -1,14 +1,18 @@
-// Builds public/cli/: Pyodide (CPython compiled to WebAssembly) and the AWS CLI
-// (v1, pure Python) for the workshop terminal. The emulator's worker loads them
-// from the site itself; nothing comes from a CDN at run time.
+// Builds public/cli/: Pyodide (CPython compiled to WebAssembly) and AWS CLI v2
+// for the workshop terminal. The emulator's worker loads them from the site
+// itself; nothing comes from a CDN at run time.
 //
 // - Pyodide's runtime comes from the pinned `pyodide` npm package. Its wasm file
 //   is gzipped (8.4 MB -> 2.7 MB) because the host serves files uncompressed;
 //   the worker decompresses it (src/emulator/awscli/load.ts).
-// - pyyaml, ssl and libopenssl are Pyodide builds, fetched once from Pyodide's
+// - ssl, libopenssl and sqlite3 are Pyodide builds, fetched once from Pyodide's
 //   release on jsDelivr and checked against the sha256 in pyodide-lock.json.
-// - The AWS CLI and its pure-Python dependencies are wheels from PyPI, pinned by
-//   sha256. They are unpacked into one zip that the worker extracts into
+// - AWS CLI v2 is not on PyPI. Its `awscli` package (with its own botocore and
+//   s3transfer) comes from the official source archive on awscli.amazonaws.com,
+//   pinned by sha256. Its pure-Python dependencies are wheels from PyPI, also
+//   pinned. v2 needs awscrt, a C extension with no Pyodide build, so the bundle
+//   carries a small stand-in from cli/awscrt instead.
+// - Everything is unpacked into one zip that the worker extracts into
 //   site-packages. The CLI's service models and help examples are cut to the
 //   services in the emulator build.
 //
@@ -23,20 +27,28 @@ const pyodideDir = new URL("../node_modules/pyodide/", import.meta.url);
 const cacheDir = new URL("../node_modules/.cache/aws-cli/", import.meta.url);
 const outDir = new URL("../public/cli/", import.meta.url);
 
-/** Wheels from PyPI: the CLI and the dependencies Pyodide does not ship. */
+/** AWS CLI v2's official source archive. */
+const AWSCLI_VERSION = "2.43.5";
+const AWSCLI_SOURCE = [
+  `https://awscli.amazonaws.com/awscli-${AWSCLI_VERSION}.tar.gz`,
+  "3393bdeddc1bc07bb8114dc0af24bc2bac1af2401e5fd07d8cdb299438210692",
+];
+
+/** Wheels from PyPI: the dependencies of AWS CLI v2 that Pyodide does not ship. */
 const PYPI = [
-  ["https://files.pythonhosted.org/packages/e4/2d/adc2674fcb983720e77f5bfd76d89c0577a566dd89b2d29d298af11ea351/awscli-1.46.3-py3-none-any.whl", "94c561c1b1b2cf0978ec8d87d956c26c807555438593eec29ea90602b9518cfb"],
   ["https://files.pythonhosted.org/packages/93/69/e391bd51bc08ed9141ecd899a0ddb61ab6465309f1eb470905c0c8868081/docutils-0.19-py3-none-any.whl", "5e1de4d849fee02c63b040a4a3fd567f4ab104defd8a5511fbbc24a8a017efbc"],
   ["https://files.pythonhosted.org/packages/d1/d6/3965ed04c63042e047cb6a3e6ed1a63a35087b6a609aa3a15ed8ac56c221/colorama-0.4.6-py2.py3-none-any.whl", "4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6"],
-  ["https://files.pythonhosted.org/packages/e9/93/0c0f002031f18b53af7a6166103c02b9c0667be528944137cc954ec921b3/rsa-4.7.2-py3-none-any.whl", "78f9a9bf4e7be0c5ded4583326e7461e3a3c5aae24073648b4bdfa797d78c9d2"],
-  ["https://files.pythonhosted.org/packages/c8/f1/d6a797abb14f6283c0ddff96bbdd46937f64122b8c925cab503dd37f8214/pyasn1-0.6.1-py3-none-any.whl", "0d632f46f2ba09143da3a8afe9e33fb6f92fa2320ab7e886e2d0f7672af84629"],
   ["https://files.pythonhosted.org/packages/31/b4/b9b800c45527aadd64d5b442f9b932b00648617eb5d63d2c7a6587b7cafc/jmespath-1.0.1-py3-none-any.whl", "02e2e4cc71b5bcab88332eebf907519190dd9e6e82107fa7f83b1003a6252980"],
+  ["https://files.pythonhosted.org/packages/c2/36/dfc1ebc0081e6d39924a2cc53654497f967a084a436bb64402dfce4254d9/ruamel.yaml-0.18.10-py3-none-any.whl", "30f22513ab2301b3d2b577adc121c6471f28734d3d9728581245f1e76468b4f1"],
+  ["https://files.pythonhosted.org/packages/ce/4f/5249960887b1fbe561d9ff265496d170b55a735b76724f10ef19f9e40716/prompt_toolkit-3.0.51-py3-none-any.whl", "52742911fde84e2d423e2f9a4cf1de7d7ac4e51958f648d9540e0fb8db077b07"],
+  ["https://files.pythonhosted.org/packages/f4/2c/c90a3adaf0ddb70afe193f5ebfb539612af57cffe677c3126be533df3098/distro-1.8.0-py3-none-any.whl", "99522ca3e365cac527b44bde033f64c6945d90eb9f769703caaec52b09bbd3ff"],
+  ["https://files.pythonhosted.org/packages/fd/84/fd2ba7aafacbad3c4201d395674fc6348826569da3c0937e75505ead3528/wcwidth-0.2.13-py2.py3-none-any.whl", "3da69048e4540d84af32131829ff948f1e022c1c6bdb8d6102117aac784f6859"],
 ];
 
 /** Pure-Python Pyodide packages that go into the same zip as the CLI. */
 const PYODIDE_PURE = ["python-dateutil", "six", "urllib3"];
 /** Pyodide packages with compiled parts: served as they are and loaded by name. */
-const PYODIDE_NATIVE = ["pyyaml", "ssl", "libopenssl"];
+const PYODIDE_NATIVE = ["ssl", "libopenssl", "sqlite3"];
 
 /** botocore's model folders for the services in the emulator build (see src/workshop/cli/services.ts). */
 const MODELS = new Set([
@@ -96,6 +108,11 @@ const wheels = [...(await Promise.all(PYPI.map(([url, hash]) => download(url, ha
 for (const { name } of wheels) {
   execFileSync("unzip", ["-q", "-o", new URL(name, cacheDir).pathname, "-d", tree.pathname]);
 }
+// AWS CLI v2: only the `awscli` package from the source archive, plus the awscrt stand-in.
+const source = await download(...AWSCLI_SOURCE);
+execFileSync("tar", ["-xzf", new URL(source.name, cacheDir).pathname, "-C", tree.pathname,
+  "--strip-components=1", `awscli-${AWSCLI_VERSION}/awscli`]);
+execFileSync("cp", ["-R", new URL("../cli/awscrt", import.meta.url).pathname, tree.pathname]);
 const data = new URL("awscli/botocore/data/", tree);
 for (const entry of await readdir(data)) {
   if ((await stat(new URL(entry, data))).isDirectory() && !MODELS.has(entry)) await rm(new URL(entry, data), { recursive: true });
@@ -111,7 +128,7 @@ for (const entry of await readdir(examples)) {
 const bundle = new URL("aws-cli.zip", outDir);
 execFileSync("zip", ["-q", "-r", "-9", "-X", bundle.pathname, "."], { cwd: tree.pathname });
 
-const awscli = PYPI[0][0].match(/awscli-([\d.]+)-/)[1];
+const awscli = AWSCLI_VERSION;
 await writeFile(
   new URL("manifest.json", outDir),
   `${JSON.stringify({ awscli, pyodide: PYODIDE_VERSION, packages: PYODIDE_NATIVE, bundle: "aws-cli.zip" }, null, 2)}\n`,
