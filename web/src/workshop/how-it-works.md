@@ -24,8 +24,6 @@ The terminal runs bash from [just-bash](https://github.com/vercel-labs/just-bash
 
 `aws` is the real AWS CLI 2.43.5. It runs in Python under [Pyodide](https://pyodide.org) 0.29.0, inside the emulator's worker. Its output, its error messages, `--output table` and `help` all come from the CLI itself. Version 2 imports awscrt, a native library Pyodide cannot load, so the site ships a small stand-in for the parts the workshops use.
 
-The **AWS CLI** menu on a workshop page switches to a built-in CLI written in JavaScript, which starts at once. It runs any command for the services in the build, from the operation schemas of the AWS SDK clients.
-
 ## How the checks work
 
 Every command in a lab has a Run button and a check. The check reads the command's output and compares it with what the lab says you should see. For example, it checks a table's status or the attributes of an item. A command that matches gets a check mark, and a page whose commands all match gets one in the page list.

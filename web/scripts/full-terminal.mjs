@@ -1,5 +1,5 @@
 // The full build through the terminal, as a Lambda lab would use it: bash, zip, and the
-// AWS CLI, on the real CLI and on the built-in one, each on a fresh emulator.
+// real AWS CLI, on a fresh emulator.
 // Run: node --no-warnings scripts/full-terminal.mjs [--verbose]
 import { Readable } from "node:stream";
 import { CallLog, EmulatorHandler } from "../src/emulator/handler.ts";
@@ -36,10 +36,11 @@ const STEPS = [
 ];
 
 const failures = [];
-for (const [cliName, awsCli] of [[`the AWS CLI ${realCli.version}`, realCli.run], ["the built-in CLI", undefined]]) {
+{
+  const cliName = `the AWS CLI ${realCli.version}`;
   core.reset();
   console.log(`\n== ${cliName}`);
-  const shell = await Shell.create({ handler, files: new Map(), sleep: pause, programs: {}, awsCli });
+  const shell = await Shell.create({ handler, files: new Map(), sleep: pause, programs: {}, awsCli: realCli.run });
   for (const [command, wanted] of STEPS) {
     const t = performance.now();
     const result = await shell.run(command);
@@ -50,5 +51,5 @@ for (const [cliName, awsCli] of [[`the AWS CLI ${realCli.version}`, realCli.run]
     if (!ok) failures.push(`${cliName}: ${label}`);
   }
 }
-console.log(failures.length ? `\nFAIL\n${failures.join("\n")}` : "\nPASS: the Lambda workflow runs on both CLIs");
+console.log(failures.length ? `\nFAIL\n${failures.join("\n")}` : "\nPASS: the Lambda workflow runs on the AWS CLI");
 process.exit(failures.length ? 1 : 0);

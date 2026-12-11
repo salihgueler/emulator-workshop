@@ -113,6 +113,8 @@ const source = await download(...AWSCLI_SOURCE);
 execFileSync("tar", ["-xzf", new URL(source.name, cacheDir).pathname, "-C", tree.pathname,
   "--strip-components=1", `awscli-${AWSCLI_VERSION}/awscli`]);
 execFileSync("cp", ["-R", new URL("../cli/awscrt", import.meta.url).pathname, tree.pathname]);
+// Pyodide has no fcntl; the CLI's cache-file lock gets a no-op one (cli/fcntl.py).
+execFileSync("cp", [new URL("../cli/fcntl.py", import.meta.url).pathname, tree.pathname]);
 const data = new URL("awscli/botocore/data/", tree);
 for (const entry of await readdir(data)) {
   if ((await stat(new URL(entry, data))).isDirectory() && !MODELS.has(entry)) await rm(new URL(entry, data), { recursive: true });

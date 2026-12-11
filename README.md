@@ -141,17 +141,9 @@ repository with `node scripts/import-lab.mjs <checkout>` (DynamoDB labs) and
   13 MB: the Pyodide runtime (its wasm gzipped, since the host serves files
   uncompressed), Pyodide's ssl, libopenssl and sqlite3, and one zip with the CLI
   and its pure-Python dependencies. Every download is pinned by sha256.
-- The **AWS CLI** menu on a workshop page switches to the built-in CLI, which
-  starts instantly; shell variables and files stay. The choice is remembered.
-  If the real CLI cannot load, the page says so and uses the built-in one.
-- The built-in CLI runs any AWS CLI command for the services in the build:
-  `dynamodb`, `dynamodbstreams`, `s3api`, `sqs`, `events`, `cloudwatch`, `iam`
-  and `sts`, plus `aws s3 ls/mb/rb/cp/rm`. Operations and parameter types come
-  from the AWS SDK clients' API schemas (`<Operation>$` exports), so every SDK
-  operation is available, with shorthand and JSON values, `--query`,
-  `--max-items`/`--starting-token` (real AWS CLI tokens), waiters, `help`,
-  `file://`/`fileb://`, and `--output text` laid out as the AWS CLI does. Other
-  services answer "not in this build".
+- The real AWS CLI is the terminal's only `aws`. Until it has loaded, the
+  terminal waits; if it cannot load, the page says so and asks for a reload. A
+  service the emulator build does not serve answers "not in this build".
 - Each command in the lab has its own Run card and check, also when the lab
   puts several independent commands in one code block.
 - The labs need DynamoDB reads with `ProjectionExpression` and with
@@ -159,8 +151,8 @@ repository with `node scripts/import-lab.mjs <checkout>` (DynamoDB labs) and
   covers them. Nested projection paths still answer
   501.
 - `npm run workshop:e2e` runs every command of every workshop in order (142
-  commands), once on the real AWS CLI and once on the built-in one, each
-  workshop on a fresh emulator, and lists any `aws` or `python`
+  commands) on the real AWS CLI, each workshop on a fresh emulator, and lists
+  any `aws` or `python`
   command that has no check beyond its exit status. Then it runs the first lab
   again with extra state checks between steps, and checks the shell itself.
 
@@ -228,7 +220,7 @@ cd web
 npm run smoke                                  # Node: the small module through the SDK
 npm run workshop:e2e                           # Node: every workshop on its build, then state and shell checks
 node --no-warnings scripts/full-services.mjs   # Node: the full build's services, background work, Function URL
-node --no-warnings scripts/full-terminal.mjs   # Node: a Lambda lab's workflow in the terminal, both CLIs
+node --no-warnings scripts/full-terminal.mjs   # Node: a Lambda lab's workflow in the terminal
 node --no-warnings scripts/lambda-spike.mjs    # Node: Python and Node.js handlers, with SDK calls
 npm run serve                                  # loopback only, with COOP/COEP: http://127.0.0.1:4317/
 ```

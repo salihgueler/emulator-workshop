@@ -22,7 +22,7 @@ const PHASES: Phase[] = [
     stages: [
       { title: "AWS Emulator source", detail: "Rust code from aws/aws-emulator, with a patch for the browser" },
       { title: "Build", detail: "Cargo compiles the emulator to WebAssembly. Vite builds the React app." },
-      { title: "Static files", detail: "HTML, JavaScript, the emulator (5.3\u00a0MB) and the AWS CLI bundle (10\u00a0MB)" },
+      { title: "Static files", detail: "HTML, JavaScript, the emulator (5.3\u00a0MB) and the AWS CLI bundle (13\u00a0MB)" },
     ],
   },
   {
