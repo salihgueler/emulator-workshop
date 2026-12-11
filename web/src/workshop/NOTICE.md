@@ -78,12 +78,15 @@ The terminal's bash is [just-bash](https://github.com/vercel-labs/just-bash)
 ## The AWS CLI and Pyodide
 
 `public/cli/` (built by `scripts/pack-cli.mjs`) holds the
-[AWS CLI](https://github.com/aws/aws-cli) 1.46.3 with its bundled botocore and
+[AWS CLI](https://github.com/aws/aws-cli) 2.43.5 with its bundled botocore and
 s3transfer (Apache License 2.0), with the service models cut to the services in
 this build and the help examples left out; its dependencies docutils (public
-domain, BSD and GPL parts), colorama (BSD), rsa (Apache 2.0), pyasn1 (BSD),
-jmespath (MIT), python-dateutil (Apache 2.0 and BSD), six (MIT), urllib3 (MIT)
-and PyYAML (MIT); and [Pyodide](https://github.com/pyodide/pyodide) 0.29.0
-(Mozilla Public License 2.0) with CPython (PSF License) and OpenSSL 1.1.1
-(OpenSSL and SSLeay licenses). Their code is not changed;
-`src/emulator/awscli/runtime.ts` adjusts how the CLI runs at load time.
+domain, BSD and GPL parts), colorama (BSD), jmespath (MIT), ruamel.yaml (MIT),
+prompt_toolkit (BSD), distro (Apache 2.0), wcwidth (MIT), python-dateutil
+(Apache 2.0 and BSD), six (MIT) and urllib3 (MIT); and
+[Pyodide](https://github.com/pyodide/pyodide) 0.29.0 (Mozilla Public License
+2.0) with CPython (PSF License), OpenSSL 1.1.1 (OpenSSL and SSLeay licenses) and
+SQLite (public domain). Their code is not changed;
+`src/emulator/awscli/runtime.ts` adjusts how the CLI runs at load time. The AWS
+CLI's awscrt dependency is replaced by a stand-in written for this site
+(`web/cli/awscrt`).

@@ -115,14 +115,6 @@
   gap: 8px;
 }
 
-.ws-cli {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 0.8rem;
-  color: var(--ink-faint);
-}
-
 .ws-status {
   grid-area: status;
   margin: 6px 0 0;

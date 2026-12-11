@@ -1,5 +1,5 @@
-// The real AWS CLI (v1, pure Python) running under Pyodide, with every HTTP call
-// botocore makes answered by the emulator in the same thread. Used by the
+// The real AWS CLI v2 running under Pyodide, with every HTTP call botocore makes
+// answered by the emulator in the same thread. Used by the
 // emulator's worker (worker.ts) and by the Node tests, which load Pyodide their
 // own way and pass it in.
 //
@@ -35,7 +35,7 @@ export interface StartOptions {
   pyodide: PyodideAPI;
   /** The zip built by scripts/pack-cli.mjs: the CLI and its pure-Python dependencies. */
   bundle: Uint8Array;
-  /** Pyodide packages with compiled parts, loaded by name (pyyaml, ssl, libopenssl). */
+  /** Pyodide packages with compiled parts, loaded by name (ssl, libopenssl, sqlite3). */
   packages: string[];
   dispatch: (request: WireRequest) => WireResponse;
   /** The folder the shell's files live in, e.g. /home/workshop. */
@@ -49,9 +49,15 @@ from urllib.parse import urlsplit
 HOME = os.environ["HOME"]
 os.makedirs(HOME + "/.aws", exist_ok=True)
 with open(HOME + "/.aws/config", "w") as f:
-    # The emulator serves S3 on one host, so buckets go in the path.
-    f.write("[default]\nregion = us-east-1\noutput = json\ns3 =\n  addressing_style = path\n")
+    # The emulator serves S3 on one host, so buckets go in the path. The CRT
+    # transfer client needs the native awscrt, so aws s3 uses the classic one.
+    # v2 reads blob arguments (lambda invoke --payload) as base64 by default;
+    # the labs pass plain JSON, so they are read as raw bytes, as in v1.
+    f.write("[default]\nregion = us-east-1\noutput = json\n"
+            "cli_binary_format = raw-in-base64-out\ns3 =\n"
+            "  addressing_style = path\n  preferred_transfer_client = classic\n")
 
+import awscli  # puts AWS CLI v2's own botocore and s3transfer on the import path
 from awscli.clidriver import create_clidriver
 from botocore.awsrequest import AWSResponse
 
@@ -59,11 +65,9 @@ from botocore.awsrequest import AWSResponse
 # of the CLI's hooks rename, alias or hide a service outside it (codedeploy ->
 # deploy, sms-voice, sagemaker-runtime). While the main command table is built,
 # a missing service is a stand-in those hooks can change, and the stand-ins are
-# dropped afterwards. SimpleDB's preview marking needs the real command, so it is off.
+# dropped afterwards.
 from collections import OrderedDict
 import awscli.clidriver as _clidriver
-import awscli.customizations.preview as _preview
-_preview.PREVIEW_SERVICES[:] = []
 
 class _Absent:
     def __getattr__(self, name):
@@ -85,7 +89,7 @@ import botocore.waiter
 import _emulator
 
 class _Body(io.BytesIO):
-    def stream(self, amt=1024, decode_content=None):
+    def stream(self, amt=1024, decode_content=None, **kwargs):
         while True:
             chunk = self.read(amt)
             if not chunk:
@@ -115,10 +119,10 @@ botocore.waiter.time = type("T", (), {"sleep": staticmethod(lambda s: _sleep(min
 
 # Pyodide has no threads. aws s3 runs its transfers on s3transfer's own
 # single-threaded executor, and its result printer runs when the command ends.
-import awscli.customizations.s3.s3handler as _s3handler
+import awscli.customizations.s3.factory as _s3factory
 import awscli.customizations.s3.results as _s3results
 from s3transfer.futures import NonThreadedExecutor
-_s3handler.TransferManager = functools.partial(_s3handler.TransferManager, executor_cls=NonThreadedExecutor)
+_s3factory.TransferManager = functools.partial(_s3factory.TransferManager, executor_cls=NonThreadedExecutor)
 _s3results.ResultProcessor.start = lambda self: None
 _s3results.ResultProcessor.join = lambda self, timeout=None: self.run()
 
@@ -127,12 +131,12 @@ import awscli.help as _help
 class _TerminalHelp(_help.WindowsHelpRenderer):
     def _send_output_to_pager(self, output):
         sys.stdout.write(output.decode("utf-8") + "\n")
-_help.get_renderer = lambda: _TerminalHelp()
+_help.get_renderer = lambda *args, **kwargs: _TerminalHelp()
 
 def _run(argv_json, cwd):
     argv = json.loads(argv_json)
     os.chdir(cwd)
-    driver = create_clidriver()
+    driver = create_clidriver(argv)
     driver.session.register("before-send", _send)
     out, err = io.StringIO(), io.StringIO()
     saved = sys.stdout, sys.stderr

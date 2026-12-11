@@ -36,25 +36,20 @@ async function filesOf(workshop) {
   for (const [name, path] of workshop.files) files.set(name, new Uint8Array(await readFile(new URL(path, workshopDir))));
   return files;
 }
-const shellFor = async (workshop, awsCli) => {
-  const shell = await Shell.create({ handler, files: await filesOf(workshop), sleep: pause, programs: workshop.programs, awsCli });
+// The real AWS CLI under Pyodide, the terminal's only `aws`, as the site runs it.
+const realCli = await nodeAwsCli(core);
+const shellFor = async (workshop) => {
+  const shell = await Shell.create({ handler, files: await filesOf(workshop), sleep: pause, programs: workshop.programs, awsCli: realCli.run });
   await prepare(workshop, (line) => shell.run(line));
   return shell;
 };
-
-// The real AWS CLI under Pyodide, as the site runs it by default; Part 1 runs every
-// workshop on it and then on the terminal's built-in CLI.
-const realCli = await nodeAwsCli(core);
-const CLIS = [
-  [`the AWS CLI ${realCli.version}`, realCli.run],
-  ["the built-in CLI", undefined],
-];
+const cliName = `the AWS CLI ${realCli.version}`;
 
 const pause = (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 200)));
 // How many times a step with an `until` rule (an index becoming ACTIVE) runs before the
 // test gives up. With the 200 ms pause that is about 15 s, well past the 6 s an index
 // added to a table that holds items takes to build in AWS Emulator v1.0.918 (two 3 s
-// status spans). At 30 repeats the built-in CLI polled for only about 6 s and lost the race.
+// status spans). At 30 repeats a poll loop ran for only about 6 s and lost the race.
 const UNTIL_REPEATS = 75;
 // A step whose `until` rule never held is a failure of its own, so a status that never
 // settles is reported where it happens rather than by the next command.
@@ -77,10 +72,10 @@ let shell;
 let p1 = 0;
 let p1Total = 0;
 const unchecked = [];
-for (const [cliName, awsCli] of CLIS) for (const workshop of WORKSHOPS) {
+for (const workshop of WORKSHOPS) {
   selectBuild(workshop);
   core.reset();
-  shell = await shellFor(workshop, awsCli);
+  shell = await shellFor(workshop);
   console.log(`\nPart 1 on ${cliName}: ${workshop.title}, command by command`);
   for (const page of workshop.pages) {
     const commands = runnableCommands(page);
@@ -91,7 +86,7 @@ for (const [cliName, awsCli] of CLIS) for (const workshop of WORKSHOPS) {
       const first = c.command.split("\n")[0].slice(0, 70);
       // aws and python commands need a check that looks at the result, not only the exit status.
       if (!workshop.checks.has(`#${c.id}`) && !workshop.checks.has(c.command.replace(/\s+/g, " ").trim()) && !statusOnly(c.command)) {
-        if (!awsCli) unchecked.push(`${workshop.id}: ${first}`);
+        unchecked.push(`${workshop.id}: ${first}`);
       }
       const run = await runCommand(workshop, c.command, (line) => shell.run(line), pause, c.id, UNTIL_REPEATS);
       const stalled = neverSettled(checkFor(workshop, c.command, c.id).until, run.result);
@@ -111,7 +106,7 @@ console.log(`\n${p1}/${p1Total} workshop commands matched the lab text`);
 if (unchecked.length) console.log(`commands checked only by exit status:\n- ${unchecked.join("\n- ")}`);
 
 // The real CLI's help pages read text files the bundle must keep (awscli/examples).
-console.log(`\nhelp on ${CLIS[0][0]}`);
+console.log(`\nhelp on ${cliName}`);
 for (const [argv, expected] of [
   [["help"], "The AWS Command Line Interface is a unified tool"],
   [["dynamodb", "help"], "Amazon DynamoDB is a fully managed NoSQL database"],

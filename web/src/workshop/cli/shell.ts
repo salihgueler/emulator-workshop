@@ -3,14 +3,13 @@
 // `python` scripts added as commands. Variables and the working folder carry
 // over from one command line to the next, as in a real terminal.
 //
-// `aws` is the real AWS CLI when the shell is given one (`awsCli`, running under
-// Pyodide in the emulator's worker), and the terminal's own TypeScript CLI
-// (./run.ts) otherwise.
+// `aws` is the real AWS CLI (`awsCli`, running under Pyodide in the emulator's
+// worker). Until it has loaded, `aws` says so and does nothing.
 import type { Bash, CustomCommand, IFileSystem } from "just-bash";
 import type { HttpHandler } from "@smithy/protocol-http";
 import type { AwsCliRequest, AwsCliResult } from "../../emulator/awscli/runtime.ts";
 import { ArgError, type FileSystem } from "./coerce.ts";
-import { fail, notInBuild, runAws, topHelp, type CliContext, type Program, type RunResult } from "./run.ts";
+import { fail, notInBuild, topHelp, type CliContext, type Program, type RunResult } from "./run.ts";
 import { serviceInBuild } from "./services.ts";
 import { runZip } from "./zip.ts";
 
@@ -27,7 +26,7 @@ export interface ShellOptions {
   files: FileSystem;
   sleep: (ms: number) => Promise<void>;
   programs?: Record<string, Program>;
-  /** The real AWS CLI. Without it, `aws` is the terminal's built-in CLI. */
+  /** The real AWS CLI. Without it (while it loads), `aws` reports that it is not ready. */
   awsCli?: RealCli;
 }
 
@@ -142,15 +141,11 @@ export class Shell {
   /** `aws` on the real CLI: every file under HOME goes in, and comes back changed. */
   private realAws(cli: RealCli) {
     return async (args: string[], ctx: { fs: IFileSystem; cwd: string }) => {
-      // A service the loaded build does not serve gets the same answer on both CLIs.
+      // A service the loaded emulator build does not serve gets a clear answer.
       const service = args.find((a) => !a.startsWith("-"));
       if (service && !["s3", "help", "configure"].includes(service) && !serviceInBuild(service)) {
         return asExec(notInBuild(service));
       }
-      // AWS CLI version 1 already reads a blob given as text as its raw bytes, and has no
-      // `--cli-binary-format`; labs written for version 2 pass it.
-      const format = args.indexOf("--cli-binary-format");
-      if (format >= 0 && args[format + 1] === "raw-in-base64-out") args = [...args.slice(0, format), ...args.slice(format + 2)];
       const before: Record<string, Uint8Array> = {};
       for (const path of ctx.fs.getAllPaths()) {
         if (!path.startsWith(`${HOME}/`)) continue;
@@ -174,7 +169,7 @@ export class Shell {
     };
   }
 
-  /** Switch `aws` between the real CLI and the built-in one. Variables and files stay. */
+  /** Point `aws` at the AWS CLI once it has loaded. Variables and files stay. */
   setAwsCli(cli: RealCli | undefined): void {
     this.options.awsCli = cli;
   }
@@ -196,7 +191,9 @@ export class Shell {
     return [
       defineCommand("aws", (args, ctx) => {
         const cli = this.options.awsCli;
-        return cli ? this.realAws(cli)(args, ctx) : this.withFiles(runAws)(args, ctx);
+        return cli
+          ? this.realAws(cli)(args, ctx)
+          : Promise.resolve(asExec(fail("aws: the AWS CLI is still loading. Try again in a moment.", 1)));
       }),
       defineCommand("zip", async (args, ctx) => {
         const at = (path: string) => (path.startsWith("/") ? path : join(ctx.cwd, path));

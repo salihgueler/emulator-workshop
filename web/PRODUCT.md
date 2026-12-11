@@ -12,7 +12,7 @@ Primary: workshop learners working through hands-on AWS labs (DynamoDB, S3, SQS,
 
 ## Product Purpose
 
-Run published AWS workshops end to end in the browser, with no AWS account: AWS Emulator (Rust compiled to WebAssembly, about 3.5 MB) answers the AWS calls inside the tab, and a terminal runs bash and the real AWS CLI 1.46.3 (Python under Pyodide, about 10 MB). Success is a learner finishing a lab, every command showing a ✓ that matches what the lab says.
+Run published AWS workshops end to end in the browser, with no AWS account: AWS Emulator (Rust compiled to WebAssembly, about 3.5 MB) answers the AWS calls inside the tab, and a terminal runs bash and the real AWS CLI 2.43.5 (Python under Pyodide, about 13 MB). Success is a learner finishing a lab, every command showing a ✓ that matches what the lab says.
 
 ## Positioning
 

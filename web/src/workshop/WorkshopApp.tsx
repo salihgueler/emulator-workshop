@@ -22,21 +22,8 @@ async function newShell(workshop: Workshop, emulator: WorkerEmulator, awsCli: Re
   return shell;
 }
 
-/**
- * Which CLI the terminal's `aws` runs. The real AWS CLI (Python, under Pyodide in
- * the emulator's worker) is the default; the built-in one starts instantly.
- */
-type CliChoice = "real" | "builtin";
-type CliState = { kind: "loading" } | { kind: "real"; version: string } | { kind: "builtin"; failed?: string };
-
-const CHOICE_KEY = "aws-emulator.cli";
-const savedChoice = (): CliChoice => {
-  try {
-    return localStorage.getItem(CHOICE_KEY) === "builtin" ? "builtin" : "real";
-  } catch {
-    return "real";
-  }
-};
+/** The terminal's `aws` is the real AWS CLI (Python, under Pyodide in the emulator's worker). */
+type CliState = { kind: "loading" } | { kind: "real"; version: string } | { kind: "failed"; message: string };
 
 type PageState = "empty" | "todo" | "partial" | "done" | "bad";
 type Runnable = Map<string, { id: string; command: string }[]>;
@@ -108,7 +95,7 @@ export default function WorkshopApp({ workshop, current, onOpen }: Props) {
   const shellRef = useRef<Shell | null>(null);
   const [ready, setReady] = useState(false);
   const realCli = useRef<RealCli | undefined>(undefined);
-  const [cli, setCli] = useState<CliState>(() => (savedChoice() === "real" ? { kind: "loading" } : { kind: "builtin" }));
+  const [cli, setCli] = useState<CliState>({ kind: "loading" });
 
   /** Load the real AWS CLI into the worker (once) and point the terminal's `aws` at it. */
   const loadRealCli = useCallback(async (emulator: WorkerEmulator, signal?: AbortSignal) => {
@@ -121,24 +108,9 @@ export default function WorkshopApp({ workshop, current, onOpen }: Props) {
       setCli({ kind: "real", version });
     } catch (e) {
       if (signal?.aborted) return;
-      shellRef.current?.setAwsCli(undefined);
-      setCli({ kind: "builtin", failed: e instanceof Error ? e.message : String(e) });
+      setCli({ kind: "failed", message: e instanceof Error ? e.message : String(e) });
     }
   }, []);
-
-  const chooseCli = (choice: CliChoice) => {
-    try {
-      localStorage.setItem(CHOICE_KEY, choice);
-    } catch {
-      // Private windows can refuse storage; the choice still holds for this page.
-    }
-    if (choice === "builtin") {
-      shellRef.current?.setAwsCli(undefined);
-      setCli({ kind: "builtin" });
-    } else if (emulatorRef.current) {
-      void loadRealCli(emulatorRef.current);
-    }
-  };
   const [status, setStatus] = useState("Starting AWS Emulator in this tab…");
   const [error, setError] = useState<string | null>(null);
   const [verdicts, setVerdicts] = useState<Record<string, Verdict>>({});
@@ -162,7 +134,7 @@ export default function WorkshopApp({ workshop, current, onOpen }: Props) {
         setStatus(
           `AWS Emulator is running in this tab (${(downloaded / 1024 / 1024).toFixed(1)} MB, started in ${ms.toFixed(0)} ms). No AWS account is used.`,
         );
-        if (savedChoice() === "real") await loadRealCli(emulator, unmounted.signal);
+        await loadRealCli(emulator, unmounted.signal);
       })
       .catch((e: unknown) => {
         setStatus("AWS Emulator could not start in this browser.");
@@ -243,7 +215,7 @@ export default function WorkshopApp({ workshop, current, onOpen }: Props) {
     if (!emulator) return;
     await emulator.reset();
     // A new shell: files written in the terminal go, and so do variables and the working folder.
-    shellRef.current = await newShell(workshop, emulator, cli.kind === "real" ? realCli.current : undefined);
+    shellRef.current = await newShell(workshop, emulator, realCli.current);
     setVerdicts({});
     setRead(new Set([pages[current].id]));
     terminal.current?.reset();
@@ -266,7 +238,7 @@ export default function WorkshopApp({ workshop, current, onOpen }: Props) {
   const failed = allBlocks.filter((b) => verdicts[b.id] && !verdicts[b.id]?.ok).length;
   const page = pages[current];
   const state = pageState(page, runnableByPage, verdicts, read);
-  const disabled = !ready || cli.kind === "loading" || busy || runningId !== null;
+  const disabled = !ready || cli.kind !== "real" || busy || runningId !== null;
   const runnable = runnableByPage.get(page.id) ?? [];
   const finished = passed === allBlocks.length;
 
@@ -300,17 +272,6 @@ export default function WorkshopApp({ workshop, current, onOpen }: Props) {
           </span>
         </div>
         <div className="ws-actions">
-          <label className="ws-cli">
-            AWS CLI
-            <select
-              value={cli.kind === "builtin" ? "builtin" : "real"}
-              disabled={!ready || cli.kind === "loading" || busy || runningId !== null}
-              onChange={(e) => chooseCli(e.target.value === "builtin" ? "builtin" : "real")}
-            >
-              <option value="real">{cli.kind === "real" ? `AWS CLI ${cli.version}` : "AWS CLI (Python)"}</option>
-              <option value="builtin">Built-in (instant)</option>
-            </select>
-          </label>
           <button type="button" className="ghost" onClick={() => void guard(reset)} disabled={disabled}>
             <Reset /> Start over
           </button>
@@ -321,12 +282,9 @@ export default function WorkshopApp({ workshop, current, onOpen }: Props) {
         <p className="ws-status" role="status">
           <span>{status}</span>
           <span>
-            {cli.kind === "loading" && "Loading the AWS CLI (Python, about 10 MB the first time)…"}
+            {cli.kind === "loading" && "Loading the AWS CLI (Python, about 13 MB the first time)…"}
             {cli.kind === "real" && `The terminal runs the AWS CLI ${cli.version}, in Python in this tab.`}
-            {cli.kind === "builtin" &&
-              (cli.failed
-                ? `The AWS CLI could not load (${cli.failed}), so the terminal uses its built-in CLI.`
-                : "The terminal uses its built-in AWS CLI, which starts instantly.")}
+            {cli.kind === "failed" && `The AWS CLI could not load (${cli.message}). Reload the page to try again.`}
           </span>
         </p>
       </header>
@@ -431,7 +389,7 @@ export default function WorkshopApp({ workshop, current, onOpen }: Props) {
           </div>
         </main>
 
-        <Terminal ref={terminal} disabled={!ready || cli.kind === "loading"} execute={execute} />
+        <Terminal ref={terminal} disabled={!ready || cli.kind !== "real"} execute={execute} />
       </div>
     </div>
   );
